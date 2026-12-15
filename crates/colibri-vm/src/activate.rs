@@ -93,6 +93,7 @@ use colibri_core::buf::ElemKind;
 use colibri_core::dispatch::Tables;
 use colibri_core::frozen::{CopyError, FrozenCopier, Refused, Step};
 use colibri_core::heap::ListObj;
+#[cfg(target_pointer_width = "64")]
 use colibri_core::layout::{Layout, LayoutError};
 use colibri_core::prelude::*;
 use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_PARAMS};
@@ -104,7 +105,7 @@ use colibri_rt_abi::{CONST_BOOL, CONST_FLOAT, CONST_INT, CONST_OBJ};
 use crate::{Machine, QuiesceError, VmFiber};
 
 mod plan;
-#[cfg(test)]
+#[cfg(all(test, target_pointer_width = "64"))]
 mod tests;
 pub use plan::{ClassPlan, ConstPlan, FieldPlan, ImplPlan, ImplTarget, Plan, PlanError, Promise};
 
@@ -1509,6 +1510,7 @@ fn read_record(object: &[u8]) -> Result<Plan, Reason> {
 /// The layout of the running binary with the `io.*` entries of [`colibri_rt_abi`] pushed after the
 /// core's, in the order [`colibri_rt_abi::layout_numbers`] gives: the numbers an object records
 /// (`colibri_layout`) and `activate` compares.
+#[cfg(target_pointer_width = "64")]
 pub fn contract_layout() -> Result<Layout, LayoutError> {
     let mut l = Layout::running()?.clone();
     for (name, value) in colibri_rt_abi::layout_numbers() {
@@ -1524,6 +1526,7 @@ pub fn contract_layout() -> Result<Layout, LayoutError> {
 /// distance `rc.data` that the probe measured in the running binary among them). The loader
 /// calls it for the symbols `colibri_layout` and `colibri_layout_hash` too, and the build runs
 /// the same comparison against the runtime it links.
+#[cfg(target_pointer_width = "64")]
 pub fn check_layout(io_abi: u32, layout: &[u8], hash: u64) -> Result<(), Reason> {
     let mismatch = |what: String| Err(Reason::Layout(what));
     if io_abi != colibri_rt_abi::IOBLOCK_ABI {
@@ -1550,6 +1553,15 @@ pub fn check_layout(io_abi: u32, layout: &[u8], hash: u64) -> Result<(), Reason>
     recorded
         .compare_with_hash(hash, &running)
         .map_err(|e| Reason::Layout(e.to_string()))
+}
+
+/// On a target that is not 64-bit (the web runner) there is no compiled code and no layout
+/// contract: every record is for another layout.
+#[cfg(not(target_pointer_width = "64"))]
+pub fn check_layout(_io_abi: u32, _layout: &[u8], _hash: u64) -> Result<(), Reason> {
+    Err(Reason::Layout(
+        "compiled code is for 64-bit targets; this runtime is not one".to_string(),
+    ))
 }
 
 /// The walk over a plan, whichever path made it. `extra` are further const roots (the program

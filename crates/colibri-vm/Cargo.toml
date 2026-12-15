@@ -12,6 +12,11 @@ colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
 colibri-check = { version = "0.1.0", path = "../colibri-check" }
 colibri-core = { version = "0.1.0", path = "../colibri-core" }
 colibri-ffi = { version = "0.1.0", path = "../colibri-ffi", optional = true }
+# The block that compiled real-time code and its host share, and the format of the object record
+# that `activate` reads (real-time design 3.6, 7.2; no dependencies, `no_std`). Always built: the
+# runner of a plugin has no compiler and activates from the record. The run-time half of the crate
+# (the math wrappers over `libm`, the table builder) is the `aot` feature's, below.
+colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi" }
 
 # Native stacks for host functions that a coroutine calls (`stacks`). corosensei has no
 # wasm32 target: on the web a host function cannot suspend.
@@ -34,12 +39,6 @@ cranelift-jit = { version = "=0.138.0", optional = true, default-features = fals
 # negative control of the gate that uses `cranelift-object`'s own `.eh_frame`.
 cranelift-object = { version = "=0.138.0", optional = true, default-features = false, features = ["unwind"] }
 object = { version = "=0.40.0", optional = true, default-features = false, features = ["read_core", "elf", "coff", "std"] }
-# The block that compiled real-time code and its host share, and the format of the object record
-# that `activate` reads (real-time design 3.6, 7.2; no dependencies, `no_std`). Always built: the
-# runner of a plugin has no compiler and activates from the record. The run-time half of the crate
-# (the math wrappers over `libm`, the table builder) is the `aot` feature's, below.
-colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi" }
-
 # The ahead-of-time compiler (`aot`) uses the same pinned Cranelift crates, on the same targets, so
 # that the two features share one build. The compiler is generic over `cranelift_module::Module`;
 # the tests give it an in-process JIT module (`cranelift-jit`, a dev-dependency), and the row that
