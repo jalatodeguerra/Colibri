@@ -993,7 +993,7 @@ pub(super) fn run_in(h: &mut Harness, spec: &Spec<'_>) -> Report {
 /// compiler options are replaced by `spec.options`). A program that does not compile is a report
 /// with one disagreement.
 pub(super) fn run_program(src: &str, spec: &Spec<'_>, mut setup: Setup) -> Report {
-    setup.options = spec.options;
+    setup.options = spec.options.clone();
     match Harness::build(&setup, src, spec.roots) {
         Ok(mut h) => run_in(&mut h, spec),
         Err(e) => {

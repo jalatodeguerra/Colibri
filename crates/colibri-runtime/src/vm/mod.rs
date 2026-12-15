@@ -60,7 +60,10 @@ mod session;
 mod testing;
 mod worker;
 
-pub use activate::{ActivateError, ActivateReason, Activation, ActivationStats};
+pub use activate::{
+    ActivateError, ActivateReason, Activation, ActivationPlan, ActivationStats, HashMismatch,
+    ParamPlan, PlanError, ProgramId, check_handle_param, plan_of, program_id,
+};
 pub use activate::{QuiesceError, QuiesceReport};
 pub use builder::VmBuilder;
 pub use main_loop::{Failed, LoopWaker, MainLoop, MainLoopError, RemoteLoop, Step};

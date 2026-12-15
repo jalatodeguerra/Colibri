@@ -17,7 +17,10 @@
 //! * the **implementation table**: for every `impl_id` its interface, the interface's type
 //!   arguments (as text, compared for equality only) and the class it is for;
 //! * the **const table**: the module values the compiled call graph reads through `IoBlock.consts`
-//!   (not literal-foldable), in the order of the entries, each with its expectation.
+//!   (not literal-foldable), in the order of the entries, each with its expectation;
+//! * the **parameters of every entry** (format 2): the declared type of each and what it promises,
+//!   so that the handle check of an argument the host passes at the call
+//!   ([`check_handle_param`](super::check_handle_param)) needs no program.
 //!
 //! # The format
 //!
@@ -29,6 +32,7 @@
 //! u32 n_classes { u32 type_id, u32 n_fields { str name, str ty, expect }* }*
 //! u32 n_impls   { u32 iface, str iface_args, u8 target_kind, u32 target, str target_name }*
 //! u32 n_consts  { u32 global, str name, str ty, expect }*
+//! u32 n_entries { u32 fn_id, u32 n_params { str ty, expect }* }*
 //! expect = u8 tag, then: List: expect | Option, Class: u32 | Dyn: u32, str | Buf: u8
 //!        | Handle: u32 | Refused, GenericClass, UnsupportedHandle: str
 //! ```
@@ -49,7 +53,7 @@ use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_PARAMS};
 use super::{Expect, Reason, expectation, field_expectation};
 
 const MAGIC: [u8; 4] = *b"CPLN";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// How deep a `List[List[..]]` may nest in a record.
 const MAX_DEPTH: usize = 32;
 
@@ -112,6 +116,16 @@ pub struct Plan {
     pub classes: BTreeMap<u32, ClassPlan>,
     pub impls: Vec<ImplPlan>,
     pub consts: Vec<ConstPlan>,
+    /// The parameters of each entry function, by `FnId` (see the module documentation).
+    pub entries: BTreeMap<u32, Vec<ParamPlan>>,
+}
+
+/// A parameter of an entry function.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamPlan {
+    /// The declared type, as the checker writes it (for messages).
+    pub ty: String,
+    pub expect: Promise,
 }
 
 /// Why bytes are not a plan.
@@ -179,7 +193,30 @@ impl Plan {
             classes,
             impls,
             consts,
+            entries: BTreeMap::new(),
         }
+    }
+
+    /// The plan with the parameters of `entries` (functions of `program`) added: what the build
+    /// records, so that a runner can check an argument against the declared type of its
+    /// parameter without the program. A function the program does not have is left out.
+    pub fn with_entries(mut self, program: &Program, entries: &[colibri_check::hir::FnId]) -> Plan {
+        for f in entries {
+            let Some(def) = program.fns.get(f.0 as usize) else {
+                continue;
+            };
+            let params = def
+                .sig
+                .params
+                .iter()
+                .map(|ty| ParamPlan {
+                    ty: ty.render(&program.types),
+                    expect: expectation(program, ty),
+                })
+                .collect();
+            self.entries.insert(f.0, params);
+        }
+        self
     }
 
     /// The name of type `id` (`#id` for one the plan does not know).
@@ -235,6 +272,15 @@ impl Plan {
             put_str(&mut o, &c.name);
             put_str(&mut o, &c.ty);
             put_promise(&mut o, &c.expect);
+        }
+        put_u32(&mut o, self.entries.len() as u32);
+        for (f, params) in &self.entries {
+            put_u32(&mut o, *f);
+            put_u32(&mut o, params.len() as u32);
+            for p in params {
+                put_str(&mut o, &p.ty);
+                put_promise(&mut o, &p.expect);
+            }
         }
         o
     }
@@ -309,6 +355,22 @@ impl Plan {
                 expect: c.promise(&in_range, 0)?,
             });
         }
+        let n_entries = c.count(8)?;
+        let mut entries = BTreeMap::new();
+        for _ in 0..n_entries {
+            let f = c.u32()?;
+            let n_params = c.count(5)?;
+            let mut params = Vec::with_capacity(n_params);
+            for _ in 0..n_params {
+                params.push(ParamPlan {
+                    ty: c.str()?,
+                    expect: c.promise(&in_range, 0)?,
+                });
+            }
+            if entries.insert(f, params).is_some() {
+                return Err(PlanError("an entry twice"));
+            }
+        }
         if !c.rest.is_empty() {
             return Err(PlanError("bytes after the last table"));
         }
@@ -317,6 +379,7 @@ impl Plan {
             classes,
             impls,
             consts,
+            entries,
         })
     }
 }

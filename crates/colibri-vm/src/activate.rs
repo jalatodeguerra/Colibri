@@ -107,11 +107,54 @@ use crate::{Machine, QuiesceError, VmFiber};
 mod plan;
 #[cfg(all(test, target_pointer_width = "64"))]
 mod tests;
-pub use plan::{ClassPlan, ConstPlan, FieldPlan, ImplPlan, ImplTarget, Plan, PlanError, Promise};
+pub use plan::{
+    ClassPlan, ConstPlan, FieldPlan, ImplPlan, ImplTarget, ParamPlan, Plan, PlanError, Promise,
+};
+
+pub use colibri_rt_abi::hash::{HashMismatch, ProgramId};
+
+/// The version of `colibri` that the program hash covers: this crate's, which every crate of the
+/// workspace shares. The build ([`crate::aot`]) and a runner (`colibri-runtime`) both take it from
+/// here, so an object made by another release is refused at `activate`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What a runner has to compare with an object's recorded program hash (design 7.2): the bytes of
+/// the pack it loaded (see [`colibri_rt_abi::hash`] for which), this build's [`VERSION`] and the
+/// hash of its own layout numbers. Computed without the compiler.
+///
+/// # Errors
+///
+/// [`Reason::Layout`] if this binary has no layout contract (a target that is not 64-bit).
+pub fn program_id(pack: &[u8]) -> Result<ProgramId<'_>, Reason> {
+    program_id_for(pack, VERSION)
+}
+
+/// [`program_id`] for another `version` string (tests, and embedders that name their own build).
+pub fn program_id_for<'a>(pack: &'a [u8], version: &'a str) -> Result<ProgramId<'a>, Reason> {
+    #[cfg(target_pointer_width = "64")]
+    {
+        let layout = contract_layout().map_err(|e| Reason::Layout(e.to_string()))?;
+        Ok(ProgramId {
+            pack,
+            version,
+            layout_hash: layout.hash(),
+        })
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        let _ = (pack, version);
+        Err(Reason::Layout(
+            "compiled code is for 64-bit targets; this runtime is not one".to_string(),
+        ))
+    }
+}
 
 /// What `activate` can be given besides the root.
 #[derive(Default)]
 pub struct ActivateOptions<'a> {
+    /// `activate_record` only: accept an object built in ThreadSanitizer hook mode (a test
+    /// configuration whose table needs the sanitizer's hooks). Off for every production runner.
+    pub allow_hook_mode: bool,
     /// Further values for the const table, after the plan's own (which `activate` reads from the
     /// machine's globals): each value with its declared type, for the program path only (the
     /// record path has no types to compute an expectation from). Each must be a frozen aggregate
@@ -151,6 +194,12 @@ pub enum Reason {
     /// their hash, the `IoBlock` abi or size): it must not run (design 7.4.6; `activate_record`
     /// only).
     Layout(String),
+    /// The object was not made from the program the runner loaded, by this `colibri`, with
+    /// options it accepts: its recorded program hash is not the one computed from the pack, this
+    /// build's version and layout, and the options the record holds (design 7.2;
+    /// `activate_record` only). A stale object, an object of another `colibri` build and an
+    /// object built with other options are all this.
+    Program(HashMismatch),
     /// The machine is not idle (see [`Machine::quiesce`]).
     Quiesce(QuiesceError),
     /// The debug leak tracker keeps weak references to every class object.
@@ -219,6 +268,7 @@ impl fmt::Display for Reason {
         match self {
             Reason::Object(why) => write!(f, "{why}"),
             Reason::Layout(why) => write!(f, "{why}"),
+            Reason::Program(why) => write!(f, "{why}"),
             Reason::Quiesce(e) => write!(f, "{e}"),
             Reason::LeakTracker => write!(
                 f,
@@ -1521,15 +1571,20 @@ pub fn activate(
 
 /// [`activate`] for a runner that has the object record and no program (design 8.3 and 7.4.6):
 /// the expectations are the record's activation plan, and the record must be one this runtime
-/// can run. Refused, with the root released as always: a record that is not one
-/// ([`Reason::Object`]: not a record, another format, damaged, or a plan that does not decode),
-/// compiled for another `IoBlock` abi or size, or another layout than the running binary's
-/// ([`Reason::Layout`]: the numbers and their hash, design 7.4.6). `object` is the record
-/// ([`colibri_rt_abi::object`]): the bytes of the symbol `colibri_object`.
+/// can run **and one that was made from the program the runner loaded**. Refused, with the root
+/// released as always: a record that is not one ([`Reason::Object`]: not a record, another
+/// format, damaged, or a plan that does not decode), compiled for another `IoBlock` abi or size,
+/// or another layout than the running binary's ([`Reason::Layout`]: the numbers and their hash,
+/// design 7.4.6), or whose recorded program hash is not `program`'s ([`Reason::Program`]: a stale
+/// object, another `colibri`, other build options, design 7.2). `object` is the record
+/// ([`colibri_rt_abi::object`]): the bytes of the symbol `colibri_object`, of the known size the
+/// linked static has (read with the safe [`ObjectView::parse`]); `program` is [`program_id`] of
+/// the pack the runner loaded.
 pub fn activate_record(
     machine: &mut Machine,
     fiber: &mut VmFiber,
     object: &[u8],
+    program: &ProgramId<'_>,
     root: Value,
     opts: ActivateOptions<'_>,
 ) -> Result<Activation, ActivateError> {
@@ -1538,7 +1593,7 @@ pub fn activate_record(
         reason,
     };
     let plan = if opts.const_roots.is_empty() {
-        read_record(object).map_err(refuse)
+        read_record(object, program, opts.allow_hook_mode).map_err(refuse)
     } else {
         Err(refuse(Reason::Object(
             "extra const roots have a declared type, which only the program path can compute an \
@@ -1555,10 +1610,24 @@ pub fn activate_record(
     }
 }
 
-/// Checks the record and decodes its plan.
-fn read_record(object: &[u8]) -> Result<Plan, Reason> {
+/// The activation plan of an object record (checked with [`ObjectView::parse`]): what a runner
+/// keeps to check the arguments of an entry ([`check_handle_param`]).
+pub fn plan_of_record(object: &[u8]) -> Result<Plan, Reason> {
+    let view = ObjectView::parse(object).map_err(|e| Reason::Object(e.to_string()))?;
+    Plan::decode(view.plan()).map_err(|e| Reason::Object(e.to_string()))
+}
+
+/// Checks the record (the layout first, which names the number that differs, then the program
+/// hash) and decodes its plan.
+fn read_record(
+    object: &[u8],
+    program: &ProgramId<'_>,
+    allow_hook_mode: bool,
+) -> Result<Plan, Reason> {
     let view = ObjectView::parse(object).map_err(|e| Reason::Object(e.to_string()))?;
     check_layout(view.io_abi(), view.layout_bytes(), view.layout_hash())?;
+    view.check_program(program, allow_hook_mode)
+        .map_err(Reason::Program)?;
     Plan::decode(view.plan()).map_err(|e| Reason::Object(e.to_string()))
 }
 
@@ -1948,13 +2017,32 @@ fn keep_displaced(displaced: &mut Vec<Value>, old: Value, new_at: Option<usize>)
 /// the call (an `Atomic`, a `ParamValues`) must have the kind its declared type needs, because
 /// compiled code never reads `kind` (design 7.4.1). The graph's own handles are checked by
 /// `activate`; this is for the arguments, which are not part of the graph.
-pub fn check_handle_param(program: &Program, ty: &Ty, v: &Value) -> Result<(), ActivateError> {
+///
+/// The declared type comes from the activation plan ([`Plan::entries`], which the build records
+/// for every entry of the object), so a runner without the program or the compiler makes the same
+/// check: `fn_id` is the entry function and `index` the position of the parameter in its
+/// signature. A function or parameter the plan does not have is refused ([`Reason::Object`]), and
+/// so is a parameter that is not a handle ([`Reason::UnsupportedHandle`]).
+pub fn check_handle_param(
+    plan: &Plan,
+    fn_id: u32,
+    index: usize,
+    v: &Value,
+) -> Result<(), ActivateError> {
     let fail = |reason| ActivateError {
         path: "argument".to_string(),
         reason,
     };
-    let Some(want) = handle_kind(ty) else {
-        return Err(fail(Reason::UnsupportedHandle(ty.render(&program.types))));
+    let Some(param) = plan.entries.get(&fn_id).and_then(|ps| ps.get(index)) else {
+        return Err(fail(Reason::Object(format!(
+            "the object has no parameter {index} of function {fn_id} (the plan lists the \
+             parameters of its entries only)"
+        ))));
+    };
+    let want = match &param.expect {
+        Ok(Expect::Handle(k)) => *k,
+        Ok(_) => return Err(fail(Reason::UnsupportedHandle(param.ty.clone()))),
+        Err(reason) => return Err(fail(reason.clone())),
     };
     match v {
         Value::Sync(h) if h.kind() == want => Ok(()),
@@ -1963,7 +2051,7 @@ pub fn check_handle_param(program: &Program, ty: &Ty, v: &Value) -> Result<(), A
             found: h.kind(),
         })),
         other => Err(fail(Reason::WrongTag {
-            expected: ty.render(&program.types),
+            expected: param.ty.clone(),
             found: tag_name(other),
         })),
     }

@@ -55,7 +55,7 @@ pub(super) fn gate_every_target(
         // to the module's own bound (`a_bound_over_the_limit...`) is about that bound.
         spec.options = Options {
             stack_limit: u64::MAX,
-            ..*options
+            ..options.clone()
         };
         if let Err(e) = emit_object(program, &spec, &|s| line_in(sources, s)) {
             panic!("the object for {}: {e}", target.triple());
@@ -70,6 +70,33 @@ pub(super) fn emit(
     roots: &[&str],
     exports: Exports,
 ) -> super::Emitted {
+    emit_with_hash(h, target, roots, exports, &HASH)
+}
+
+/// The pack the objects of the tests that activate from a record claim to be made from.
+pub(super) const PACK: &[u8] = b"the pack of the object tests";
+
+/// [`emit`] with the program hash of `PACK`, the default options and this build's version: what
+/// a runner that loaded `PACK` accepts.
+pub(super) fn emit_for_pack(
+    h: &Harness,
+    target: Target,
+    roots: &[&str],
+    exports: Exports,
+) -> super::Emitted {
+    let hash = Options::default()
+        .program_hash(PACK, crate::activate::VERSION)
+        .expect("the layout");
+    emit_with_hash(h, target, roots, exports, &hash)
+}
+
+fn emit_with_hash(
+    h: &Harness,
+    target: Target,
+    roots: &[&str],
+    exports: Exports,
+    hash: &[u8; 32],
+) -> super::Emitted {
     let entries: Vec<EntrySpec> = roots
         .iter()
         .enumerate()
@@ -79,7 +106,7 @@ pub(super) fn emit(
             root: h.fn_id(n),
         })
         .collect();
-    let mut spec = ObjectSpec::new(target, &HASH, &entries);
+    let mut spec = ObjectSpec::new(target, hash, &entries);
     spec.exports = exports;
     emit_object(&h.program, &spec, &|s| line_in(&h.sources, s))
         .unwrap_or_else(|e| panic!("{}: {e}", target.triple()))
@@ -1972,7 +1999,7 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         use super::super::tests_const::{ROOTS, harness};
         use crate::activate::{ActivateOptions, activate_record};
         let mut h = harness();
-        let e = emit(&h, HOST, &ROOTS, Exports::Dynamic);
+        let e = emit_for_pack(&h, HOST, &ROOTS, Exports::Dynamic);
         let dir = Dir::new();
         let Some(so) = link(&e.bytes, &dir) else {
             return;
@@ -1997,6 +2024,7 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
             &mut h.machine,
             &mut h.fiber,
             blob,
+            &crate::activate::program_id(PACK).expect("a 64-bit target"),
             root,
             ActivateOptions::default(),
         )

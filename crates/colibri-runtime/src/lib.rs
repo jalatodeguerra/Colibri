@@ -403,7 +403,10 @@ pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplErrorKind, ReplOutput, ReplValue};
 pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
-pub use vm::{ActivateError, ActivateReason, Activation, ActivationStats};
+pub use vm::{
+    ActivateError, ActivateReason, Activation, ActivationPlan, ActivationStats, HashMismatch,
+    ParamPlan, PlanError, ProgramId, check_handle_param, plan_of, program_id,
+};
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Failed, HostModule, LoopWaker,
     MainLoop, MainLoopError, Module, Quiescence, RemoteLoop, SessionCheck, SessionError, Step,

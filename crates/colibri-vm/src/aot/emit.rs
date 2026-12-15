@@ -137,7 +137,9 @@ pub struct EntrySpec {
 pub struct ObjectSpec<'a> {
     pub target: Target,
     /// The program hash the build computed (design 7.2), recorded as it is: 32 bytes (the
-    /// format has room for no other width, [`PROGRAM_HASH_LEN`]).
+    /// format has room for no other width, [`PROGRAM_HASH_LEN`]). It must have been computed with
+    /// `options` ([`Options::program_hash`]): the record holds the options too, and `activate`
+    /// recomputes the hash from them.
     pub program_hash: &'a [u8; PROGRAM_HASH_LEN],
     pub entries: &'a [EntrySpec],
     /// Functions to compile besides the entries' roots (and what they call).
@@ -261,7 +263,7 @@ pub fn emit_object(
     let options = Options {
         function_linkage: Linkage::Local,
         capture_unwind: true,
-        ..spec.options
+        ..spec.options.clone()
     };
     let compiled = compile_with(&mut module, prog, &roots, line_of, &options)?;
 
@@ -296,10 +298,15 @@ pub fn emit_object(
             key: e.key,
             role: e.role,
             fn_id: e.root.0,
+            budget: compiled.budget[&e.root],
         })
         .collect();
-    let plan = Plan::from_program(prog, &compiled.consts).encode();
-    let recorded_hash = options.bind_program_hash(spec.program_hash);
+    let entry_roots: Vec<FnId> = spec.entries.iter().map(|e| e.root).collect();
+    let plan = Plan::from_program(prog, &compiled.consts)
+        .with_entries(prog, &entry_roots)
+        .encode();
+    let recorded_hash = *spec.program_hash;
+    let build_options = options.build_options().encode();
     let (blob, slots) = build_blob(&BlobParts {
         layout_hash,
         layout: &layout_bytes,
@@ -308,6 +315,7 @@ pub fn emit_object(
         fns: &fns,
         stack_bound: compiled.stack.bound,
         largest_frame: compiled.stack.largest_frame,
+        options: &build_options,
         literals: &compiled.literals,
         plan: &plan,
     })

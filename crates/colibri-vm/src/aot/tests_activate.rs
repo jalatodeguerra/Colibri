@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use colibri_check::types::{BUFFER_TYPE, IntTy, Ty};
+use colibri_check::types::{BUFFER_TYPE, Ty};
 use colibri_core::buf::{BufObj, ElemKind};
 use colibri_core::heap::{ClassObj, ListObj, freeze_deep};
 use colibri_core::release::Release;
@@ -54,6 +54,7 @@ fn process(p: Proc, x: float) -> float {
 }
 fn put_table(p: Proc, v: float) { p.table[0] = v }
 fn put_xs(p: Proc, v: float) { p.xs[0] = v }
+fn tick(a: Atomic[int], p: ParamValues, n: int) -> int { return n }
 fn boom(p: Proc, d: int) -> int { return p.count / d }
 fn table() -> List[float] { return TABLE }
 
@@ -295,7 +296,7 @@ fn what_the_design_refuses_is_refused_by_type_with_the_path() {
 
 #[test]
 fn a_value_that_is_not_what_the_field_promises_is_refused() {
-    let mut h = Harness::new(PROC, &["process", "put_table", "put_xs"]);
+    let mut h = Harness::new(PROC, &["process", "put_table", "put_xs", "tick"]);
     // (what to poke, the error's path, a test of the reason)
     type Poke = (
         &'static str,
@@ -747,15 +748,21 @@ fn a_handle_of_the_wrong_kind_is_refused_wherever_it_is() {
 }
 
 #[test]
-fn the_handle_check_for_a_parameter() {
-    use colibri_check::types::{ATOMIC_TYPE, PARAM_VALUES_TYPE};
+fn the_handle_check_for_a_parameter_reads_the_plan_and_not_the_program() {
+    use crate::activate::{ParamPlan, Plan, expectation};
+    use colibri_check::types::ATOMIC_TYPE;
     use colibri_core::sync::{KIND_INT, KIND_PARAMS};
     let h = proc_harness();
-    let int = Ty::Adt(ATOMIC_TYPE, vec![Ty::Int(IntTy::I64)]);
-    let params = Ty::Adt(PARAM_VALUES_TYPE, Vec::new());
+    let tick = h.fn_id("tick").0;
+    // What the build records for the entry `tick(a: Atomic[int], p: ParamValues, n: int)`.
+    let mut plan =
+        Plan::from_program(&h.program, &[]).with_entries(&h.program, &[h.fn_id("tick")]);
+    // The runner has the record and nothing else: the plan goes through its encoding.
+    plan = Plan::decode(&plan.encode()).expect("the plan decodes");
     let good = syn_handle(KIND_INT);
-    check_handle_param(&h.program, &int, &good).expect("the right kind");
-    let e = check_handle_param(&h.program, &params, &good).expect_err("the wrong kind");
+    check_handle_param(&plan, tick, 0, &good).expect("the right kind");
+    // The wrong kind for `p: ParamValues`.
+    let e = check_handle_param(&plan, tick, 1, &good).expect_err("the wrong kind");
     assert_eq!(
         e.reason,
         Reason::WrongHandleKind {
@@ -763,11 +770,30 @@ fn the_handle_check_for_a_parameter() {
             found: KIND_INT
         }
     );
-    let e = check_handle_param(&h.program, &int, &CoValue::Int(1)).expect_err("not a handle");
-    assert!(matches!(e.reason, Reason::WrongTag { .. }));
-    let e = check_handle_param(&h.program, &Ty::Adt(ATOMIC_TYPE, vec![Ty::Str]), &good)
-        .expect_err("no compiled form");
-    assert!(matches!(e.reason, Reason::UnsupportedHandle(_)));
+    // Not a handle at all.
+    let e = check_handle_param(&plan, tick, 0, &CoValue::Int(1)).expect_err("not a handle");
+    assert!(
+        matches!(&e.reason, Reason::WrongTag { expected, .. } if expected == "Atomic[int]"),
+        "{e}"
+    );
+    // A parameter that is no handle (`n: int`), a parameter and a function the plan lacks.
+    let e = check_handle_param(&plan, tick, 2, &good).expect_err("an int is no handle");
+    assert!(matches!(e.reason, Reason::UnsupportedHandle(_)), "{e}");
+    for (f, i) in [(tick, 3), (tick + 1000, 0)] {
+        let e = check_handle_param(&plan, f, i, &good).expect_err("not in the plan");
+        assert!(matches!(e.reason, Reason::Object(_)), "{e}");
+    }
+    // An `Atomic` of a type with no compiled form.
+    let ty = Ty::Adt(ATOMIC_TYPE, vec![Ty::Str]);
+    plan.entries.insert(
+        9999,
+        vec![ParamPlan {
+            ty: ty.render(&h.program.types),
+            expect: expectation(&h.program, &ty),
+        }],
+    );
+    let e = check_handle_param(&plan, 9999, 0, &good).expect_err("no compiled form");
+    assert!(matches!(e.reason, Reason::UnsupportedHandle(_)), "{e}");
 }
 
 #[test]
