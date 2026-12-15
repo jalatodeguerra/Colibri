@@ -994,7 +994,7 @@ impl<'a, 'b> Em<'a, 'b> {
     /// each is sequentially consistent, which implies every one of those (the same instruction
     /// on x86-64 for the loads and read-modify-writes, `ldar`/`stlr`/`ldaxr`+`stlxr` or the
     /// `lse` forms on aarch64). So compiled code may order more than the core promises and never
-    /// less; the cost of the stronger store on x86-64 is one `xchg`.
+    /// less; the cost of the stronger store on x86-64 is the `mfence` after its `mov`.
     fn sync_op(
         &mut self,
         pc: usize,

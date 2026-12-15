@@ -545,31 +545,21 @@ fn row_sync_handles_in_a_field_and_a_list_are_the_interpreters() {
     h.check_state("calls", &a, &b, &[Arg::Int(2)]);
 }
 
-/// A handle that is not a `bool`, an `int` or a `float` of an `Atomic` has no compiled form (the
-/// checker refuses the others too), and `==` of two handles is not lowered.
+/// `==` and `!=` of two handles (whether they name the same cell) are not lowered: the refusal
+/// names the operator. A handle as a result is one machine word and compiles.
 #[test]
 fn what_is_still_refused_names_the_form() {
-    for (src, root, part) in [
-        (
-            "fn f(a: Atomic[int], b: Atomic[int]) -> bool { return a == b }",
-            "f",
-            "",
-        ),
-        (
-            "fn f(a: Atomic[float]) -> Atomic[float] { return a }\nfn g(a: Atomic[float]) -> float { return f(a).load() }",
-            "g",
-            "",
-        ),
-    ] {
-        let r = Harness::try_new(src, &[root]);
-        // The second compiles (a handle is a result of one machine word); the first does not.
-        if src.contains("==") {
-            let e = r.err().expect("`==` of two handles is refused").to_string();
-            assert!(e.contains(part), "{e}");
-        } else {
-            assert!(r.is_ok());
-        }
+    for op in ["==", "!="] {
+        let src = format!("fn f(a: Atomic[int], b: Atomic[int]) -> bool {{ return a {op} b }}");
+        let e = Harness::try_new(&src, &["f"])
+            .err()
+            .unwrap_or_else(|| panic!("`{op}` of two handles compiled"))
+            .to_string();
+        assert!(e.contains("operator"), "{op}: {e}");
     }
+    let src = "fn f(a: Atomic[float]) -> Atomic[float] { return a }\n\
+               fn g(a: Atomic[float]) -> float { return f(a).load() }";
+    assert!(Harness::try_new(src, &["g"]).is_ok());
 }
 
 // ---- the layout contract ----
@@ -698,6 +688,20 @@ fn every_sync_program_is_an_object_without_undefined_symbols_on_every_target() {
     }
 }
 
+/// The bytes of the code sections of an object (not its headers, symbols or data, whose bytes
+/// could look like an instruction).
+fn text_of(object: &[u8]) -> Vec<u8> {
+    use object::{Object, ObjectSection, SectionKind};
+    let file = object::File::parse(object).expect("an object");
+    let text: Vec<u8> = file
+        .sections()
+        .filter(|s| s.kind() == SectionKind::Text)
+        .flat_map(|s| s.data().expect("section data").to_vec())
+        .collect();
+    assert!(!text.is_empty(), "an object with code");
+    text
+}
+
 fn words32(bytes: &[u8]) -> Vec<u32> {
     bytes
         .as_chunks::<4>()
@@ -721,7 +725,7 @@ fn has_word(words: &[u32], mask: u32, value: u32) -> bool {
 #[test]
 fn the_accesses_are_atomic_instructions_of_the_ordering_that_core_promises() {
     let h = harness();
-    let a64 = |names: &[&str]| words32(&emit(&h, Target::Aarch64LinuxGnu, names));
+    let a64 = |names: &[&str]| words32(&text_of(&emit(&h, Target::Aarch64LinuxGnu, names)));
     // ldar x, [x]: 1100 1000 110 11111 1 11111 Rn Rt.
     const LDAR: (u32, u32) = (0xffff_fc00, 0xc8df_fc00);
     // stlr x, [x]: 1100 1000 100 11111 1 11111 Rn Rt.
@@ -756,7 +760,7 @@ fn the_accesses_are_atomic_instructions_of_the_ordering_that_core_promises() {
         );
     }
     // x86-64: `lock xadd` (F0 REX 0F C1), `xchg` (REX 87), `lock cmpxchg` (F0 REX 0F B1).
-    let x = |names: &[&str]| emit(&h, Target::X86_64LinuxGnu, names);
+    let x = |names: &[&str]| text_of(&emit(&h, Target::X86_64LinuxGnu, names));
     let add = x(&["add_i"]);
     assert!(
         add.windows(4)
@@ -774,16 +778,40 @@ fn the_accesses_are_atomic_instructions_of_the_ordering_that_core_promises() {
         swap.windows(2).any(|w| w[0] & 0xf0 == 0x40 && w[1] == 0x87),
         "xchg"
     );
-    // The store is the sequentially consistent one: a `mov` and an `mfence` (`0F AE F0`); a plain
-    // `mov` alone would be a release store, and a non-atomic store the same bytes.
+    // The store is the sequentially consistent one: a `mov` and an `mfence` (`0F AE F0`, what
+    // Cranelift emits) or an `xchg` (what other compilers emit); a plain `mov` alone would be a
+    // release store, and a non-atomic store the same bytes.
     let st = x(&["st_i"]);
     assert!(
-        st.windows(3).any(|w| w == [0x0f, 0xae, 0xf0]),
-        "a store is followed by a fence"
+        st.windows(3).any(|w| w == [0x0f, 0xae, 0xf0])
+            || st.windows(2).any(|w| w[0] & 0xf0 == 0x40 && w[1] == 0x87),
+        "a store is followed by a fence, or is an `xchg`"
     );
 }
 
 // ---- two threads ----
+
+/// The loop budget of a call of the two-thread tests: far more than any of them charges (a
+/// counted loop charges its `n`, at most `4 * ROUNDS`; `cas_inc` adds one `while` back edge per
+/// failed attempt, and an attempt fails only when the other thread changed the cell since the
+/// load, at most `2 * ROUNDS` times), so a compiled loop that does not end (a compare-exchange
+/// that reports failure after swapping) is a `BUDGET` fault, not a test that never returns.
+const BUDGET: i64 = 16 * ROUNDS;
+
+/// A block for a call of the two-thread tests: no channels, the budget [`BUDGET`].
+fn thread_io() -> IoBlock {
+    let mut io = IoBlock::empty();
+    io.budget = BUDGET;
+    io
+}
+
+/// Waits until `until` holds or `thread` has ended (a thread that panicked never makes `until`
+/// hold: the test then fails at its `join` instead of spinning for ever).
+fn spin_until<T>(thread: &std::thread::ScopedJoinHandle<'_, T>, mut until: impl FnMut() -> bool) {
+    while !until() && !thread.is_finished() {
+        std::hint::spin_loop();
+    }
+}
 
 /// A raw call of a compiled function from another thread.
 ///
@@ -791,7 +819,7 @@ fn the_accesses_are_atomic_instructions_of_the_ordering_that_core_promises() {
 /// `code` must be the address of a function with the signature `(io, handle, i64, i64) -> i64`
 /// that stays valid for the call.
 unsafe fn call_hammer(code: usize, h: &Rc<SyncHandle>, a: i64, b: i64) -> (i64, IoBlock) {
-    let mut io = IoBlock::empty();
+    let mut io = thread_io();
     // SAFETY: the caller's contract; `io` is a live block, `h` a live handle (its address is
     // what a compiled function takes for an `Atomic`).
     let r = unsafe {
@@ -906,7 +934,12 @@ fn compiled_code_on_a_thread_and_the_embedding_api_on_another_count_exactly() {
         }
         compiled.join().expect("the compiled thread ran")
     });
-    assert!(tries >= ROUNDS, "one try per increment at least: {tries}");
+    // One try per increment, and one more for each time the host changed the cell between the
+    // load and the compare-exchange (the host changes it `2 * ROUNDS` times).
+    assert!(
+        (ROUNDS..=3 * ROUNDS).contains(&tries),
+        "one try per increment at least, a failed try per change at most: {tries}"
+    );
     let want = ROUNDS * (1 + 10 + 100 + 1000);
     assert_eq!(
         cell.bits.load(Ordering::SeqCst) as i64,
@@ -942,12 +975,13 @@ fn a_cell_is_never_torn_in_either_direction() {
                 done.store(true, Ordering::Release);
             })
         };
-        while !done.load(Ordering::Acquire) {
+        spin_until(&writer, || {
             let v = cell.bits.load(Ordering::Acquire) as i64;
             if v != x && v != -x && v != 0 {
                 seen_bad.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            done.load(Ordering::Acquire)
+        });
         writer.join().unwrap();
     });
     assert_eq!(seen_bad.load(Ordering::SeqCst), 0, "a torn store");
@@ -1006,14 +1040,15 @@ fn a_parameter_table_is_shared_between_compiled_code_and_the_host_without_tearin
             })
         };
         let mut bad = 0;
-        while !done.load(Ordering::Acquire) {
+        spin_until(&w, || {
             for i in 0..k {
                 let v = table.get(i).unwrap();
                 if v != x && v != y && v != 0.0 {
                     bad += 1;
                 }
             }
-        }
+            done.load(Ordering::Acquire)
+        });
         w.join().unwrap();
         bad
     });
@@ -1079,7 +1114,7 @@ fn a_value_published_before_a_flag_is_there_when_the_flag_is_seen() {
                 s.spawn(move || {
                     let d = SyncHandle::atomic(KIND_INT, data).unwrap();
                     let f = SyncHandle::atomic(KIND_BOOL, flag).unwrap();
-                    let mut io = IoBlock::empty();
+                    let mut io = thread_io();
                     // SAFETY: `publish` is `(io, Atomic[int], Atomic[bool], int) -> int`.
                     unsafe {
                         std::mem::transmute::<
@@ -1097,12 +1132,14 @@ fn a_value_published_before_a_flag_is_there_when_the_flag_is_seen() {
                     assert_eq!(io.fault.code, FAULT_NONE);
                 })
             };
-            while flag.bits.load(Ordering::Acquire) == 0 {
-                std::hint::spin_loop();
-            }
-            let v = data.bits.load(Ordering::Relaxed);
+            spin_until(&t, || flag.bits.load(Ordering::Acquire) != 0);
+            // The value next to the flag that an acquire load saw. (The thread may have ended
+            // before this side saw its flag, or panicked: `join` says so, and after it the
+            // value is read again, ordered by the join.)
+            let early =
+                (flag.bits.load(Ordering::Acquire) != 0).then(|| data.bits.load(Ordering::Relaxed));
             t.join().unwrap();
-            v
+            early.unwrap_or_else(|| data.bits.load(Ordering::Relaxed))
         });
         assert_eq!(seen as i64, round + 1);
     }
