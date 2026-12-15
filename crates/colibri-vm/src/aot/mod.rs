@@ -77,6 +77,9 @@ mod tests_num;
 mod tests_obj;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_sync;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_vec;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -99,6 +102,20 @@ pub use emit::{Emitted, EntrySpec, Exports, ObjectSpec, Target, emit_object};
 pub use host::MATH_HOST_FNS;
 use kinds::FnInfo;
 pub use kinds::Refusal;
+
+/// The handle kind number (the layout contract's `sync.kind.*`: `colibri_core::sync::KIND_BOOL`,
+/// `KIND_INT`, `KIND_FLOAT`, `KIND_PARAMS`) that a field, parameter or element of type `ty` must
+/// hold, or `None` when `ty` is not an `Atomic[bool]`, `Atomic[int]`, `Atomic[float]` or a
+/// `ParamValues`. Compiled code does not read the `kind` word of a handle (the checker typed
+/// every access); the activate-time walk (design 8.3) compares it with this number for every
+/// handle it finds, so that a host that put an `Atomic[bool]` where the program says
+/// `Atomic[int]` is refused instead of being read as the wrong type.
+pub fn sync_handle_kind(program: &Program, ty: &colibri_check::types::Ty) -> Option<u32> {
+    match kinds::kind_of(program, ty) {
+        Ok(kinds::Kind::Sync(h)) => Some(h.code()),
+        _ => None,
+    }
+}
 
 use crate::compile::{CompileEnv, compile_body};
 

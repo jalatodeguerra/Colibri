@@ -406,6 +406,8 @@ impl Harness {
                 Arg::Bool(b) => vec![Raw::I(u64::from(*b))],
                 Arg::Ref(CoValue::Obj(o)) => vec![Raw::I(Rc::as_ptr(o) as usize as u64)],
                 Arg::Ref(CoValue::List(l)) => vec![Raw::I(Rc::as_ptr(l) as usize as u64)],
+                // The address of the `SyncHandle`, as a field's handle is read.
+                Arg::Ref(CoValue::Sync(h)) => vec![Raw::I(Rc::as_ptr(h) as usize as u64)],
                 Arg::Ref(other) => panic!("not a reference argument: {other:?}"),
                 Arg::Buf(b) => view_words(b).map(Raw::I).to_vec(),
                 Arg::View(p, n) => vec![Raw::I(*p as usize as u64), Raw::I(*n), Raw::I(0)],
@@ -463,6 +465,19 @@ impl Harness {
             // and the test passes arguments of those types), and `io` is a live block.
             unsafe { invoke(call.code, io, &call.raw, ret_ty) }
         }
+    }
+
+    /// The address of the compiled code of `name` in the in-process module (valid while the
+    /// harness lives; the two-thread tests call it from another thread).
+    pub(super) fn code_of(&self, name: &str) -> *const u8 {
+        let id = self.fn_id(name);
+        let lowered = self
+            .compiled
+            .functions
+            .iter()
+            .find(|l| l.fn_id == id)
+            .unwrap_or_else(|| panic!("{name} was not compiled"));
+        self.module.get_finalized_function(lowered.func)
     }
 
     /// The block a compiled call is run with: no channels or events, the table of the test.
@@ -681,7 +696,7 @@ unsafe fn invoke(
 
 // ---- inputs ----
 
-const INTS: [i64; 17] = [
+pub(super) const INTS: [i64; 17] = [
     0,
     1,
     -1,
@@ -703,7 +718,7 @@ const INTS: [i64; 17] = [
 
 /// With two NaNs of different payloads and signs among them: the pairs show which operand's
 /// payload an operation keeps, in both.
-const FLOATS: [f64; 16] = [
+pub(super) const FLOATS: [f64; 16] = [
     0.0,
     -0.0,
     1.0,
@@ -1490,6 +1505,8 @@ pub(super) fn contents(v: &CoValue) -> Vec<u64> {
         CoValue::Float(f) => out.push(f.to_bits()),
         CoValue::Bool(b) => out.push(u64::from(*b)),
         CoValue::Obj(_) | CoValue::List(_) => out.extend(contents(x)),
+        // A handle: its kind and the bits of every cell it names.
+        CoValue::Sync(h) => out.extend(super::tests_sync::sync_words(h)),
         // A buffer: its length, whether it is frozen, and its elements as words (the last one
         // padded with zeros).
         CoValue::Buf(b) => {
@@ -3169,11 +3186,29 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
             "num_method_saturating_and_pow",
             "pow_is_the_interpreters_with_its_two_faults",
         ),
+        // Row 7c part 2: the `Atomic` and `ParamValues` handles.
+        (
+            "atomic_load_store_swap",
+            "row_atomic_load_store_swap_is_the_interpreters",
+        ),
+        (
+            "atomic_fetch_add_compare_exchange",
+            "row_atomic_fetch_add_and_compare_exchange_are_the_interpreters",
+        ),
+        (
+            "param_values_get_set_len",
+            "row_param_values_get_set_len_are_the_interpreters_with_the_bounds_fault",
+        ),
+        (
+            "sync_handles_in_a_field",
+            "row_sync_handles_in_a_field_and_a_list_are_the_interpreters",
+        ),
     ];
     let files = [
         include_str!("tests.rs"),
         include_str!("tests_buf.rs"),
         include_str!("tests_num.rs"),
+        include_str!("tests_sync.rs"),
     ];
     for (row, test) in covered {
         let found = files.iter().any(|file| {
@@ -3193,11 +3228,6 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         "math_module_functions",
         "math_module_functions_that_check_their_arguments",
         "f32_widens_to_float",
-        // 7c part 2: `Atomic` and `ParamValues` (the interpreter runs them; `Op::Sync` is not lowered).
-        "atomic_load_store_swap",
-        "atomic_fetch_add_compare_exchange",
-        "param_values_get_set_len",
-        "sync_handles_in_a_field",
     ];
     let mut want = m1_rows();
     want.sort();
@@ -3209,24 +3239,4 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         .collect();
     have.sort();
     assert_eq!(have, want);
-}
-
-/// `ParamValues` and `Atomic[T]` are `Value::Sync` handles, not class objects: until part 2 of
-/// row 7c lowers them, a function that takes, returns or holds one is not compiled. (Without the
-/// type arguments of an `Atomic`, a `ParamValues` passed as a `Kind::Obj`, a `ClassObj` it is
-/// not.)
-#[test]
-fn a_sync_handle_has_no_compiled_form_yet() {
-    for src in [
-        "@realtime\nfn f(p: ParamValues) -> int {\n    return 1\n}\n",
-        "@realtime\nfn f(p: ParamValues) -> ParamValues {\n    return p\n}\n",
-        "@realtime\nfn f(a: Atomic[float]) -> int {\n    return 1\n}\n",
-        "class Holder { p: ParamValues }\n@realtime\nfn f(h: Holder) -> int {\n    let p = h.p\n    return 1\n}\n",
-    ] {
-        let m = match Harness::try_new(src, &["f"]) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("compiled: {src}"),
-        };
-        assert!(m.contains("row 7c"), "{src}: {m}");
-    }
 }

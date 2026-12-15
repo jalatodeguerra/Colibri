@@ -28,7 +28,8 @@ use colibri_rt_abi::{
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, Value,
+    AbiParam, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type,
+    Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
@@ -37,15 +38,15 @@ mod vector;
 
 use super::contract::Contract;
 use super::host::{self, Conv, IntrinsicCall, Lowering, MathHost};
-use super::kinds::{Eff, FnInfo, Kind, Refusal, Reg, Slot};
-use crate::bytecode::{BufKind, Op};
+use super::kinds::{Eff, FnInfo, Handle, Kind, Refusal, Reg, Slot};
+use crate::bytecode::{BufKind, Op, SyncKind};
 
 /// The Cranelift types of the machine values of a value of `k`: none for `()`, three for a
 /// buffer (address, length, frozen byte), one for every other kind.
 pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
     match k {
         Kind::Unit | Kind::Lit(_) => vec![],
-        Kind::Int | Kind::Obj(_) | Kind::List(_) => vec![I64],
+        Kind::Int | Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) => vec![I64],
         Kind::Float => vec![F64],
         Kind::F32 => vec![F32],
         Kind::Bool => vec![I8],
@@ -115,6 +116,16 @@ fn el_size(el: ElemKind) -> i64 {
 /// `u64`).
 fn int_range(ty: IntTy) -> (i64, i64) {
     (ty.min() as i64, ty.max() as i64)
+}
+
+/// The kind of the value an `Atomic[T]` holds.
+fn kind_of_cell(h: Handle) -> Kind {
+    match h {
+        Handle::Bool => Kind::Bool,
+        Handle::Int => Kind::Int,
+        Handle::Float => Kind::Float,
+        Handle::Params => unreachable!("a table has no cell"),
+    }
 }
 
 /// The kind of an element in a register (see [`kinds::elem_kind`]).
@@ -809,7 +820,7 @@ impl<'a, 'b> Em<'a, 'b> {
             Kind::Float => self.b.ins().load(F64, flags(), base, off + ct.value_word),
             Kind::Int => self.b.ins().load(I64, flags(), base, off + ct.value_word),
             Kind::Bool => self.b.ins().load(I8, flags(), base, off + ct.value_byte),
-            Kind::Obj(_) | Kind::List(_) => {
+            Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) => {
                 let w = self.b.ins().load(I64, flags(), base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
             }
@@ -875,6 +886,195 @@ impl<'a, 'b> Em<'a, 'b> {
         let held = self.fault_block(FAULT_HELD_LIST, self.an.lines[pc]);
         self.b.ins().brif(frozen, fz, &[], held, &[]);
         self.b.switch_to_block(cont);
+    }
+
+    // ---- the `Atomic` and `ParamValues` handles ----
+
+    /// The address of the payload of the handle in register `h`: one load of the handle's
+    /// `payload` word. The word is fixed for the life of the handle (the layout contract), which
+    /// is longer than any borrow of it, so the load is `readonly`.
+    fn sync_payload(&mut self, handle: Value) -> Value {
+        self.b.ins().load(
+            I64,
+            flags().with_readonly(true),
+            handle,
+            self.ct.sync_payload,
+        )
+    }
+
+    /// The address of cell `ix` of the array at `payload`, after the bounds compare: `ix >= len`
+    /// (unsigned, so a negative id too) is the `BOUNDS` fault with the id and the length, as the
+    /// interpreter's `parameter N out of bounds for ParamValues of length L`. `len` and `cells`
+    /// never change once the array is made, hence `readonly`.
+    fn param_cell(&mut self, payload: Value, ix: Value, pc: usize) -> Value {
+        let ct = self.ct;
+        let ro = flags().with_readonly(true);
+        let len = self.b.ins().load(I64, ro, payload, ct.sync_array_len);
+        self.check_bounds(ix, len, pc);
+        let cells = self.b.ins().load(I64, ro, payload, ct.sync_array_cells);
+        let off = self.b.ins().ishl_imm_u(ix, 3);
+        self.b.ins().iadd(cells, off)
+    }
+
+    /// The bits that an `Atomic[T]` stores for `v` (`colibri_core::sync::to_bits`): a `bool` as 0
+    /// or 1, an `int` as itself and a `float` by `f64::to_bits` (a bit cast: a NaN payload and
+    /// `-0.0` stay as they are).
+    fn cell_bits(&mut self, handle: Handle, v: Value) -> Value {
+        match handle {
+            Handle::Bool => self.b.ins().uextend(I64, v),
+            Handle::Int => v,
+            Handle::Float => self.b.ins().bitcast(I64, MemFlagsData::new(), v),
+            Handle::Params => unreachable!("a table has no cell"),
+        }
+    }
+
+    /// The value that cell bits are (`colibri_core::sync::from_bits`): a `bool` is true for any
+    /// nonzero word.
+    fn cell_value(&mut self, handle: Handle, bits: Value) -> Value {
+        match handle {
+            Handle::Bool => self.b.ins().icmp_imm_u(IntCC::NotEqual, bits, 0),
+            Handle::Int => bits,
+            Handle::Float => self.b.ins().bitcast(F64, MemFlagsData::new(), bits),
+            Handle::Params => unreachable!("a table has no cell"),
+        }
+    }
+
+    /// `h.compare_exchange(expected, new)` of an `Atomic[int]` or `Atomic[bool]` on the word at
+    /// `addr`: whether the cell held `expected` and now holds `new`, as `bool`.
+    ///
+    /// An `int` is one compare-and-swap. A `bool` is the interpreter's loop
+    /// (`SyncHandle::compare_exchange`): the cell may hold a nonzero word other than 1 (a host
+    /// filled it), which `load` reads as `true`, so a failure that saw another nonzero word while
+    /// `true` was expected tries again with the word it saw; a cell that holds 0 or 1 takes one
+    /// attempt. Lock-free, and a loop only while another thread keeps changing such a cell.
+    fn compare_exchange(&mut self, handle: Handle, addr: Value, e: Value, n: Value) -> Value {
+        let word = |s: &mut Self, v| s.cell_bits(handle, v);
+        let (e, n) = (word(self, e), word(self, n));
+        let head = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.append_block_param(head, I64);
+        self.b.append_block_param(done, I8);
+        self.b.ins().jump(head, &[e.into()]);
+        self.b.switch_to_block(head);
+        let current = self.b.block_params(head)[0];
+        let seen = self.b.ins().atomic_cas(flags(), addr, current, n);
+        let swapped = self.b.ins().icmp(IntCC::Equal, seen, current);
+        if handle == Handle::Bool {
+            let again = self.b.create_block();
+            let no = self.b.create_block();
+            // Another `true`: `true` was expected (`e != 0`) and the cell held a nonzero word.
+            let seen_true = self.b.ins().icmp_imm_u(IntCC::NotEqual, seen, 0);
+            let want_true = self.b.ins().icmp_imm_u(IntCC::NotEqual, e, 0);
+            let retry = self.b.ins().band(seen_true, want_true);
+            let ok = self.b.create_block();
+            self.b.ins().brif(swapped, ok, &[], again, &[]);
+            self.b.switch_to_block(ok);
+            let one = self.b.ins().iconst(I8, 1);
+            self.b.ins().jump(done, &[one.into()]);
+            self.b.switch_to_block(again);
+            self.b.ins().brif(retry, head, &[seen.into()], no, &[]);
+            self.b.switch_to_block(no);
+            let zero = self.b.ins().iconst(I8, 0);
+            self.b.ins().jump(done, &[zero.into()]);
+        } else {
+            self.b.ins().jump(done, &[swapped.into()]);
+        }
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
+    }
+
+    /// `Op::Sync`: the methods of an `Atomic[T]` and a `ParamValues` (design 8.4), inline atomic
+    /// instructions with no call and no symbol. The handle's payload address is one load, a cell
+    /// is an access at `bits`, a parameter is `cells + 8 * id` after the bounds compare.
+    ///
+    /// **Orderings.** The interpreter's core (`colibri_core::sync`) uses `Acquire` for `load` and
+    /// `ParamValues.get`, `Release` for `store` and `set`, `AcqRel` for `swap`, `fetch_add` and
+    /// `compare_exchange` (failure `Acquire`). Cranelift's atomic instructions
+    /// (`atomic_load`, `atomic_store`, `atomic_rmw`, `atomic_cas`) have no ordering of their own:
+    /// each is sequentially consistent, which implies every one of those (the same instruction
+    /// on x86-64 for the loads and read-modify-writes, `ldar`/`stlr`/`ldaxr`+`stlxr` or the
+    /// `lse` forms on aarch64). So compiled code may order more than the core promises and never
+    /// less; the cost of the stronger store on x86-64 is one `xchg`.
+    fn sync_op(
+        &mut self,
+        pc: usize,
+        st: &[Slot],
+        sk: SyncKind,
+        regs: [Reg; 3],
+    ) -> Result<(), String> {
+        let [x, h, a] = regs;
+        let Kind::Sync(handle) = *kind(st, h) else {
+            unreachable!("the analysis made r{h} a handle")
+        };
+        let hv = self.get(st, h);
+        let payload = self.sync_payload(hv);
+        // The word of a cell (unused by the table's methods).
+        let cell = self
+            .b
+            .ins()
+            .iadd_imm_s(payload, i64::from(self.ct.sync_cell_bits));
+        match sk {
+            SyncKind::Load => {
+                let bits = self.b.ins().atomic_load(I64, flags(), cell);
+                let v = self.cell_value(handle, bits);
+                let k = kind_of_cell(handle);
+                self.set(x, &k, v);
+            }
+            SyncKind::Store => {
+                let v = self.get(st, a);
+                let bits = self.cell_bits(handle, v);
+                self.b.ins().atomic_store(flags(), bits, cell);
+            }
+            SyncKind::Swap => {
+                let v = self.get(st, a);
+                let bits = self.cell_bits(handle, v);
+                let old = self
+                    .b
+                    .ins()
+                    .atomic_rmw(I64, flags(), AtomicRmwOp::Xchg, cell, bits);
+                let v = self.cell_value(handle, old);
+                self.set(x, &kind_of_cell(handle), v);
+            }
+            SyncKind::FetchAdd => {
+                // `Add` wraps, as the interpreter's `fetch_add` does.
+                let d = self.get(st, a);
+                let old = self
+                    .b
+                    .ins()
+                    .atomic_rmw(I64, flags(), AtomicRmwOp::Add, cell, d);
+                self.set(x, &Kind::Int, old);
+            }
+            SyncKind::CompareExchange => {
+                let e = self.get(st, a);
+                let n = self.get(st, a + 1);
+                let r = self.compare_exchange(handle, cell, e, n);
+                self.set(x, &Kind::Bool, r);
+            }
+            SyncKind::ParamGet => {
+                let ix = self.get(st, a);
+                let addr = self.param_cell(payload, ix, pc);
+                let bits = self.b.ins().atomic_load(I64, flags(), addr);
+                let v = self.b.ins().bitcast(F64, MemFlagsData::new(), bits);
+                self.set(x, &Kind::Float, v);
+            }
+            SyncKind::ParamSet => {
+                let ix = self.get(st, a);
+                let v = self.get(st, a + 1);
+                let addr = self.param_cell(payload, ix, pc);
+                let bits = self.b.ins().bitcast(I64, MemFlagsData::new(), v);
+                self.b.ins().atomic_store(flags(), bits, addr);
+            }
+            SyncKind::ParamLen => {
+                let len = self.b.ins().load(
+                    I64,
+                    flags().with_readonly(true),
+                    payload,
+                    self.ct.sync_array_len,
+                );
+                self.set(x, &Kind::Int, len);
+            }
+        }
+        Ok(())
     }
 
     // ---- buffers ----
@@ -1620,6 +1820,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.set(d, &Kind::Float, v);
             }
             Op::Buf { kind: bk, x, b, i } => self.buf_op(pc, st, bk, [x, b, i])?,
+            Op::Sync { kind: sk, x, h, a } => self.sync_op(pc, st, sk, [x, h, a])?,
             Op::Builtin { base, site, .. } => {
                 let (which, _) = host::builtin_site(&self.an.chunk, site)?;
                 self.bulk(pc, st, which, base)?;
