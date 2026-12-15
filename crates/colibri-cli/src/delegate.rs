@@ -229,6 +229,12 @@ pub(crate) fn check_runner(
     if crate::pack::has_pack(&mut file)? {
         return Err(format!("the runner `{shown}` is a built program already"));
     }
+    // A shared library (a runner for `colibri build --lib`) cannot be started.
+    if platform::says_library(&mut file).map_err(read)? {
+        return Err(format!(
+            "the runner `{shown}` is a shared library, not a program this command can start: use a project runner (`colibri bindings -o FILE`)"
+        ));
+    }
     file.rewind().map_err(read)?;
     match platform::runner_version(&mut file).map_err(read)? {
         Some(v) if v == platform::own_version() => {}
@@ -348,6 +354,33 @@ mod tests {
             manifest_wants_bindings(&dir.join("missing.toml")),
             Wants::No
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shared_library_is_no_runner_to_start() {
+        // `run --runner` and `debug --runner` start the runner: a library runner of this
+        // `colibri` (`build --lib`), with the right version, cannot be started.
+        let dir = std::env::temp_dir().join(format!("colibri-delegate-lib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = platform::host_library_header();
+        bytes.extend(
+            format!(
+                "\u{1}colibri-runner-version={}\u{2}",
+                platform::own_version()
+            )
+            .bytes(),
+        );
+        let lib = dir.join("runner");
+        std::fs::write(&lib, &bytes).unwrap();
+        let err = check_runner(&lib, &[]).unwrap_err();
+        assert!(err.contains("is a shared library"), "{err}");
+        // The same file with the header of no library goes on to the checks that follow (here:
+        // the bindings, which a plain file does not hold).
+        bytes[..4].copy_from_slice(b"\0\0\0\0");
+        std::fs::write(&lib, &bytes).unwrap();
+        let err = check_runner(&lib, &[]).unwrap_err();
+        assert!(!err.contains("shared library"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

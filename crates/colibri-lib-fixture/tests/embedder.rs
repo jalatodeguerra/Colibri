@@ -269,6 +269,28 @@ mod linux {
     }
 
     #[test]
+    fn the_library_is_no_runner_for_an_executable() {
+        // The real library holds the right version marker, so only its header (`ET_DYN` with no
+        // interpreter and no `DF_1_PIE`) refuses it as the runner of an executable.
+        let dir = Scratch::new("as-exe");
+        let program = dir.0.join("app.colibri");
+        std::fs::write(&program, PROGRAM).unwrap();
+        let out = dir.0.join("app");
+        let runner = runner();
+        let target = format!("linux-{}", std::env::consts::ARCH);
+        let code = buildcmd::build(&Options {
+            path: &program,
+            out: Some(&out),
+            deps: Default::default(),
+            target: Some(target.parse().unwrap()),
+            runner: Some(&runner),
+            lib: false,
+        });
+        assert_ne!(code, std::process::ExitCode::SUCCESS);
+        assert!(!out.exists());
+    }
+
+    #[test]
     fn the_runner_is_not_changed_by_a_build() {
         let dir = Scratch::new("copy");
         let before = std::fs::read(runner()).unwrap();

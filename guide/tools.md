@@ -617,9 +617,10 @@ built app.so (2 source files, 5242880 bytes)
 ```
 
 The runner is looked at, never run, with the checks of an executable runner: it must be a shared
-library of the target's system and processor (an ELF shared object, a PE with the DLL flag, a
-Mach-O dylib or bundle), and say that it is the same `colibri` version, and for a package with Rust
-bindings hold exactly its bindings. Without `--target` the platform is this one. Without `-o` the
+library of the target's system and processor (an ELF shared object that is no position-independent
+program, a PE with the DLL flag, a Mach-O dylib or bundle), and say that it is the same `colibri`
+version, and for a package with Rust bindings hold exactly its bindings. The other way round, a
+library is refused as the runner of an executable (and by `run --runner`). Without `--target` the platform is this one. Without `-o` the
 file is named after the program, with the suffix of the target. A library that is already a built
 program is refused, like an executable.
 

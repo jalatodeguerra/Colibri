@@ -931,46 +931,8 @@ mod tests {
     #[test]
     fn a_library_runner_is_for_this_platform_unless_the_target_says_otherwise() {
         let dir = scratch("host-lib");
-        let host = Target::host().expect("the tests run on a platform that is a target");
         // The header of a shared library of this platform, and the version marker.
-        let mut lib = vec![0u8; 64];
-        match host.os {
-            platform::Os::Linux => {
-                lib[..4].copy_from_slice(b"\x7fELF");
-                lib[4] = 2;
-                lib[5] = 1;
-                lib[16..18].copy_from_slice(&3u16.to_le_bytes());
-                let machine: u16 = if host.arch == platform::Arch::X86_64 {
-                    0x3e
-                } else {
-                    0xb7
-                };
-                lib[18..20].copy_from_slice(&machine.to_le_bytes());
-            }
-            platform::Os::Windows => {
-                lib = vec![0u8; 0x100];
-                lib[..2].copy_from_slice(b"MZ");
-                lib[60..64].copy_from_slice(&0x80u32.to_le_bytes());
-                lib[0x80..0x84].copy_from_slice(b"PE\0\0");
-                let machine: u16 = if host.arch == platform::Arch::X86_64 {
-                    0x8664
-                } else {
-                    0xaa64
-                };
-                lib[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
-                lib[0x96..0x98].copy_from_slice(&0x2022u16.to_le_bytes());
-            }
-            platform::Os::Macos => {
-                lib[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
-                let cpu: u32 = if host.arch == platform::Arch::X86_64 {
-                    0x0100_0007
-                } else {
-                    0x0100_000c
-                };
-                lib[4..8].copy_from_slice(&cpu.to_le_bytes());
-                lib[12..16].copy_from_slice(&6u32.to_le_bytes());
-            }
-        }
+        let mut lib = platform::host_library_header();
         lib.extend(
             format!(
                 "\u{1}colibri-runner-version={}\u{2}",

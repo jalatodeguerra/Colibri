@@ -107,10 +107,9 @@ fn describe(os: &str, arch: &str) -> String {
 
 /// What a runner is: the executable `colibri build` copies, or the shared library (`.so`,
 /// `.dll`, `.dylib`) that `colibri build --lib` copies. The library is told from an executable
-/// by the file's own header (an ELF `ET_DYN`, a PE with the DLL flag, a Mach-O dylib or bundle);
-/// an ELF position-independent executable is `ET_DYN` too, so a library given as an
-/// executable runner on Linux is not told apart here (a file that cannot be started is what the
-/// program that results from it says).
+/// by the file's own header: a PE with the DLL flag, a Mach-O dylib or bundle (in a fat file,
+/// the slice of the target), and an ELF `ET_DYN` that is no position-independent executable
+/// (see [`elf_dyn_kind`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunnerKind {
     Executable,
@@ -141,6 +140,17 @@ pub fn check_format<R: Read + Seek>(file: &mut R, target: Target) -> Result<(), 
     check_format_of(file, target, RunnerKind::Executable)
 }
 
+/// What the header of a runner says, for a target and the kind of runner asked for.
+struct Header {
+    /// The file is of the target's system and processor.
+    matches: bool,
+    /// What it is, for a message (`a Linux (ELF) program for x86_64`).
+    what: String,
+    /// Whether the header says it is a shared library: `Some(true)` it is, `Some(false)` it is
+    /// not, `None` it does not say clearly enough (then either kind is taken).
+    lib: Option<bool>,
+}
+
 /// [`check_format`] for a runner of `kind`: the executable that `--runner` copies, or the shared
 /// library that `--lib --runner` copies. Both have the format and processor of `target`.
 pub fn check_format_of<R: Read + Seek>(
@@ -149,47 +159,77 @@ pub fn check_format_of<R: Read + Seek>(
     kind: RunnerKind,
 ) -> Result<(), String> {
     let io = |e: std::io::Error| format!("cannot read the runner: {e}");
-    let mut start = [0u8; 64];
-    file.seek(SeekFrom::Start(0)).map_err(io)?;
-    let n = read_up_to(file, &mut start).map_err(io)?;
-    let start = &start[..n];
-    let wrong = |found: String| {
+    let wrong = |found: &str| {
         format!(
             "the runner is {found}, not {} for {}",
             kind.noun(),
             target.name()
         )
     };
-    // `lib`: whether the file's header says it is a shared library (`None`: it does not say,
-    // as in a fat Mach-O, which holds one header per slice).
-    let want = |ok: bool, os: &str, arch: &str, lib: Option<bool>| {
-        if !ok {
-            return Err(wrong(describe(os, arch)));
+    let Some(header) = inspect(file, target, kind).map_err(io)? else {
+        return Err(wrong(&format!(
+            "not {} of a known kind (ELF, PE or Mach-O)",
+            kind.noun()
+        )));
+    };
+    if !header.matches {
+        return Err(wrong(&header.what));
+    }
+    match header.lib {
+        Some(is_lib) if is_lib != (kind == RunnerKind::Library) => {
+            let found = if is_lib {
+                RunnerKind::Library
+            } else {
+                RunnerKind::Executable
+            };
+            Err(format!(
+                "the runner is {} ({}), not {} for {}",
+                found.noun(),
+                header.what,
+                kind.noun(),
+                target.name()
+            ))
         }
-        match lib {
-            Some(is_lib) if is_lib != (kind == RunnerKind::Library) => {
-                let found = if is_lib {
-                    RunnerKind::Library
-                } else {
-                    RunnerKind::Executable
-                };
-                Err(format!(
-                    "the runner is {} ({}), not {} for {}",
-                    found.noun(),
-                    describe(os, arch),
-                    kind.noun(),
-                    target.name()
-                ))
-            }
-            _ => Ok(()),
-        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether the file is, by its header, a shared library of this platform (and so no runner
+/// that `colibri run --runner` can start). A file whose header does not say is not one.
+pub fn says_library<R: Read + Seek>(file: &mut R) -> std::io::Result<bool> {
+    let Some(host) = Target::host() else {
+        return Ok(false);
+    };
+    Ok(inspect(file, host, RunnerKind::Executable)?
+        .is_some_and(|h| h.matches && h.lib == Some(true)))
+}
+
+/// The header of the file, as seen for `target` and `kind` (`None`: not ELF, PE or Mach-O, or
+/// cut short before its format can be told).
+fn inspect<R: Read + Seek>(
+    file: &mut R,
+    target: Target,
+    kind: RunnerKind,
+) -> std::io::Result<Option<Header>> {
+    let mut start = [0u8; 64];
+    file.seek(SeekFrom::Start(0))?;
+    let n = read_up_to(file, &mut start)?;
+    let start = &start[..n];
+    let header = |matches: bool, os: &str, arch: &str, lib: Option<bool>| {
+        Ok(Some(Header {
+            matches,
+            what: describe(os, arch),
+            lib,
+        }))
     };
     if start.starts_with(b"\x7fELF") && n >= 20 {
         // Class 2 is 64-bit and data 1 little-endian: the only kind `colibri` is built as.
         if start[4] != 2 || start[5] != 1 {
-            return Err(wrong(
-                "a Linux (ELF) program that is not 64-bit little-endian".to_string(),
-            ));
+            return Ok(Some(Header {
+                matches: false,
+                what: "a Linux (ELF) program that is not 64-bit little-endian".to_string(),
+                lib: None,
+            }));
         }
         let machine = u16::from_le_bytes([start[18], start[19]]);
         let arch = match machine {
@@ -197,16 +237,17 @@ pub fn check_format_of<R: Read + Seek>(
             0xb7 => "aarch64",
             _ => "another processor",
         };
-        // `e_type`: 3 is `ET_DYN`, which is a shared library or a position-independent
-        // executable; 2 is `ET_EXEC`.
+        // `e_type`: 3 is `ET_DYN`, a shared library or a position-independent executable (told
+        // apart by `elf_dyn_kind`); 2 is `ET_EXEC`.
         let e_type = u16::from_le_bytes([start[16], start[17]]);
-        let lib = match (kind, e_type) {
-            (RunnerKind::Library, 3) => Some(true),
-            (RunnerKind::Library, _) => Some(false),
-            // A PIE and a library are both `ET_DYN`: nothing to say against either.
-            (RunnerKind::Executable, _) => None,
+        let lib = match (e_type, kind) {
+            (3, _) => elf_dyn_kind(file, start)?,
+            (2, _) => Some(false),
+            // Another type of file: never a library; not judged for an executable, as before.
+            (_, RunnerKind::Library) => Some(false),
+            (_, RunnerKind::Executable) => None,
         };
-        return want(
+        return header(
             target.os == Os::Linux && arch == target.arch_name(),
             "a Linux (ELF) program for",
             arch,
@@ -216,17 +257,22 @@ pub fn check_format_of<R: Read + Seek>(
     if start.starts_with(b"MZ") && n >= 64 {
         let at = u32::from_le_bytes([start[60], start[61], start[62], start[63]]);
         let mut pe = [0u8; 24];
-        file.seek(SeekFrom::Start(u64::from(at))).map_err(io)?;
-        let got = read_up_to(file, &mut pe).map_err(io)?;
+        file.seek(SeekFrom::Start(u64::from(at)))?;
+        let got = read_up_to(file, &mut pe)?;
         if got >= 6 && &pe[..4] == b"PE\0\0" {
             let arch = match u16::from_le_bytes([pe[4], pe[5]]) {
                 0x8664 => "x86_64",
                 0xaa64 => "aarch64",
                 _ => "another processor",
             };
-            // The characteristics of the file header: `IMAGE_FILE_DLL` is 0x2000.
-            let lib = (got >= 24).then(|| u16::from_le_bytes([pe[22], pe[23]]) & 0x2000 != 0);
-            return want(
+            // The characteristics of the file header: `IMAGE_FILE_DLL` is 0x2000. A header cut
+            // short before them is no library; for an executable it is not judged, as before.
+            let lib = if got >= 24 {
+                Some(u16::from_le_bytes([pe[22], pe[23]]) & 0x2000 != 0)
+            } else {
+                (kind == RunnerKind::Library).then_some(false)
+            };
+            return header(
                 target.os == Os::Windows && arch == target.arch_name(),
                 "a Windows (PE) program for",
                 arch,
@@ -239,25 +285,26 @@ pub fn check_format_of<R: Read + Seek>(
         0x0100_000c => "aarch64",
         _ => "another processor",
     };
-    if start.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) && n >= 8 {
-        let arch = cpu(u32::from_le_bytes([start[4], start[5], start[6], start[7]]));
-        // `filetype`: 6 is a dylib and 8 a bundle (what a plug-in is); 2 is an executable.
-        let file_type = match start.get(12..16) {
-            Some(t) => u32::from_le_bytes([t[0], t[1], t[2], t[3]]),
-            None => 0,
-        };
-        let lib = match file_type {
+    // `filetype` of a thin Mach-O header: 6 is a dylib and 8 a bundle (what a plug-in is); 2 is
+    // an executable. Another kind of file (or a header cut short) is never a library, and is not
+    // judged for an executable, as before.
+    let macho_lib = |head: &[u8]| {
+        let file_type = head
+            .get(12..16)
+            .map_or(0, |t| u32::from_le_bytes([t[0], t[1], t[2], t[3]]));
+        match file_type {
             6 | 8 => Some(true),
             2 => Some(false),
-            // Another kind of file (or a header cut short): not judged for an executable, as
-            // before; never a library.
             _ => (kind == RunnerKind::Library).then_some(false),
-        };
-        return want(
+        }
+    };
+    if start.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) && n >= 8 {
+        let arch = cpu(u32::from_le_bytes([start[4], start[5], start[6], start[7]]));
+        return header(
             target.os == Os::Macos && arch == target.arch_name(),
             "a macOS (Mach-O) program for",
             arch,
-            lib,
+            macho_lib(start),
         );
     }
     if start.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) && n >= 8 {
@@ -266,24 +313,141 @@ pub fn check_format_of<R: Read + Seek>(
         let count = u32::from_be_bytes([start[4], start[5], start[6], start[7]]) as usize;
         if (1..=16).contains(&count) {
             let mut table = vec![0u8; count * 20];
-            file.seek(SeekFrom::Start(8)).map_err(io)?;
-            let got = read_up_to(file, &mut table).map_err(io)?;
-            let archs: Vec<&str> = table[..got - got % 20]
+            file.seek(SeekFrom::Start(8))?;
+            let got = read_up_to(file, &mut table)?;
+            let slices: Vec<(&str, u32)> = table[..got - got % 20]
                 .chunks(20)
-                .map(|e| cpu(u32::from_be_bytes([e[0], e[1], e[2], e[3]])))
+                .map(|e| {
+                    let at = u32::from_be_bytes([e[8], e[9], e[10], e[11]]);
+                    (cpu(u32::from_be_bytes([e[0], e[1], e[2], e[3]])), at)
+                })
                 .collect();
-            return want(
+            let archs: Vec<&str> = slices.iter().map(|(arch, _)| *arch).collect();
+            // The kind is the one of the slice of the target, from its own header.
+            let lib = match slices.iter().find(|(arch, _)| *arch == target.arch_name()) {
+                Some((_, at)) => {
+                    let mut head = [0u8; 16];
+                    file.seek(SeekFrom::Start(u64::from(*at)))?;
+                    let got = read_up_to(file, &mut head)?;
+                    if head[..got].starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+                        macho_lib(&head[..got])
+                    } else {
+                        (kind == RunnerKind::Library).then_some(false)
+                    }
+                }
+                None => None,
+            };
+            return header(
                 target.os == Os::Macos && archs.contains(&target.arch_name()),
                 "a macOS (Mach-O) program for",
                 &archs.join("+"),
-                None,
+                lib,
             );
         }
     }
-    Err(wrong(format!(
-        "not {} of a known kind (ELF, PE or Mach-O)",
-        kind.noun()
-    )))
+    Ok(None)
+}
+
+/// Whether an ELF `ET_DYN` file is a shared library (`Some(true)`) or a position-independent
+/// executable (`Some(false)`), from its program headers: an executable asks for a program
+/// interpreter (`PT_INTERP`, the dynamic loader) or says `DF_1_PIE` in its dynamic section
+/// (what the loader looks at to refuse to `dlopen` it). Without either, a file whose entry point
+/// is 0 is a library; one with an entry point is not judged (`None`): a static
+/// position-independent executable built by an old linker looks like that, and so does a library
+/// that can also be started (`libc.so.6`). `start` is the first 64 bytes (or fewer) of the file.
+fn elf_dyn_kind<R: Read + Seek>(file: &mut R, start: &[u8]) -> std::io::Result<Option<bool>> {
+    const PT_DYNAMIC: u32 = 2;
+    const PT_INTERP: u32 = 3;
+    const DT_NULL: u64 = 0;
+    const DT_FLAGS_1: u64 = 0x6fff_fffb;
+    const DF_1_PIE: u64 = 0x0800_0000;
+    /// More than any real program header table or dynamic section reads.
+    const MAX_READ: u64 = 64 * 1024;
+    if start.len() < 64 {
+        return Ok(None);
+    }
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("4"));
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8"));
+    let entry = u64_at(start, 24);
+    let ph_off = u64_at(start, 32);
+    let ph_size = u64::from(u16_at(start, 54));
+    let ph_count = u64::from(u16_at(start, 56));
+    // A table that is too large to be real, entries too small to hold a 64-bit program header,
+    // or a place no file has, say nothing either way.
+    let beyond = |offset: u64| i64::try_from(offset).is_err();
+    if ph_count > 0 && (ph_size < 56 || ph_size * ph_count > MAX_READ || beyond(ph_off)) {
+        return Ok(None);
+    }
+    let mut table = vec![0u8; usize::try_from(ph_size * ph_count).unwrap_or(0)];
+    if !table.is_empty() {
+        file.seek(SeekFrom::Start(ph_off))?;
+        if read_up_to(file, &mut table)? < table.len() {
+            return Ok(None);
+        }
+    }
+    let mut dynamic = None;
+    for at in (0..table.len()).step_by(usize::try_from(ph_size.max(1)).unwrap_or(1)) {
+        match u32_at(&table, at) {
+            PT_INTERP => return Ok(Some(false)),
+            PT_DYNAMIC => dynamic = Some((u64_at(&table, at + 8), u64_at(&table, at + 32))),
+            _ => {}
+        }
+    }
+    if let Some((offset, size)) = dynamic.filter(|(offset, _)| !beyond(*offset)) {
+        let mut section = vec![0u8; usize::try_from(size.min(MAX_READ)).unwrap_or(0)];
+        file.seek(SeekFrom::Start(offset))?;
+        let got = read_up_to(file, &mut section)?;
+        for entry in section[..got - got % 16].chunks(16) {
+            let (tag, value) = (u64_at(entry, 0), u64_at(entry, 8));
+            if tag == DT_NULL {
+                break;
+            }
+            if tag == DT_FLAGS_1 && value & DF_1_PIE != 0 {
+                return Ok(Some(false));
+            }
+        }
+    }
+    Ok((entry == 0).then_some(true))
+}
+
+/// The header of a shared library of this platform, as the checks read it (for tests that need
+/// a library runner of the host).
+#[cfg(test)]
+pub(crate) fn host_library_header() -> Vec<u8> {
+    let host = Target::host().expect("the tests run on a platform that is a target");
+    let x86 = host.arch == Arch::X86_64;
+    match host.os {
+        Os::Linux => {
+            // `ET_DYN`, entry point 0, no program headers: a library.
+            let mut b = vec![0u8; 64];
+            b[..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2;
+            b[5] = 1;
+            b[16..18].copy_from_slice(&3u16.to_le_bytes());
+            let machine: u16 = if x86 { 0x3e } else { 0xb7 };
+            b[18..20].copy_from_slice(&machine.to_le_bytes());
+            b
+        }
+        Os::Windows => {
+            let mut b = vec![0u8; 0x100];
+            b[..2].copy_from_slice(b"MZ");
+            b[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+            b[0x80..0x84].copy_from_slice(b"PE\0\0");
+            let machine: u16 = if x86 { 0x8664 } else { 0xaa64 };
+            b[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+            b[0x96..0x98].copy_from_slice(&0x2022u16.to_le_bytes());
+            b
+        }
+        Os::Macos => {
+            let mut b = vec![0xcf, 0xfa, 0xed, 0xfe];
+            let cpu: u32 = if x86 { 0x0100_0007 } else { 0x0100_000c };
+            b.extend(cpu.to_le_bytes());
+            b.resize(64, 0);
+            b[12..16].copy_from_slice(&6u32.to_le_bytes());
+            b
+        }
+    }
 }
 
 fn read_up_to<R: Read>(file: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -466,8 +630,9 @@ mod tests {
         assert!(lib_ok(&dll(0xaa64, true), "windows-aarch64").is_ok());
         assert!(lib_ok(&macho_type(0x0100_000c, 6), "macos-aarch64").is_ok());
         assert!(lib_ok(&macho_type(0x0100_0007, 8), "macos-x86_64").is_ok());
-        // A fat file does not say what each slice is: its processors are what is looked at.
-        assert!(lib_ok(&fat(&[0x0100_0007, 0x0100_000c]), "macos-aarch64").is_ok());
+        // A fat file: the slice of the target says (see `the_slice_of_the_target_says_...`).
+        let both = fat_of(&[(0x0100_0007, 2), (0x0100_000c, 6)]);
+        assert!(lib_ok(&both, "macos-aarch64").is_ok());
         // An executable is not a library: a program (`ET_EXEC`), an EXE, a Mach-O executable.
         for (bytes, target) in [
             (elf_type(0x3e, 2), "linux-x86_64"),
@@ -511,6 +676,134 @@ mod tests {
             ],
             [".so", ".dll", ".dylib"]
         );
+    }
+
+    /// A fat file whose slices are thin headers of these processors and file types.
+    fn fat_of(slices: &[(u32, u32)]) -> Vec<u8> {
+        let mut b = vec![0xca, 0xfe, 0xba, 0xbe];
+        b.extend((slices.len() as u32).to_be_bytes());
+        let at = |i: usize| 0x100 + 0x40 * i as u32;
+        for (i, (cpu, _)) in slices.iter().enumerate() {
+            b.extend(cpu.to_be_bytes());
+            b.extend([0u8; 4]);
+            b.extend(at(i).to_be_bytes());
+            b.extend(0x40u32.to_be_bytes());
+            b.extend([0u8; 4]);
+        }
+        for (i, (cpu, file_type)) in slices.iter().enumerate() {
+            b.resize(at(i) as usize, 0);
+            b.extend(macho_type(*cpu, *file_type));
+        }
+        b
+    }
+
+    #[test]
+    fn the_slice_of_the_target_says_what_a_fat_file_is() {
+        let exe_ok = |bytes: &[u8], target: &str| ok(bytes, target);
+        // A dylib for aarch64 next to an executable for x86_64: each target sees its own slice.
+        let mixed = fat_of(&[(0x0100_0007, 2), (0x0100_000c, 6)]);
+        assert!(lib_ok(&mixed, "macos-aarch64").is_ok());
+        let e = lib_ok(&mixed, "macos-x86_64").unwrap_err();
+        assert!(
+            e.contains("an executable") && e.contains("not a shared library"),
+            "{e}"
+        );
+        assert!(exe_ok(&mixed, "macos-x86_64").is_ok());
+        let e = exe_ok(&mixed, "macos-aarch64").unwrap_err();
+        assert!(
+            e.contains("a shared library") && e.contains("not an executable"),
+            "{e}"
+        );
+        // A slice whose header cannot be read is no library, and not judged as an executable.
+        let broken = fat(&[0x0100_000c]);
+        assert!(lib_ok(&broken, "macos-aarch64").is_err());
+        assert!(exe_ok(&broken, "macos-aarch64").is_ok());
+    }
+
+    /// An ELF `ET_DYN` for x86_64 with this entry point, and program headers that ask for an
+    /// interpreter (`PT_INTERP`) or not, and a dynamic section with these `DT_FLAGS_1`.
+    fn elf_dyn(entry: u64, interp: bool, flags_1: u64) -> Vec<u8> {
+        let mut b = elf_type(0x3e, 3);
+        let count: u16 = if interp { 2 } else { 1 };
+        b[24..32].copy_from_slice(&entry.to_le_bytes());
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&count.to_le_bytes());
+        let dynamic = 64 + 56 * u64::from(count);
+        let header = |p_type: u32, offset: u64, size: u64| {
+            let mut h = vec![0u8; 56];
+            h[..4].copy_from_slice(&p_type.to_le_bytes());
+            h[8..16].copy_from_slice(&offset.to_le_bytes());
+            h[32..40].copy_from_slice(&size.to_le_bytes());
+            h
+        };
+        if interp {
+            b.extend(header(3, 0, 0));
+        }
+        b.extend(header(2, dynamic, 48));
+        for (tag, value) in [(0x1e_u64, 8_u64), (0x6fff_fffb, flags_1), (0, 0)] {
+            b.extend(tag.to_le_bytes());
+            b.extend(value.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn a_position_independent_executable_is_no_library_and_a_library_no_executable() {
+        let exe_ok = |bytes: &[u8]| ok(bytes, "linux-x86_64");
+        let lib = |bytes: &[u8]| lib_ok(bytes, "linux-x86_64");
+        // What `cargo` makes of a `cdylib`: no interpreter, `DF_1_NOW` only, entry point 0.
+        let cdylib = elf_dyn(0, false, 0x1);
+        assert!(lib(&cdylib).is_ok());
+        let e = exe_ok(&cdylib).unwrap_err();
+        assert!(
+            e.contains("a shared library") && e.contains("not an executable"),
+            "{e}"
+        );
+        // What it makes of a program (`colibri` itself): an interpreter, `DF_1_PIE`, an entry.
+        for pie in [
+            elf_dyn(0x1000, true, 0x0800_0001),
+            elf_dyn(0x1000, true, 0x1),
+            elf_dyn(0x1000, false, 0x0800_0001),
+            // A static position-independent program from a linker that sets `DF_1_PIE`.
+            elf_dyn(0, false, 0x0800_0000),
+        ] {
+            assert!(exe_ok(&pie).is_ok());
+            let e = lib(&pie).unwrap_err();
+            assert!(
+                e.contains("an executable") && e.contains("not a shared library"),
+                "{e}"
+            );
+        }
+        // Neither an interpreter nor the flag, but an entry point: either kind is taken.
+        let unclear = elf_dyn(0x1000, false, 0x1);
+        assert!(exe_ok(&unclear).is_ok() && lib(&unclear).is_ok());
+        // Program headers that cannot be real are not judged, and never read past their end.
+        let mut huge = elf_dyn(0, false, 0);
+        huge[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(exe_ok(&huge).is_ok() && lib(&huge).is_ok());
+        let mut small = elf_dyn(0, false, 0);
+        small[54..56].copy_from_slice(&8u16.to_le_bytes());
+        assert!(exe_ok(&small).is_ok() && lib(&small).is_ok());
+        let mut cut = elf_dyn(0x1000, true, 0x0800_0000);
+        cut.truncate(100);
+        assert!(exe_ok(&cut).is_ok() && lib(&cut).is_ok());
+        let mut far = elf_dyn(0, false, 0);
+        far[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(exe_ok(&far).is_ok() && lib(&far).is_ok());
+    }
+
+    #[test]
+    fn the_running_test_program_is_an_executable_and_no_library() {
+        // A real file of this platform: the test program, as the linker made it.
+        let host = Target::host().expect("the tests run on a platform that is a target");
+        let mut file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(check_format(&mut file, host), Ok(()));
+        assert!(!says_library(&mut file).unwrap());
+        let e = check_format_of(&mut file, host, RunnerKind::Library).unwrap_err();
+        assert!(e.contains("not a shared library"), "{e}");
+        // And the header of a library of this platform says it is one.
+        assert!(says_library(&mut Cursor::new(host_library_header())).unwrap());
     }
 
     #[test]
