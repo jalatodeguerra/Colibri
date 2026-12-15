@@ -63,6 +63,11 @@
 //! [`sync_handle_kind`] of the field's type (row 12). Thread-sanitizer hooks for these accesses
 //! are row 14.
 //!
+//! The hand-over of the object graph is [`activate`] (row 12, part 1: the ownership walk, the
+//! private frozen copies, the guard words); `tests_activate` is its suite, and the embedding door
+//! is `colibri_runtime::Vm::activate` with the runtime's `aot` feature. The `const` table is
+//! filled by row 12's second part: until then `activate` takes the values to copy as an option.
+//!
 //! Not yet (M2 and later): `Dyn` calls, `defer`, `for x in list` holds, `f32` and the narrow
 //! integer types (and `u64`) as values of their own, `const` folding and the const table, string
 //! values (the messages of a `panic` and an `assert` are the only strings), and `==`/`is`/`hash` of handles.

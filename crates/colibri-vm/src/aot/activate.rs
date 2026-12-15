@@ -7,8 +7,10 @@
 //! holds what its declared type promises, and this module is where both are established, once, on
 //! the main thread:
 //!
-//! 1. [`Machine::quiesce`] clears the stale registers of the main fiber (a `make` that builds its
-//!    fields through locals leaves clones behind), so that the count check below can be exact.
+//! 1. [`Machine::quiesce`] clears what the registers and held temporaries of the main fiber still
+//!    refer to, so that the count check below can be exact. The interpreter of this branch leaves
+//!    none behind after a finished call (a debug build asserts it at every `Return`), so this is
+//!    the defence for the native tier, held temporaries and aborted calls.
 //! 2. **The walk** goes over everything reachable from the root, iteratively, and refuses (with
 //!    the path from the root, `root.voices[3].cb`) every kind the design refuses: closures, maps,
 //!    sets, iterators, tasks, channels, mutexes, weak references, struct, enum and tuple values,

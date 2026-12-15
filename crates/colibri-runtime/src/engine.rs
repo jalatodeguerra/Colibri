@@ -153,6 +153,21 @@ pub(crate) trait RuntimeEngine: HostCx {
     /// The size of the native stack a coroutine's call of a host function runs on.
     fn set_host_stack_size(&mut self, bytes: usize);
 
+    /// Drops what the finished calls left in the main fiber's registers (`Machine::quiesce`).
+    fn quiesce(&mut self) -> Result<colibri_vm::QuiesceReport, colibri_vm::QuiesceError>;
+
+    /// Hands `root` to compiled code (`colibri_vm::aot::activate`).
+    #[cfg(aot_tier)]
+    fn activate(
+        &mut self,
+        program: &Program,
+        root: CoreValue,
+    ) -> Result<colibri_vm::aot::activate::Activation, colibri_vm::aot::activate::ActivateError>;
+
+    /// Takes the graph back from compiled code, on the main thread.
+    #[cfg(aot_tier)]
+    fn deactivate(&mut self, activation: colibri_vm::aot::activate::Activation);
+
     /// Puts a checked program to work: the code tables, the host function slots. Module
     /// initialisers do not run yet.
     fn load(&mut self, program: &Program);

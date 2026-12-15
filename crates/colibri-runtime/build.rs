@@ -8,6 +8,7 @@
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(native_tier)");
+    println!("cargo::rustc-check-cfg=cfg(aot_tier)");
     println!("cargo::rerun-if-changed=build.rs");
     let var = |name: &str| std::env::var(name).unwrap_or_default();
     let (arch, os, family, width) = (
@@ -24,5 +25,8 @@ fn main() {
         && !(os == "macos" && arch == "x86_64");
     if supported && std::env::var_os("CARGO_FEATURE_NATIVE").is_some() {
         println!("cargo::rustc-cfg=native_tier");
+    }
+    if supported && std::env::var_os("CARGO_FEATURE_AOT").is_some() {
+        println!("cargo::rustc-cfg=aot_tier");
     }
 }

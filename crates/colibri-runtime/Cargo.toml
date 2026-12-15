@@ -23,6 +23,9 @@ ffi = ["colibri-vm/ffi"]
 # A Cranelift tier that compiles hot code to machine code (`VmBuilder::native`, off unless asked).
 native = ["colibri-vm/native"]
 native-test-env = ["native", "colibri-vm/native-test-env"]
+# The ahead-of-time compiler's entry (`Vm::activate`, realtime design 8.3): hands an object graph to
+# compiled code. Needs Cranelift, so it exists only on the targets the `native` tier supports.
+aot = ["colibri-vm/aot"]
 
 [dev-dependencies]
 colibri-ffi-testlib = { version = "0.1.0", path = "../colibri-ffi-testlib" }
