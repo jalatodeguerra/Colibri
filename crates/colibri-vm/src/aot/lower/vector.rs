@@ -9,8 +9,9 @@
 //! `b[i]` at the induction register itself, `+ - * /`, negation, `abs`, `sqrt`, `min`, `max`,
 //! `f32` <-> `float` conversions, constants and copies. Every register the body writes is
 //! written before it is read in the body (no value travels from one iteration to the next), and
-//! at least one element is written. Integer arithmetic and `int` to `float` are not in it: they
-//! can fault (overflow, range), which the hoisted check could not reproduce.
+//! at least one element is written. Integer arithmetic is not in it: it can fault (overflow),
+//! which the hoisted check could not reproduce. Nor is `float(i)`: it cannot fault, but the SSE2
+//! baseline has no `i64` to `f64` lane conversion (it would be done lane by lane); not taken yet.
 //!
 //! **Why it is the scalar loop's result, bit for bit.**
 //! * The same IEEE operation on every lane (`addpd` is `addsd` four times over), `f32` widened
@@ -30,8 +31,17 @@
 //! * The scalar loop always runs the last one to four iterations, so every register the body
 //!   writes holds, after the loop, what the scalar loop leaves in it (and the loop needs no
 //!   liveness analysis).
-//! * The budget (7.4.4): a counted `for` is charged once, at its entry, for its trip count, which
-//!   is before this code; a `while` is charged on every back edge and is not vectorized.
+//! * The budget (7.4.4, row 9): a counted `for` is charged once, at its entry, for its trip
+//!   count; a `while` is charged on every back edge. Row 9 emits the `for` charge in the guard's
+//!   lowering *before* the vector plan is consulted (`Em::emit`, `JmpNotLtI`), so that it
+//!   covers the vector and the scalar loop alike; nothing of the budget may go on the vector
+//!   loop's own back edge.
+//!
+//! **Decided not to do (for now):** `while` loops stay scalar (their per-back-edge charge, above,
+//! would need the vector loop to charge four per step, and a `for` is the language's idiom for a
+//! buffer loop); no integer arithmetic, not even wrapping operations that cannot fault; no
+//! unrolling of the `f32` loop (two vectors per step), which would close part of the remaining
+//! gap to rustc on `f32` (design 7.5 acceptance is met without it).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,9 +60,9 @@ use crate::bytecode::{BufKind, Op};
 /// Elements per step of the vector loop.
 const LANES: i64 = 4;
 
-/// The type of a value of the vector body: four elements, as two `f64x2` (`float`) or as two
-/// `f32x4` whose low two lanes are the elements (`f32`, which is loaded and stored 8 bytes at a
-/// time, like the scalar `cvtps2pd` that widens it).
+/// The type of a value of the vector body: four elements, as two `f64x2` (`float`), or as one
+/// `f32x4` that both halves of the pair name (`f32`: one 16-byte load or store; widened two lanes
+/// at a time by `fvpromote_low`, the vector form of the scalar `fpromote`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty {
     F64,
