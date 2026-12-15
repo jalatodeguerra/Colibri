@@ -225,19 +225,33 @@ fn grab_make() {
 
     #[test]
     fn a_form_that_cannot_be_compiled_is_an_error_that_names_where_and_writes_nothing() {
+        // The checker admits what the compiler lowers (a root is `@realtime`), with one gap this
+        // test uses: a realtime host function may take a handle, and a shim has no C signature
+        // for one yet (the bindings of the `clap` package will give it).
         let dir = Dir::new(
             "refused",
             &[(
                 "prog.colibri",
-                "fn fine(a: int) -> int { return a }\n\nfn bad(s: str) -> int {\n    return 1\n}\n",
+                "@realtime\nfn fine(a: int) -> int { return a }\n\n@realtime\nfn bad(a: Atomic[float]) {\n    set_level(a, 1.0)\n}\n",
             )],
         );
+        let mut vm = colibri_runtime::Vm::builder().build();
+        vm.register_fn_named(
+            "set_level",
+            ["a", "v"],
+            |a: colibri_runtime::Atomic<f64>, v: f64| a.store(v),
+        )
+        .unwrap()
+        .realtime();
+        vm.write_interface(dir.0.join("levels.cbi")).unwrap();
         let out = dir.colibri(&[
             "prog.colibri",
             "--object",
             "o",
             "--pack",
             "p",
+            "--interface",
+            "levels.cbi",
             "--fn",
             "fine",
             "--fn",
@@ -246,6 +260,8 @@ fn grab_make() {
         assert_eq!(out.status.code(), Some(1));
         let said = text(&out.stderr);
         // The function, the line, the pc and the instruction between brackets.
+        assert!(said.contains("not compilable: bad: line 6: pc "), "{said}");
+        assert!(said.contains("a shim cannot"), "{said}");
         let at = said.find("bad: line ").unwrap_or_else(|| panic!("{said}"));
         let rest = &said[at..];
         assert!(rest.contains(": pc "), "{said}");
@@ -387,6 +403,27 @@ fn grab_make() {
         );
         let none = text(&built(&dir, &["--no-budget"]).stderr);
         assert!(line(&none, "total").ends_with("no budget"), "{none}");
+    }
+
+    #[test]
+    fn a_root_that_is_not_realtime_is_refused() {
+        let dir = Dir::new("plain-root", &[("prog.colibri", PROG)]);
+        write_host_interface(&dir);
+        let out = dir.colibri(&[
+            "prog.colibri",
+            "--object",
+            "o",
+            "--pack",
+            "p",
+            "--interface",
+            "host.cbi",
+            "--fn",
+            "make",
+        ]);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        let said = text(&out.stderr);
+        assert!(said.contains("`make` is not `@realtime`"), "{said}");
+        assert!(!dir.exists("o") && !dir.exists("p"));
     }
 
     /// `@when(os == ..)` and `@when(arch == ..)` are decided for the object's target, not for

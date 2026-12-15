@@ -27,7 +27,8 @@ pub enum RootSpec {
 /// A `Function` root has key `0` and the role `1 + its position among the Function specs`. An
 /// implementor has the class's `TypeId` as key (never 0: ids 0 and 1 are `Option` and `Result`)
 /// and the role `1 + the position of the method in the spec`. The same function twice under one
-/// key, or two specs that would give the same `(key, role)`, are an error.
+/// key, or two specs that would give the same `(key, role)`, are an error, and so is a root that
+/// is not `@realtime`.
 pub fn resolve_roots(prog: &Program, specs: &[RootSpec]) -> Result<Vec<EntrySpec>, String> {
     let mut out: Vec<EntrySpec> = Vec::new();
     let mut functions = 0u32;
@@ -37,6 +38,7 @@ pub fn resolve_roots(prog: &Program, specs: &[RootSpec]) -> Result<Vec<EntrySpec
                 let Some(root) = prog.fn_by_name(name) else {
                     return Err(format!("no function `{name}` in the program"));
                 };
+                realtime(prog, root)?;
                 functions += 1;
                 push(
                     &mut out,
@@ -57,6 +59,22 @@ pub fn resolve_roots(prog: &Program, specs: &[RootSpec]) -> Result<Vec<EntrySpec
     }
     out.sort_by_key(|e| (e.key, e.role));
     Ok(out)
+}
+
+/// A root must be written `@realtime` (design 9.4.3 b: the build compiles "the `@realtime` call
+/// graph"): the checker's rules for real-time code (6.2) then hold for all of it, and not only
+/// what the compiler happens to refuse.
+fn realtime(prog: &Program, root: FnId) -> Result<(), String> {
+    let def = &prog.fns[root.0 as usize];
+    if def.realtime {
+        return Ok(());
+    }
+    Err(format!(
+        "`{}` is not `@realtime`: a root of a build must be a `@realtime` function, so that the \
+         checker's rules for real-time code hold for everything it calls; write `@realtime` \
+         before it",
+        def.name
+    ))
 }
 
 fn push(out: &mut Vec<EntrySpec>, entry: EntrySpec) -> Result<(), String> {
@@ -150,6 +168,7 @@ fn implementors(
                     methods[role]
                 ));
             };
+            realtime(prog, FnId(root.0))?;
             push(
                 out,
                 EntrySpec {
