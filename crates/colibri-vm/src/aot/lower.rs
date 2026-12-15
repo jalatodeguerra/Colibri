@@ -32,6 +32,8 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
 
+mod vector;
+
 use super::contract::Contract;
 use super::host::{self, Conv, IntrinsicCall, Lowering, MathHost};
 use super::kinds::{Eff, FnInfo, Kind, Refusal, Reg, Slot};
@@ -149,6 +151,13 @@ pub(super) struct Em<'a, 'b> {
     /// Where each shim's slot is: `HOST + index`.
     shims: &'a HashMap<HostFnId, u32>,
     sigs: HashMap<(Vec<Type>, Option<Type>), SigRef>,
+    /// Whether the idiom vectorizer is on (see [`vector`]).
+    pub vectorize: bool,
+    /// The line of the guard of every loop that was vectorized.
+    pub vectorized: Vec<u32>,
+    /// Tests only (see `Options::vector_probe`).
+    #[cfg(test)]
+    pub vector_probe: Option<usize>,
 }
 
 impl<'a, 'b> Em<'a, 'b> {
@@ -177,6 +186,10 @@ impl<'a, 'b> Em<'a, 'b> {
             call_conv,
             shims,
             sigs: HashMap::new(),
+            vectorize: true,
+            vectorized: Vec::new(),
+            #[cfg(test)]
+            vector_probe: None,
         }
     }
 
@@ -1098,7 +1111,22 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.b.ins().brif(c, f, &[], t, &[]);
                 return Ok(true);
             }
-            Op::JmpNotLtI { a, b, off } => jmp_not!(self.get(st, b), a, IntCC::SignedLessThan, off),
+            Op::JmpNotLtI { a, b, off } => {
+                // A counted loop of the vectorizer's idiom enters the scalar loop through the
+                // vector loop.
+                if let Some(plan) = self.vector_plan(pc) {
+                    let x = self.get(st, a);
+                    let y = self.get(st, b);
+                    let c = self.b.ins().icmp(IntCC::SignedLessThan, x, y);
+                    let (t, f) = (self.block(jt(i64::from(off))), self.block(pc + 1));
+                    let pre = self.b.create_block();
+                    self.b.ins().brif(c, pre, &[], t, &[]);
+                    self.b.switch_to_block(pre);
+                    self.emit_vector(pc, st, &plan, f);
+                    return Ok(true);
+                }
+                jmp_not!(self.get(st, b), a, IntCC::SignedLessThan, off)
+            }
             Op::JmpNotLeI { a, b, off } => {
                 jmp_not!(self.get(st, b), a, IntCC::SignedLessThanOrEqual, off)
             }

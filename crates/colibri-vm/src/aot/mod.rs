@@ -27,9 +27,13 @@
 //! `fpromote` and `fdemote`; the bulk operations are calls of the kernels of `colibri-rt-abi`
 //! through the table.
 //!
+//! The idiom vectorizer (row 8, part 2, [`lower::vector`]): a counted `for` loop of element-wise
+//! float arithmetic over `f32` and `float` buffers runs four elements per step in 128-bit vectors
+//! and finishes in the scalar loop; the result is the scalar loop's, bit for bit.
+//!
 //! Not yet (later rows): the loop budget (9), `Convert` beyond the conversions of the buffer
 //! elements, `NumMethod` and the math ops (9), `Dyn` calls, `defer`, `f32` and the narrow integer
-//! types as values of their own (M2), the idiom vectorizer (8, part 2), `const` folding and the
+//! types as values of their own (M2), `const` folding and the
 //! const table, the object itself with its entry table, line tables and layout record (11).
 
 pub mod contract;
@@ -40,8 +44,13 @@ mod lower;
 #[allow(unsafe_code)]
 mod tests;
 #[cfg(test)]
+mod tests_bench;
+#[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_buf;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_vec;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -134,6 +143,8 @@ pub struct Compiled {
     pub shims: Vec<ShimUse>,
     /// The static stack bound (7.4.8).
     pub stack: StackReport,
+    /// The loops the idiom vectorizer took, as `(fn_id, line)` of the loop's guard (7.5).
+    pub vectorized: Vec<(u32, u32)>,
 }
 
 /// A host function that compiled code calls through the table.
@@ -201,6 +212,13 @@ pub struct Options {
     pub stack_limit: u64,
     /// The stack the run-time functions below a compiled frame may use.
     pub runtime_stack: u64,
+    /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have
+    /// the scalar loop to compare with.
+    pub vectorize: bool,
+    /// Tests only: the address of a `u64` that every step of a vector loop adds one to, to show
+    /// that the vector loop runs (and how often).
+    #[cfg(test)]
+    pub vector_probe: Option<usize>,
 }
 
 impl Default for Options {
@@ -208,6 +226,9 @@ impl Default for Options {
         Options {
             stack_limit: STACK_LIMIT,
             runtime_stack: RUNTIME_STACK,
+            vectorize: true,
+            #[cfg(test)]
+            vector_probe: None,
         }
     }
 }
@@ -479,6 +500,7 @@ pub fn compile_with<M: Module>(
     let mut cctx = module.make_context();
     let mut fctx = FunctionBuilderContext::new();
     let mut fault_lines = Vec::new();
+    let mut vectorized = Vec::new();
     let mut frames: BTreeMap<FnId, u64> = BTreeMap::new();
     for (f, an) in &ans {
         cctx.clear();
@@ -512,8 +534,14 @@ pub fn compile_with<M: Module>(
                 em.bind_param(i as u16, p, &params[pi..pi + n]);
                 pi += n;
             }
+            em.vectorize = options.vectorize;
+            #[cfg(test)]
+            {
+                em.vector_probe = options.vector_probe;
+            }
             em.make_blocks();
             em.emit_all()?;
+            vectorized.extend(em.vectorized.iter().map(|l| (f.0, *l)));
             fault_lines.extend(em.finish_faults().into_iter().map(|l| (f.0, l)));
             em.b.seal_all_blocks();
             em.b.finalize(frontend);
@@ -548,5 +576,6 @@ pub fn compile_with<M: Module>(
         fault_lines,
         shims,
         stack,
+        vectorized,
     })
 }

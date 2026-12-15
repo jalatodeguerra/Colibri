@@ -67,7 +67,7 @@ unsafe impl GlobalAlloc for Counting {
 static COUNTING: Counting = Counting;
 
 /// The allocations and frees `f` makes on this thread.
-fn count(f: impl FnOnce()) -> (u64, u64) {
+pub(super) fn count(f: impl FnOnce()) -> (u64, u64) {
     ALLOCS.with(|c| c.set(0));
     FREES.with(|c| c.set(0));
     ARMED.with(|c| c.set(true));
@@ -80,7 +80,7 @@ fn count(f: impl FnOnce()) -> (u64, u64) {
 
 /// `float`s with the values where a store, a widening or a product goes wrong: two NaNs of
 /// different payload and sign, a signalling one, both zeros, infinities, a subnormal.
-const F64S: [f64; 12] = [
+pub(super) const F64S: [f64; 12] = [
     0.0,
     -0.0,
     1.5,
@@ -96,7 +96,7 @@ const F64S: [f64; 12] = [
 ];
 
 /// The same for `f32` elements, as bit patterns (a signalling NaN among them).
-const F32S: [u32; 10] = [
+pub(super) const F32S: [u32; 10] = [
     0x0000_0000,
     0x8000_0000,
     0x3fc0_0000,
@@ -109,7 +109,7 @@ const F32S: [u32; 10] = [
     0x0000_0001,
 ];
 
-fn buffer(elem: ElemKind, n: usize, value: impl Fn(usize) -> CoValue) -> Rc<BufObj> {
+pub(super) fn buffer(elem: ElemKind, n: usize, value: impl Fn(usize) -> CoValue) -> Rc<BufObj> {
     let b = BufObj::zeroed(elem, n).expect("a small buffer");
     for i in 0..n {
         b.set(i as i64, &value(i)).expect("an element of the type");
@@ -117,26 +117,26 @@ fn buffer(elem: ElemKind, n: usize, value: impl Fn(usize) -> CoValue) -> Rc<BufO
     b
 }
 
-fn bf64(n: usize) -> Rc<BufObj> {
+pub(super) fn bf64(n: usize) -> Rc<BufObj> {
     buffer(ElemKind::F64, n, |i| {
         CoValue::Float(F64S[(i * 5 + 2) % F64S.len()])
     })
 }
 
-fn bf32(n: usize) -> Rc<BufObj> {
+pub(super) fn bf32(n: usize) -> Rc<BufObj> {
     buffer(ElemKind::F32, n, |i| {
         CoValue::F32(f32::from_bits(F32S[(i * 3 + 1) % F32S.len()]))
     })
 }
 
 /// The same without a NaN: an operation on one of these and a NaN is deterministic.
-fn bf64_plain(n: usize) -> Rc<BufObj> {
+pub(super) fn bf64_plain(n: usize) -> Rc<BufObj> {
     buffer(ElemKind::F64, n, |i| {
         CoValue::Float(F64S[[0, 1, 2, 3, 4, 5, 6, 7, 11][(i * 5 + 2) % 9]])
     })
 }
 
-fn bf32_plain(n: usize) -> Rc<BufObj> {
+pub(super) fn bf32_plain(n: usize) -> Rc<BufObj> {
     buffer(ElemKind::F32, n, |i| {
         CoValue::F32(f32::from_bits(F32S[[0, 1, 2, 3, 4, 5, 9][(i * 3 + 1) % 7]]))
     })
@@ -174,7 +174,7 @@ fn check_loose(h: &mut Harness, name: &str, make: &dyn Fn() -> Vec<Arg>) -> Outc
     check_with(h, name, make, true)
 }
 
-fn same_elements(x: &BufObj, y: &BufObj, loose: bool) -> bool {
+pub(super) fn same_elements(x: &BufObj, y: &BufObj, loose: bool) -> bool {
     let (a, b) = (x.to_bytes(), y.to_bytes());
     if !loose || a == b {
         return a == b;
@@ -225,7 +225,7 @@ fn check_with(h: &mut Harness, name: &str, make: &dyn Fn() -> Vec<Arg>, loose: b
     got
 }
 
-fn faults(o: &Outcome, code: u32) -> bool {
+pub(super) fn faults(o: &Outcome, code: u32) -> bool {
     matches!(o, Outcome::Fault(f) if f.code == code)
 }
 
