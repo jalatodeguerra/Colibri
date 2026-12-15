@@ -18,9 +18,10 @@
 //!   record (entry table, layout numbers and hash, program hash, names, fault lines; its format is
 //!   `colibri_rt_abi::object`) and the unwind tables, for `x86_64` and `aarch64` ELF and `x86_64`
 //!   COFF ([`Target`]). [`gate`] reads the bytes back and refuses any undefined symbol, any
-//!   relocation outside the object, any global symbol but the four exports and a missing unwind
-//!   section (7.4.5); `emit_object` runs it, and the build calls [`gate::check_object`] again on
-//!   the file it links. The symbol names are documented in `emit`.
+//!   relocation outside the object or of a type a position-independent library cannot have (a
+//!   text relocation, a thread-local access), any thread-local, any global symbol but the four
+//!   exports and a missing unwind section (7.4.5); `emit_object` runs it, and the build calls
+//!   [`gate::check_object`] again on the file it links. The symbol names are documented in `emit`.
 //! * [`compile`] also refuses a cycle in the call graph (the stack bound of 7.4.8 needs an
 //!   acyclic one), and an `Unsupported` instruction that the analysis reaches is a refusal too:
 //!   nothing of the subset compiles to a run-time stand-in for a form it does not have.

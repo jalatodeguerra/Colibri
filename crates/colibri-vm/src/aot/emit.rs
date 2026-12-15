@@ -107,7 +107,9 @@ impl Target {
     }
 }
 
-/// Whether the object's four data symbols are visible outside the image that links it.
+/// Whether the object's four data symbols are visible outside the image that links it (ELF; a
+/// COFF object has no visibility, and a DLL exports only what an `/EXPORT` or a `.def` file names,
+/// so on COFF the two are the same object).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exports {
     /// Hidden: global for the linker, so that the Rust layer of the plugin can name them, and
