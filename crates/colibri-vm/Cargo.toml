@@ -30,6 +30,8 @@ cranelift-jit = { version = "=0.138.0", optional = true, default-features = fals
 # Object files (`aot`, row 11): the object writer of Cranelift, pinned with the rest, and `object`
 # to read the result back for the zero-undefined-symbol gate (`aot::gate`). `cranelift-object`
 # depends on `object` 0.40 itself; the exact pin here keeps the writer and the reader the same crate.
+# The emitter writes the unwind sections itself (`aot::emit`); the `unwind` feature is for the
+# negative control of the gate that uses `cranelift-object`'s own `.eh_frame`.
 cranelift-object = { version = "=0.138.0", optional = true, default-features = false, features = ["unwind"] }
 object = { version = "=0.40.0", optional = true, default-features = false, features = ["read_core", "elf", "coff", "std"] }
 # The block that compiled real-time code and its host share (`aot`, below): on these targets only,

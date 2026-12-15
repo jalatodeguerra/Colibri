@@ -25,7 +25,15 @@
 //! |---|---|---|---|
 //! | `x86_64-unknown-linux-gnu` | ELF | System V | `.eh_frame` |
 //! | `aarch64-unknown-linux-gnu` | ELF | AAPCS64 | `.eh_frame` |
-//! | `x86_64-pc-windows-msvc` | COFF | Windows x64 | `.pdata` and `.xdata`, written here (`cranelift-object` writes only `.eh_frame`) |
+//! | `x86_64-pc-windows-msvc` | COFF | Windows x64 | `.pdata` and `.xdata` |
+//!
+//! The unwind sections are written here from Cranelift's unwind info of each function, not by
+//! `cranelift-object`: its `.eh_frame` encodes the address of each function as an absolute
+//! pointer (`DW_EH_PE_absptr`, an `R_X86_64_64` or `R_AARCH64_ABS64` in a read-only section),
+//! which is a text relocation in a shared library (a link with `-z text`, the default of `lld`,
+//! refuses it), and it writes no `.pdata`/`.xdata` for COFF. Ours encodes them PC-relative
+//! (`DW_EH_PE_pcrel | DW_EH_PE_sdata4`, an `R_X86_64_PC32` or `R_AARCH64_PREL32`), as a C compiler
+//! does for `-fPIC`.
 //!
 //! All three: position independent code, `enable_probestack` with the `inline` strategy (no probe
 //! function to call, 7.4.5), frame pointers kept, SSE2 only on x86-64 (no ISA extension is
@@ -40,16 +48,21 @@
 
 use std::collections::BTreeMap;
 
+use cranelift_codegen::gimli;
 use cranelift_codegen::isa::{self, unwind::UnwindInfo};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_module::{DataDescription, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use object::write::{Relocation, SectionId, Symbol, SymbolSection};
-use object::{RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
+use object::write::{Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
+use object::{
+    RelocationEncoding, RelocationFlags, RelocationKind, SectionKind, SymbolFlags, SymbolKind,
+    SymbolScope,
+};
 
 use colibri_check::hir::{FnId, Program};
 use colibri_rt_abi::object::{
-    BlobFn, BlobParts, Entry, SYM_LAYOUT, SYM_LAYOUT_HASH, SYM_OBJECT, SYM_PROGRAM_HASH, build_blob,
+    BlobFn, BlobParts, Entry, PROGRAM_HASH_LEN, SYM_LAYOUT, SYM_LAYOUT_HASH, SYM_OBJECT,
+    SYM_PROGRAM_HASH, build_blob,
 };
 use colibri_syntax::Span;
 
@@ -119,8 +132,9 @@ pub struct EntrySpec {
 #[derive(Clone, Debug)]
 pub struct ObjectSpec<'a> {
     pub target: Target,
-    /// The program hash the build computed (design 7.2), recorded as it is.
-    pub program_hash: &'a [u8],
+    /// The program hash the build computed (design 7.2), recorded as it is: 32 bytes (the
+    /// format has room for no other width, [`PROGRAM_HASH_LEN`]).
+    pub program_hash: &'a [u8; PROGRAM_HASH_LEN],
     pub entries: &'a [EntrySpec],
     /// Functions to compile besides the entries' roots (and what they call).
     pub extra_roots: &'a [FnId],
@@ -132,7 +146,11 @@ pub struct ObjectSpec<'a> {
 
 impl<'a> ObjectSpec<'a> {
     /// A spec with the default options, hidden exports, no extra roots.
-    pub fn new(target: Target, program_hash: &'a [u8], entries: &'a [EntrySpec]) -> Self {
+    pub fn new(
+        target: Target,
+        program_hash: &'a [u8; PROGRAM_HASH_LEN],
+        entries: &'a [EntrySpec],
+    ) -> Self {
         ObjectSpec {
             target,
             program_hash,
@@ -227,14 +245,18 @@ pub fn emit_object(
         ));
     }
     let isa = isa_for(spec.target)?;
-    let mut builder = ObjectBuilder::new(isa, "colibri", cranelift_module::default_libcall_names())
-        .map_err(|e| Error::Backend(e.to_string()))?;
-    // `.eh_frame` for ELF; on COFF this is a no-op and the `.pdata`/`.xdata` are written below.
-    builder.unwind_info(true);
+    // The unwind sections are written below, from the unwind info `compile_with` captures (the
+    // module documentation says why not by `cranelift-object`).
+    let builder = ObjectBuilder::new(
+        isa.clone(),
+        "colibri",
+        cranelift_module::default_libcall_names(),
+    )
+    .map_err(|e| Error::Backend(e.to_string()))?;
     let mut module = ObjectModule::new(builder);
     let options = Options {
         function_linkage: Linkage::Local,
-        capture_unwind: spec.target.is_coff(),
+        capture_unwind: true,
         ..spec.options
     };
     let compiled = compile_with(&mut module, prog, &roots, line_of, &options)?;
@@ -311,23 +333,22 @@ pub fn emit_object(
     )?;
 
     let mut product = module.finish();
+    let funcs: Vec<(SymbolId, u32, &UnwindInfo)> = compiled
+        .code
+        .iter()
+        .zip(&compiled.functions)
+        .map(|(c, l)| {
+            let info = c
+                .unwind
+                .as_ref()
+                .ok_or_else(|| Error::Backend(format!("{}: no unwind info", l.name)))?;
+            Ok((product.function_symbol(l.func), c.size, info))
+        })
+        .collect::<Result<_, Error>>()?;
     if spec.target.is_coff() {
-        let funcs: Vec<(cranelift_module::FuncId, u32, &UnwindInfo)> = compiled
-            .code
-            .iter()
-            .zip(&compiled.functions)
-            .map(|(c, l)| {
-                let info = c.windows_unwind.as_ref().ok_or_else(|| {
-                    Error::Backend(format!("{}: no Windows x64 unwind info", l.name))
-                })?;
-                Ok((l.func, c.size, info))
-            })
-            .collect::<Result<_, Error>>()?;
-        let symbols: Vec<_> = funcs
-            .iter()
-            .map(|(f, _, _)| product.function_symbol(*f))
-            .collect();
-        write_pdata(&mut product.object, &funcs, &symbols);
+        write_pdata(&mut product.object, &funcs)?;
+    } else {
+        write_eh_frame(&mut product.object, &*isa, &funcs)?;
     }
     let bytes = product
         .emit()
@@ -348,9 +369,8 @@ pub fn emit_object(
 /// `.xdata` section, filled by the linker.
 fn write_pdata(
     obj: &mut object::write::Object<'static>,
-    funcs: &[(cranelift_module::FuncId, u32, &UnwindInfo)],
-    symbols: &[object::write::SymbolId],
-) {
+    funcs: &[(SymbolId, u32, &UnwindInfo)],
+) -> Result<(), Error> {
     let xdata: SectionId =
         obj.add_section(Vec::new(), b".xdata".to_vec(), SectionKind::ReadOnlyData);
     let pdata: SectionId =
@@ -368,7 +388,9 @@ fn write_pdata(
     let mut at_xdata = Vec::new();
     for (_, _, info) in funcs {
         let UnwindInfo::WindowsX64(info) = info else {
-            continue;
+            return Err(Error::Backend(
+                "a COFF object needs Windows x64 unwind info".into(),
+            ));
         };
         let size = info.emit_size();
         let mut buf = vec![0u8; size];
@@ -391,10 +413,100 @@ fn write_pdata(
         )
         .expect("a relocation of .pdata");
     };
-    for (i, (_, size, _)) in funcs.iter().enumerate() {
+    for (i, (symbol, size, _)) in funcs.iter().enumerate() {
         let off = obj.append_section_data(pdata, &[0u8; 12], 4);
-        nb(obj, off, symbols[i], 0);
-        nb(obj, off + 4, symbols[i], i64::from(*size));
+        nb(obj, off, *symbol, 0);
+        nb(obj, off + 4, *symbol, i64::from(*size));
         nb(obj, off + 8, xdata_sym, at_xdata[i] as i64);
     }
+    Ok(())
+}
+
+/// The `.eh_frame` of an ELF object: one CIE (the target's) and one FDE per function, whose
+/// address is PC-relative (`DW_EH_PE_pcrel | DW_EH_PE_sdata4`, a 32-bit PC-relative relocation
+/// against the function's symbol), so that the linked library has no relocation in a read-only
+/// section (the module documentation).
+fn write_eh_frame(
+    obj: &mut object::write::Object<'static>,
+    isa: &dyn isa::TargetIsa,
+    funcs: &[(SymbolId, u32, &UnwindInfo)],
+) -> Result<(), Error> {
+    use gimli::write::{Address, EhFrame, EndianVec, FrameTable, RelocateWriter};
+
+    struct Section {
+        writer: EndianVec<gimli::RunTimeEndian>,
+        relocations: Vec<gimli::write::Relocation>,
+    }
+    impl RelocateWriter for Section {
+        type Writer = EndianVec<gimli::RunTimeEndian>;
+        fn writer(&self) -> &Self::Writer {
+            &self.writer
+        }
+        fn writer_mut(&mut self) -> &mut Self::Writer {
+            &mut self.writer
+        }
+        fn relocate(&mut self, relocation: gimli::write::Relocation) {
+            self.relocations.push(relocation);
+        }
+    }
+
+    let backend = |m: &dyn std::fmt::Display| Error::Backend(format!(".eh_frame: {m}"));
+    let mut cie = isa
+        .create_systemv_cie()
+        .ok_or_else(|| backend(&"the target has no System V CIE"))?;
+    cie.fde_address_encoding = gimli::DW_EH_PE_pcrel | gimli::DW_EH_PE_sdata4;
+    let mut table = FrameTable::default();
+    let cie = table.add_cie(cie);
+    for (i, (_, _, info)) in funcs.iter().enumerate() {
+        let UnwindInfo::SystemV(info) = info else {
+            return Err(backend(&"an ELF object needs System V unwind info"));
+        };
+        table.add_fde(
+            cie,
+            info.to_fde(Address::Symbol {
+                symbol: i,
+                addend: 0,
+            }),
+        );
+    }
+    let mut eh = EhFrame(Section {
+        writer: EndianVec::new(gimli::RunTimeEndian::Little),
+        relocations: Vec::new(),
+    });
+    table.write_eh_frame(&mut eh).map_err(|e| backend(&e))?;
+    let EhFrame(Section {
+        writer,
+        relocations,
+    }) = eh;
+    let section = obj.section_id(StandardSection::EhFrame);
+    let base = obj.append_section_data(section, &writer.into_vec(), 8);
+    for r in relocations {
+        // The CIE above makes every pointer of the FDEs PC-relative and 32 bits wide; any other
+        // relocation would be one the module documentation rules out.
+        let pcrel = gimli::DW_EH_PE_pcrel | gimli::DW_EH_PE_sdata4;
+        let gimli::write::RelocationTarget::Symbol(i) = r.target else {
+            return Err(backend(&"a relocation against a section"));
+        };
+        if r.eh_pe != Some(pcrel) || r.size != 4 {
+            return Err(backend(&format!(
+                "a pointer encoded as {:?} in {} bytes",
+                r.eh_pe, r.size
+            )));
+        }
+        obj.add_relocation(
+            section,
+            Relocation {
+                offset: base + r.offset as u64,
+                symbol: funcs[i].0,
+                addend: r.addend,
+                flags: RelocationFlags::Generic {
+                    kind: RelocationKind::Relative,
+                    encoding: RelocationEncoding::Generic,
+                    size: 32,
+                },
+            },
+        )
+        .map_err(|e| backend(&e))?;
+    }
+    Ok(())
 }

@@ -7,15 +7,24 @@
 //!
 //! * any undefined symbol, whatever its kind (a data symbol counts as much as a function), and
 //!   any common or unknown-section symbol, which a linker would also have to resolve elsewhere;
-//! * any relocation whose target symbol is not defined in the object (a relocation against a
-//!   section or an absolute value is the object's own);
+//! * any relocation whose target symbol is not defined in a section of the object (a relocation
+//!   against a section is the object's own; one against an absolute symbol is a fixed address);
+//! * any relocation that a position-independent shared library cannot have without a text
+//!   relocation or the loader's help: the relocation types of each architecture are an
+//!   allow-list ([`relocation_rule`]): PC-relative and GOT-relative ones anywhere, the absolute
+//!   64-bit address only in a writable section on ELF (the code slots of the record are in
+//!   `.data.rel.ro`, which the loader relocates and then makes read-only), and nothing else, so
+//!   that an absolute address in code or in `.eh_frame`, a 32-bit absolute address, or any
+//!   thread-local access (TLS relocations) is refused;
+//! * any thread-local symbol or section (the loader would allocate a block of it per thread);
 //! * any defined symbol that is global and not one of the deliberate exports of the policy
 //!   ([`colibri_rt_abi::object::EXPORTED_SYMBOLS`] for a production object);
 //! * a missing unwind section where the object has code: `.eh_frame` for ELF, `.pdata` and
 //!   `.xdata` for COFF, so that a host's crash handler, a profiler or a stack walker can pass
 //!   through compiled frames (design 9.4.3).
 //!
-//! It reads ELF and COFF, the two formats of the first release; Mach-O is [`GateError::Format`].
+//! It reads ELF and COFF for x86-64 and aarch64, the formats and architectures of the first
+//! release; Mach-O or another architecture is [`GateError::Format`].
 //! The CLI's build step calls [`check_object`] on the object it is about to link, and again on
 //! any object it is handed; [`emit_object`](super::emit_object) calls it on what it made, so an
 //! object that violates the contract is never returned.
@@ -23,7 +32,8 @@
 use std::fmt;
 
 use object::{
-    BinaryFormat, Object, ObjectSection, ObjectSymbol, RelocationTarget, SymbolKind, SymbolSection,
+    Architecture, BinaryFormat, Object, ObjectSection, ObjectSymbol, RelocationFlags,
+    RelocationTarget, SectionFlags, SectionKind, SymbolKind, SymbolSection,
 };
 
 use colibri_rt_abi::object::EXPORTED_SYMBOLS;
@@ -68,6 +78,17 @@ pub enum Violation {
         offset: u64,
         symbol: String,
     },
+    /// A relocation that is not one of the architecture's allowed types where it is
+    /// ([`relocation_rule`]), or against an absolute symbol.
+    ForbiddenRelocation {
+        section: String,
+        offset: u64,
+        /// The format's own type of the relocation (`r_type` of ELF, `Type` of COFF).
+        kind: u32,
+        reason: &'static str,
+    },
+    /// A thread-local symbol or section.
+    ThreadLocal { name: String },
     /// A defined global symbol that is not one of the policy's exports.
     UnexpectedExport { name: String },
     /// The object has code and not this unwind section.
@@ -87,6 +108,21 @@ impl fmt::Display for Violation {
                 "relocation at {section}+{offset:#x} against `{symbol}`, which the object does \
                  not define"
             ),
+            Violation::ForbiddenRelocation {
+                section,
+                offset,
+                kind,
+                reason,
+            } => write!(
+                f,
+                "relocation at {section}+{offset:#x} (type {kind:#x}): {reason}"
+            ),
+            Violation::ThreadLocal { name } => {
+                write!(
+                    f,
+                    "thread-local `{name}`: compiled code has no thread-locals"
+                )
+            }
             Violation::UnexpectedExport { name } => {
                 write!(f, "global symbol `{name}` is not a deliberate export")
             }
@@ -156,6 +192,16 @@ pub fn check_object_with(bytes: &[u8], policy: &Policy) -> Result<ObjectReport, 
     if !matches!(format, BinaryFormat::Elf | BinaryFormat::Coff) {
         return Err(GateError::Format(format!("{format:?}")));
     }
+    let arch = file.architecture();
+    if !matches!(
+        (format, arch),
+        (
+            BinaryFormat::Elf,
+            Architecture::X86_64 | Architecture::Aarch64
+        ) | (BinaryFormat::Coff, Architecture::X86_64)
+    ) {
+        return Err(GateError::Format(format!("{format:?} for {arch:?}")));
+    }
     let mut violations = Vec::new();
     let mut functions = Vec::new();
     let mut exports = Vec::new();
@@ -170,10 +216,11 @@ pub fn check_object_with(bytes: &[u8], policy: &Policy) -> Result<ObjectReport, 
             SymbolSection::Section(_) | SymbolSection::Absolute
         );
         if sym.is_undefined() || !defined {
-            if !name.is_empty() {
-                violations.push(Violation::Undefined { name });
-            }
+            violations.push(Violation::Undefined { name });
             continue;
+        }
+        if sym.kind() == SymbolKind::Tls {
+            violations.push(Violation::ThreadLocal { name: name.clone() });
         }
         if sym.kind() == SymbolKind::Text {
             functions.push(name.clone());
@@ -189,18 +236,51 @@ pub fn check_object_with(bytes: &[u8], policy: &Policy) -> Result<ObjectReport, 
     let mut sections = Vec::new();
     for section in file.sections() {
         let sname = section.name().unwrap_or("").to_string();
+        if matches!(
+            section.kind(),
+            SectionKind::Tls | SectionKind::UninitializedTls | SectionKind::TlsVariables
+        ) {
+            violations.push(Violation::ThreadLocal {
+                name: sname.clone(),
+            });
+        }
+        // Where an absolute address is the loader's to fill: a writable section of ELF, or one
+        // that is not loaded at all.
+        let writable = match section.flags() {
+            SectionFlags::Elf { sh_flags, .. } => {
+                sh_flags.0 & object::elf::SHF_WRITE.0 != 0
+                    || sh_flags.0 & object::elf::SHF_ALLOC.0 == 0
+            }
+            _ => false,
+        };
         for (offset, reloc) in section.relocations() {
             relocations += 1;
+            if let Err((kind, reason)) = relocation_rule(arch, reloc.flags(), writable) {
+                violations.push(Violation::ForbiddenRelocation {
+                    section: sname.clone(),
+                    offset,
+                    kind,
+                    reason,
+                });
+            }
             let RelocationTarget::Symbol(index) = reloc.target() else {
                 continue;
             };
             let target = file.symbol_by_index(index);
+            if target
+                .as_ref()
+                .is_ok_and(|s| s.section() == SymbolSection::Absolute)
+            {
+                violations.push(Violation::ForbiddenRelocation {
+                    section: sname.clone(),
+                    offset,
+                    kind: raw_kind(reloc.flags()),
+                    reason: "against an absolute symbol, a fixed address",
+                });
+                continue;
+            }
             let defined = target.as_ref().is_ok_and(|s| {
-                !s.is_undefined()
-                    && matches!(
-                        s.section(),
-                        SymbolSection::Section(_) | SymbolSection::Absolute
-                    )
+                !s.is_undefined() && matches!(s.section(), SymbolSection::Section(_))
             });
             if !defined {
                 let symbol = target
@@ -232,10 +312,91 @@ pub fn check_object_with(bytes: &[u8], policy: &Policy) -> Result<ObjectReport, 
     }
     Ok(ObjectReport {
         format,
-        architecture: file.architecture(),
+        architecture: arch,
         functions,
         exports,
         sections,
         relocations,
     })
+}
+
+/// The format's own type of a relocation.
+fn raw_kind(flags: RelocationFlags) -> u32 {
+    match flags {
+        RelocationFlags::Elf { r_type } => r_type.0,
+        RelocationFlags::Coff { typ } => u32::from(typ.0),
+        _ => u32::MAX,
+    }
+}
+
+/// Whether a relocation of this type may be in a section of an object that is linked into a
+/// position-independent shared library (`writable`: the section is writable or not loaded, where
+/// an absolute address is the loader's or the linker's to fill), and if not, its raw type and
+/// why. An allow-list: what Cranelift emits for position-independent code, and the few types a C
+/// compiler's `-fPIC` code has besides (GOT-relative loads, the short branches of aarch64).
+pub fn relocation_rule(
+    arch: Architecture,
+    flags: RelocationFlags,
+    writable: bool,
+) -> Result<(), (u32, &'static str)> {
+    use object::elf::*;
+    use object::pe::*;
+    const NOT_PIC: &str = "not a relocation of position-independent code (an absolute address \
+                           in code, a thread-local access, or a type the gate does not know)";
+    const TEXT_RELOCATION: &str = "an absolute address in a read-only section (a text relocation)";
+    let kind = raw_kind(flags);
+    let ok = match (arch, flags) {
+        (Architecture::X86_64, RelocationFlags::Elf { r_type }) => match r_type {
+            R_X86_64_PC32
+            | R_X86_64_PLT32
+            | R_X86_64_PC64
+            | R_X86_64_GOTPCREL
+            | R_X86_64_GOTPCRELX
+            | R_X86_64_REX_GOTPCRELX => Ok(()),
+            R_X86_64_64 if writable => Ok(()),
+            R_X86_64_64 => Err(TEXT_RELOCATION),
+            _ => Err(NOT_PIC),
+        },
+        (Architecture::Aarch64, RelocationFlags::Elf { r_type }) => match r_type {
+            R_AARCH64_PREL32
+            | R_AARCH64_PREL64
+            | R_AARCH64_CALL26
+            | R_AARCH64_JUMP26
+            | R_AARCH64_CONDBR19
+            | R_AARCH64_TSTBR14
+            | R_AARCH64_LD_PREL_LO19
+            | R_AARCH64_ADR_PREL_LO21
+            | R_AARCH64_ADR_PREL_PG_HI21
+            | R_AARCH64_ADD_ABS_LO12_NC
+            | R_AARCH64_LDST8_ABS_LO12_NC
+            | R_AARCH64_LDST16_ABS_LO12_NC
+            | R_AARCH64_LDST32_ABS_LO12_NC
+            | R_AARCH64_LDST64_ABS_LO12_NC
+            | R_AARCH64_LDST128_ABS_LO12_NC
+            | R_AARCH64_ADR_GOT_PAGE
+            | R_AARCH64_LD64_GOT_LO12_NC => Ok(()),
+            R_AARCH64_ABS64 if writable => Ok(()),
+            R_AARCH64_ABS64 => Err(TEXT_RELOCATION),
+            _ => Err(NOT_PIC),
+        },
+        // A PE image is relocated by its base relocations, read-only sections included: the
+        // 64-bit address is one; the image-relative and PC-relative types need none. A 32-bit
+        // absolute address (`ADDR32`) cannot hold an address of a large-address DLL.
+        (
+            Architecture::X86_64,
+            RelocationFlags::Coff {
+                typ:
+                    IMAGE_REL_AMD64_ADDR64
+                    | IMAGE_REL_AMD64_ADDR32NB
+                    | IMAGE_REL_AMD64_REL32
+                    | IMAGE_REL_AMD64_REL32_1
+                    | IMAGE_REL_AMD64_REL32_2
+                    | IMAGE_REL_AMD64_REL32_3
+                    | IMAGE_REL_AMD64_REL32_4
+                    | IMAGE_REL_AMD64_REL32_5,
+            },
+        ) => Ok(()),
+        _ => Err(NOT_PIC),
+    };
+    ok.map_err(|reason| (kind, reason))
 }

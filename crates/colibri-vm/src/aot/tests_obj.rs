@@ -369,8 +369,34 @@ fn elf_objects_have_local_functions_unwind_info_and_only_the_deliberate_exports(
             assert_eq!(file.architecture(), arch);
             let eh = file.section_by_name(".eh_frame").expect(".eh_frame");
             assert!(eh.size() > 0);
-            // An FDE per function: one relocation against each function in `.eh_frame`.
+            // An FDE per function: one relocation against each function in `.eh_frame`, and
+            // PC-relative (32 bits), so that the linked library has no relocation in a read-only
+            // section: an absolute pointer there is a text relocation.
+            let pc32 = match target {
+                Target::Aarch64LinuxGnu => object::elf::R_AARCH64_PREL32,
+                _ => object::elf::R_X86_64_PC32,
+            };
+            let mut fde_targets = BTreeSet::new();
+            for (_, r) in eh.relocations() {
+                assert_eq!(
+                    r.flags(),
+                    object::RelocationFlags::Elf { r_type: pc32 },
+                    "{target:?}"
+                );
+                let object::RelocationTarget::Symbol(s) = r.target() else {
+                    panic!("an FDE's address is its function's")
+                };
+                fde_targets.insert(file.symbol_by_index(s).unwrap().name().unwrap().to_string());
+            }
             assert_eq!(eh.relocations().count(), e.compiled.functions.len());
+            assert_eq!(
+                fde_targets,
+                e.compiled
+                    .functions
+                    .iter()
+                    .map(|l| l.symbol.clone())
+                    .collect::<BTreeSet<_>>()
+            );
             assert!(file.section_by_name(".text").is_some());
             let mut globals = Vec::new();
             let mut texts = 0;
@@ -664,7 +690,7 @@ fn big_frame(b: &mut FunctionBuilder<'_>, bytes: u32) {
 #[test]
 fn control_an_outline_stack_probe_is_an_undefined_symbol() {
     let make = |flags: &[(&str, &str)]| {
-        let mut m = raw_module(Target::X86_64LinuxGnu, flags, &[], true);
+        let mut m = raw_module(Target::X86_64LinuxGnu, flags, &[], false);
         let sig = sig_f64(&m);
         raw_function(&mut m, "big", Linkage::Local, sig, |b, _| {
             big_frame(b, 64 * 1024)
@@ -701,7 +727,7 @@ fn control_a_cranelift_libcall_is_an_undefined_symbol() {
     // instruction. That is why the baseline is what the objects are built for and why the
     // compiler reaches the rounding functions through the table.
     let make = |isa_flags: &[&str]| {
-        let mut m = raw_module(Target::X86_64LinuxGnu, &INLINE, isa_flags, true);
+        let mut m = raw_module(Target::X86_64LinuxGnu, &INLINE, isa_flags, false);
         let sig = sig_f64(&m);
         raw_function(&mut m, "f", Linkage::Local, sig, |b, _| {
             let x = b.block_params(b.current_block().unwrap())[0];
@@ -717,7 +743,7 @@ fn control_a_cranelift_libcall_is_an_undefined_symbol() {
 
 #[test]
 fn control_a_call_of_the_c_library_is_an_undefined_symbol() {
-    let mut m = raw_module(Target::Aarch64LinuxGnu, &INLINE, &[], true);
+    let mut m = raw_module(Target::Aarch64LinuxGnu, &INLINE, &[], false);
     let mut sig = m.make_signature();
     sig.params.push(AbiParam::new(I64));
     sig.returns.push(AbiParam::new(I64));
@@ -783,6 +809,13 @@ fn control_a_global_that_is_not_a_deliberate_export_and_missing_unwind_are_refus
         exports: EXPORTED_SYMBOLS.iter().map(|s| s.to_string()).collect(),
         require_unwind: true,
     };
+    // The raw module's `.eh_frame` is `cranelift-object`'s, which the gate refuses for another
+    // reason (`control_an_absolute_pointer_in_eh_frame...`): the export rule is checked on
+    // objects without one.
+    let exports_only = Policy {
+        require_unwind: false,
+        ..strict.clone()
+    };
     let make = |target, linkage, unwind| {
         let mut m = raw_module(target, &INLINE, &[], unwind);
         let sig = sig_f64(&m);
@@ -792,8 +825,8 @@ fn control_a_global_that_is_not_a_deliberate_export_and_missing_unwind_are_refus
         });
         m.finish().emit().unwrap()
     };
-    let leaked = make(Target::X86_64LinuxGnu, Linkage::Export, true);
-    let GateError::Violations(vs) = check_object_with(&leaked, &strict).unwrap_err() else {
+    let leaked = make(Target::X86_64LinuxGnu, Linkage::Export, false);
+    let GateError::Violations(vs) = check_object_with(&leaked, &exports_only).unwrap_err() else {
         panic!()
     };
     assert_eq!(
@@ -802,8 +835,8 @@ fn control_a_global_that_is_not_a_deliberate_export_and_missing_unwind_are_refus
             name: "leaked".into()
         }]
     );
-    let local = make(Target::X86_64LinuxGnu, Linkage::Local, true);
-    check_object_with(&local, &strict).unwrap();
+    let local = make(Target::X86_64LinuxGnu, Linkage::Local, false);
+    check_object_with(&local, &exports_only).unwrap();
     // No `.eh_frame` (ELF), no `.pdata` and `.xdata` (COFF: the raw module writes none).
     let bare = make(Target::Aarch64LinuxGnu, Linkage::Local, false);
     let GateError::Violations(vs) = check_object_with(&bare, &strict).unwrap_err() else {
@@ -826,6 +859,233 @@ fn control_a_global_that_is_not_a_deliberate_export_and_missing_unwind_are_refus
             Violation::MissingUnwind { section: ".xdata" }
         ]
     );
+}
+
+fn forbidden(e: &GateError) -> Vec<(String, u32, &'static str)> {
+    let GateError::Violations(vs) = e else {
+        panic!("not violations: {e}")
+    };
+    vs.iter()
+        .filter_map(|v| match v {
+            Violation::ForbiddenRelocation {
+                section,
+                kind,
+                reason,
+                ..
+            } => Some((section.clone(), *kind, *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+const TEXT_RELOCATION: &str = "an absolute address in a read-only section (a text relocation)";
+
+#[test]
+fn control_an_absolute_pointer_in_eh_frame_is_a_text_relocation() {
+    // `cranelift-object`'s own `.eh_frame` (the raw module's) addresses each function with an
+    // absolute pointer: a dynamic relocation of a read-only section once linked, which a link
+    // with `-z text` (the default of `lld`) refuses. The emitter writes its own (PC-relative,
+    // `elf_objects_have...`); the gate refuses this one.
+    for (target, abs64) in [
+        (Target::X86_64LinuxGnu, object::elf::R_X86_64_64),
+        (Target::Aarch64LinuxGnu, object::elf::R_AARCH64_ABS64),
+    ] {
+        let mut m = raw_module(target, &INLINE, &[], true);
+        let sig = sig_f64(&m);
+        raw_function(&mut m, "f", Linkage::Local, sig, |b, _| {
+            let x = b.block_params(b.current_block().unwrap())[0];
+            b.ins().return_(&[x]);
+        });
+        let bytes = m.finish().emit().unwrap();
+        let err = check_object_with(&bytes, &Policy::symbols_only()).unwrap_err();
+        assert_eq!(
+            forbidden(&err),
+            [(".eh_frame".to_string(), abs64.0, TEXT_RELOCATION)],
+            "{target:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn control_an_absolute_address_in_code_is_refused() {
+    // Code that is not position independent: the address of data as an immediate (`movabs` on
+    // x86-64, a literal on aarch64), a relocation of the text.
+    for (target, abs64) in [
+        (Target::X86_64LinuxGnu, object::elf::R_X86_64_64),
+        (Target::Aarch64LinuxGnu, object::elf::R_AARCH64_ABS64),
+    ] {
+        let make = |pic: &str| {
+            let mut m = raw_module(target, &[INLINE[0], INLINE[1], ("is_pic", pic)], &[], false);
+            let table = m
+                .declare_data("table", Linkage::Preemptible, false, false)
+                .unwrap();
+            let mut d = DataDescription::new();
+            d.define(vec![0u8; 8].into_boxed_slice());
+            m.define_data(table, &d).unwrap();
+            let sig = sig_f64(&m);
+            raw_function(&mut m, "f", Linkage::Local, sig, |b, m| {
+                let gv = m.declare_data_in_func(table, b.func);
+                let a = b.ins().symbol_value(I64, gv);
+                let y = b.ins().load(F64, MemFlagsData::trusted(), a, 0);
+                b.ins().return_(&[y]);
+            });
+            m.finish().emit().unwrap()
+        };
+        let err = check_object_with(&make("false"), &Policy::symbols_only()).unwrap_err();
+        assert_eq!(
+            forbidden(&err),
+            [(".text".to_string(), abs64.0, TEXT_RELOCATION)],
+            "{target:?}: {err}"
+        );
+        // The same function as position-independent code: a GOT-relative load, accepted.
+        check_object_with(&make("true"), &Policy::symbols_only()).unwrap();
+    }
+}
+
+#[test]
+fn control_a_thread_local_is_refused() {
+    let mut m = raw_module(
+        Target::X86_64LinuxGnu,
+        &[INLINE[0], INLINE[1], ("tls_model", "elf_gd")],
+        &[],
+        false,
+    );
+    let cell = m.declare_data("cell", Linkage::Local, true, true).unwrap();
+    let mut d = DataDescription::new();
+    d.define(vec![0u8; 8].into_boxed_slice());
+    m.define_data(cell, &d).unwrap();
+    let sig = sig_f64(&m);
+    raw_function(&mut m, "f", Linkage::Local, sig, |b, m| {
+        let gv = m.declare_data_in_func(cell, b.func);
+        let a = b.ins().tls_value(I64, gv);
+        let y = b.ins().load(F64, MemFlagsData::trusted(), a, 0);
+        b.ins().return_(&[y]);
+    });
+    let bytes = m.finish().emit().unwrap();
+    let err = check_object_with(&bytes, &Policy::symbols_only()).unwrap_err();
+    let GateError::Violations(vs) = &err else {
+        panic!()
+    };
+    assert!(
+        vs.contains(&Violation::ThreadLocal {
+            name: "cell".into()
+        }),
+        "{err}"
+    );
+    assert!(
+        vs.iter()
+            .any(|v| matches!(v, Violation::ThreadLocal { name } if name.starts_with(".t"))),
+        "the TLS section: {err}"
+    );
+    // The general-dynamic access: `R_X86_64_TLSGD`, not a type of the allow-list.
+    assert!(
+        forbidden(&err)
+            .iter()
+            .any(|(s, k, _)| s == ".text" && *k == object::elf::R_X86_64_TLSGD.0),
+        "{err}"
+    );
+}
+
+#[test]
+fn control_the_relocation_types_outside_the_allow_list_are_refused() {
+    use object::write::{Object as WObject, Relocation, StandardSection, Symbol, SymbolSection};
+    use object::{
+        Architecture, BinaryFormat, Endianness, RelocationFlags, SymbolFlags, SymbolKind,
+        SymbolScope,
+    };
+    // Objects written by hand: a section of code and a section of data, a local function and a
+    // local absolute symbol, and one relocation of the type under test.
+    let make = |format, arch, in_data: bool, flags: RelocationFlags, absolute: bool| {
+        let mut o = WObject::new(format, arch, Endianness::Little);
+        let text = o.section_id(StandardSection::Text);
+        let data = o.section_id(StandardSection::Data);
+        o.append_section_data(text, &[0xc3; 16], 16);
+        o.append_section_data(data, &[0; 16], 8);
+        let f = o.add_symbol(Symbol {
+            name: b"f".to_vec(),
+            value: 0,
+            size: 16,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Compilation,
+            weak: false,
+            section: SymbolSection::Section(text),
+            flags: SymbolFlags::None,
+        });
+        let abs = o.add_symbol(Symbol {
+            name: b"fixed".to_vec(),
+            value: 0x1000,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope: SymbolScope::Compilation,
+            weak: false,
+            section: SymbolSection::Absolute,
+            flags: SymbolFlags::None,
+        });
+        o.add_relocation(
+            if in_data { data } else { text },
+            Relocation {
+                offset: 4,
+                symbol: if absolute { abs } else { f },
+                addend: 0,
+                flags,
+            },
+        )
+        .unwrap();
+        o.write().unwrap()
+    };
+    let elf = |r_type| RelocationFlags::Elf { r_type };
+    let coff = |typ| RelocationFlags::Coff { typ };
+    let (x64, a64) = (Architecture::X86_64, Architecture::Aarch64);
+    let (e, c) = (BinaryFormat::Elf, BinaryFormat::Coff);
+    use object::elf::*;
+    use object::pe::*;
+    // Accepted: PC-relative anywhere, the 64-bit address in writable data.
+    for (format, arch, in_data, flags) in [
+        (e, x64, false, elf(R_X86_64_PC32)),
+        (e, x64, false, elf(R_X86_64_PLT32)),
+        (e, x64, true, elf(R_X86_64_64)),
+        (e, a64, false, elf(R_AARCH64_CALL26)),
+        (e, a64, true, elf(R_AARCH64_ABS64)),
+        (c, x64, false, coff(IMAGE_REL_AMD64_REL32)),
+        (c, x64, false, coff(IMAGE_REL_AMD64_ADDR64)),
+        (c, x64, true, coff(IMAGE_REL_AMD64_ADDR32NB)),
+    ] {
+        let bytes = make(format, arch, in_data, flags, false);
+        check_object_with(&bytes, &Policy::symbols_only())
+            .unwrap_or_else(|err| panic!("{flags:?}: {err}"));
+    }
+    // Refused: a 32-bit absolute address, an absolute address in code, the TLS types, and any
+    // relocation against an absolute symbol.
+    for (format, arch, in_data, flags, absolute) in [
+        (e, x64, true, elf(R_X86_64_32), false),
+        (e, x64, false, elf(R_X86_64_32S), false),
+        (e, x64, false, elf(R_X86_64_64), false),
+        (e, x64, false, elf(R_X86_64_TPOFF32), false),
+        (e, x64, false, elf(R_X86_64_GOTTPOFF), false),
+        (e, a64, false, elf(R_AARCH64_MOVW_UABS_G0), false),
+        (e, a64, false, elf(R_AARCH64_TLSDESC_ADR_PAGE21), false),
+        (c, x64, true, coff(IMAGE_REL_AMD64_ADDR32), false),
+        (c, x64, false, coff(IMAGE_REL_AMD64_SECREL), false),
+        (e, x64, false, elf(R_X86_64_PC32), true),
+        (c, x64, false, coff(IMAGE_REL_AMD64_REL32), true),
+    ] {
+        let bytes = make(format, arch, in_data, flags, absolute);
+        let err = check_object_with(&bytes, &Policy::symbols_only())
+            .expect_err(&format!("{flags:?} (absolute target: {absolute})"));
+        assert_eq!(forbidden(&err).len(), 1, "{flags:?}: {err}");
+    }
+    // An architecture the release has no target for is not read at all.
+    let riscv = make(
+        e,
+        Architecture::Riscv64,
+        false,
+        elf(R_RISCV_CALL_PLT),
+        false,
+    );
+    assert!(matches!(
+        check_object_with(&riscv, &Policy::symbols_only()),
+        Err(GateError::Format(_))
+    ));
 }
 
 #[test]
@@ -902,30 +1162,50 @@ mod linux {
         }
     }
 
-    /// Links `obj` into a shared library with the system linker, with nothing else: no start
-    /// files, no C library, and an undefined symbol is a link error. `None` if there is no
-    /// linker.
-    fn link(obj: &[u8], dir: &Dir) -> Option<PathBuf> {
-        if Command::new("cc").arg("--version").output().is_err() {
-            eprintln!(
-                "SKIPPED: no system linker (`cc`) on this machine: the end-to-end test needs one"
-            );
-            return None;
+    /// The C compiler that links for the host target: `COLIBRI_TEST_CC` if set (a cross
+    /// compiler when the tests run under an emulator), else `cc`. `None` if there is none, which
+    /// skips the end-to-end tests with a message, except in CI (the variable `CI` is set), where
+    /// a missing linker is a failure: the end-to-end tests must have run there.
+    fn linker() -> Option<String> {
+        let cc = std::env::var("COLIBRI_TEST_CC").unwrap_or_else(|_| "cc".to_string());
+        if Command::new(&cc).arg("--version").output().is_ok() {
+            return Some(cc);
         }
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "no system linker (`{cc}`): CI must run the end-to-end tests of objects"
+        );
+        eprintln!(
+            "SKIPPED: no system linker (`{cc}`) on this machine: the end-to-end test needs one"
+        );
+        None
+    }
+
+    /// The link of a plugin library: shared, nothing else (no start files, no C library), an
+    /// undefined symbol is an error (`--no-undefined`, `-z defs`), and so is a relocation of a
+    /// read-only section (`-z text`, the default of `lld`, the linker of Rust's own cdylibs on
+    /// Linux): the object must be position independent.
+    const LINK_ARGS: [&str; 6] = [
+        "-shared",
+        "-nostdlib",
+        "-Wl,--no-undefined",
+        "-Wl,-z,defs",
+        "-Wl,-z,text",
+        "-o",
+    ];
+
+    /// Links `obj` into a shared library with the [`linker`] and [`LINK_ARGS`]. `None` if there
+    /// is no linker.
+    fn link(obj: &[u8], dir: &Dir) -> Option<PathBuf> {
+        let cc = linker()?;
         let (o, so) = (dir.0.join("plugin.o"), dir.0.join("plugin.so"));
         std::fs::write(&o, obj).unwrap();
-        let out = Command::new("cc")
-            .args([
-                "-shared",
-                "-nostdlib",
-                "-Wl,--no-undefined",
-                "-Wl,-z,defs",
-                "-o",
-            ])
+        let out = Command::new(&cc)
+            .args(LINK_ARGS)
             .arg(&so)
             .arg(&o)
             .output()
-            .expect("cc runs");
+            .expect("the linker runs");
         assert!(
             out.status.success(),
             "the link failed:\n{}",
@@ -1292,24 +1572,137 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         let bytes = m.finish().emit().unwrap();
         assert!(check_object_with(&bytes, &Policy::symbols_only()).is_err());
         let dir = Dir::new();
-        if Command::new("cc").arg("--version").output().is_err() {
-            eprintln!("SKIPPED: no system linker (`cc`)");
+        let Some(cc) = linker() else {
             return;
-        }
+        };
         let o = dir.0.join("bad.o");
         std::fs::write(&o, &bytes).unwrap();
-        let out = Command::new("cc")
-            .args([
-                "-shared",
-                "-nostdlib",
-                "-Wl,--no-undefined",
-                "-Wl,-z,defs",
-                "-o",
-            ])
+        let out = Command::new(&cc)
+            .args(LINK_ARGS)
             .arg(dir.0.join("bad.so"))
             .arg(&o)
             .output()
             .unwrap();
         assert!(!out.status.success());
+    }
+
+    #[test]
+    fn linking_an_object_with_a_text_relocation_fails() {
+        // The control of `-z text`: `cranelift-object`'s own `.eh_frame` (an absolute pointer
+        // per function, in a read-only section) is refused by the link as by the gate.
+        let mut m = raw_module(HOST, &INLINE, &[], true);
+        let sig = sig_f64(&m);
+        raw_function(&mut m, "f", Linkage::Local, sig, |b, _| {
+            let x = b.block_params(b.current_block().unwrap())[0];
+            b.ins().return_(&[x]);
+        });
+        let bytes = m.finish().emit().unwrap();
+        assert!(
+            !forbidden(&check_object_with(&bytes, &Policy::symbols_only()).unwrap_err()).is_empty()
+        );
+        let dir = Dir::new();
+        let Some(cc) = linker() else {
+            return;
+        };
+        let o = dir.0.join("textrel.o");
+        std::fs::write(&o, &bytes).unwrap();
+        let out = Command::new(&cc)
+            .args(LINK_ARGS)
+            .arg(dir.0.join("textrel.so"))
+            .arg(&o)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "a text relocation must fail the link"
+        );
+    }
+
+    /// The return addresses of the frames above the caller, from the C unwinder (the one Rust's
+    /// panics use on Linux), which reads the `.eh_frame` of each library.
+    static TRACE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    #[allow(non_camel_case_types)]
+    type _Unwind_Trace_Fn =
+        extern "C" fn(ctx: *mut libc::c_void, arg: *mut libc::c_void) -> libc::c_int;
+
+    unsafe extern "C" {
+        fn _Unwind_Backtrace(trace: _Unwind_Trace_Fn, arg: *mut libc::c_void) -> libc::c_int;
+        fn _Unwind_GetIP(ctx: *mut libc::c_void) -> usize;
+    }
+
+    extern "C" fn record_frame(ctx: *mut libc::c_void, arg: *mut libc::c_void) -> libc::c_int {
+        // SAFETY: `arg` is the `Vec` that `div_traced` passes, and `ctx` the unwinder's.
+        let ips = unsafe { &mut *arg.cast::<Vec<usize>>() };
+        // SAFETY: `ctx` is the context the unwinder passes to its callback.
+        ips.push(unsafe { _Unwind_GetIP(ctx) });
+        0 // _URC_NO_REASON: go on
+    }
+
+    /// The test's `div_checked`: records the stack as the unwinder sees it, then divides.
+    extern "C" fn div_traced(_io: *mut IoBlock, a: i64, b: i64) -> i64 {
+        let mut ips: Vec<usize> = Vec::with_capacity(256);
+        // SAFETY: the callback and its argument are as `_Unwind_Backtrace` requires.
+        unsafe { _Unwind_Backtrace(record_frame, (&raw mut ips).cast()) };
+        *TRACE.lock().unwrap() = ips;
+        if b == 0 { 0 } else { a.wrapping_div(b) }
+    }
+
+    #[test]
+    fn the_unwinder_walks_through_the_frames_of_a_linked_object() {
+        // `f_top` calls `f_mid` calls `f_div` calls the host's `div_checked`, which asks the C
+        // unwinder for the stack: it must pass through the three frames of the library (their
+        // FDEs in `.eh_frame`, found through the library's `.eh_frame_hdr`) into the test's own,
+        // as a host's crash handler, a profiler or a panic would (design 9.4.3).
+        use super::super::tests::{SHIM_SRC, shims};
+        let mut setup = shims::setup();
+        for (name, s) in &mut setup.shims {
+            if *name == "div_checked" {
+                s.ptr = div_traced as *const ();
+            }
+        }
+        let roots = ["f_top"];
+        let h = Harness::build(&setup, SHIM_SRC, &roots).unwrap_or_else(|e| panic!("{e}"));
+        let e = emit(&h, HOST, &roots, Exports::Dynamic);
+        let dir = Dir::new();
+        let Some(so) = link(&e.bytes, &dir) else {
+            return;
+        };
+        let lib = Lib::open(&so);
+        let p = lib.sym(SYM_OBJECT).expect("colibri_object is exported");
+        // SAFETY: the record of the loaded library, which outlives the view.
+        let view = unsafe { ObjectView::from_ptr(p) }.expect("the record parses");
+        // The code of each function of the library, from the record and the compiler's sizes.
+        let ranges: Vec<(String, std::ops::Range<usize>)> = e
+            .compiled
+            .code
+            .iter()
+            .map(|c| {
+                let r = view.function(c.fn_id.0).unwrap();
+                let at = r.code as usize;
+                (r.name.to_string(), at..at + c.size as usize)
+            })
+            .collect();
+        let code = view.function(h.fn_id("f_top").0).unwrap().code as *const u8;
+        let (out, _) = h.run_compiled_at("f_top", &[Arg::Int(9), Arg::Int(3)], Some(code));
+        assert_eq!(out, Outcome::Int((9 / 3 + 1) * 2 + 5));
+        let ips = std::mem::take(&mut *TRACE.lock().unwrap());
+        // A return address is one past the call: the frame is the function that holds ip - 1.
+        let frames: Vec<Option<&str>> = ips
+            .iter()
+            .map(|ip| {
+                ranges
+                    .iter()
+                    .find(|(_, r)| r.contains(&ip.wrapping_sub(1)))
+                    .map(|(n, _)| n.as_str())
+            })
+            .collect();
+        let ours: Vec<&str> = frames.iter().flatten().copied().collect();
+        assert_eq!(ours, ["f_div", "f_mid", "f_top"], "{frames:?}");
+        let last = frames.iter().rposition(Option::is_some).unwrap();
+        assert!(
+            frames.len() > last + 2,
+            "the unwinder went on past the library into the test: {frames:?}"
+        );
     }
 }

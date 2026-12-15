@@ -26,7 +26,7 @@
 //! | 16 | 8 | `total_len`: the size of the blob, the header included |
 //! | 24 | 8 | `layout_hash` |
 //! | 32 | 4+4 | `layout`: offset and length of the layout numbers |
-//! | 40 | 4+4 | `program_hash`: offset and length |
+//! | 40 | 4+4 | `program_hash`: offset and length (always [`PROGRAM_HASH_LEN`], 32) |
 //! | 48 | 4+4 | `entries`: offset and count |
 //! | 56 | 4+4 | `fns`: offset and count |
 //! | 64 | 8 | `stack_bound`: the static stack bound of the entries, in bytes (7.4.8) |
@@ -34,9 +34,10 @@
 //!
 //! An entry ([`ENTRY_SIZE`], 16 bytes): `key: u64` (what the embedder keys it by, the `TypeId` of a
 //! class for `clap.Processor`), `role: u32` (what the embedder calls it: `process`, `reset`, ...),
-//! `fn_id: u32`. The table is in the order the build gave.
+//! `fn_id: u32`, which names one of the functions below. The table is in the order the build
+//! gave.
 //!
-//! A function ([`FN_SIZE`], 32 bytes), in `fn_id` order: `code: u64` (the address of the function,
+//! A function ([`FN_SIZE`], 32 bytes), in strictly ascending `fn_id` order: `code: u64` (the address of the function,
 //! written by the linker), `fn_id: u32`, `line_count: u32`, `name_off: u32`, `name_len: u32`,
 //! `lines_off: u32`, `frame: u32` (the size of its stack frame). The name is UTF-8, the source
 //! name of the function. The lines are `line_count` `u32`s, ascending: the source line of every
@@ -44,8 +45,10 @@
 //! them (the compiler writes the line into the record, the table is how the main thread checks
 //! it and lists the places).
 //!
-//! The reader here is safe over a byte slice and checks every offset; the one `unsafe` is
-//! [`ObjectView::from_ptr`], which turns the address of the exported symbol into a slice.
+//! The reader here is safe over a byte slice and checks every offset and length, the order of the
+//! functions and that every entry names one of them, so that a damaged or hostile blob is an
+//! error and never a panic or a wrong lookup; the one `unsafe` is [`ObjectView::from_ptr`], which
+//! turns the address of the exported symbol into a slice.
 
 use core::fmt;
 
@@ -70,6 +73,8 @@ pub const HEADER_SIZE: usize = 80;
 pub const ENTRY_SIZE: usize = 16;
 /// The size of a function record.
 pub const FN_SIZE: usize = 32;
+/// The size of the program hash (design 7.2): the build computes a 32-byte hash.
+pub const PROGRAM_HASH_LEN: usize = 32;
 
 /// Why a blob is not one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,9 +162,13 @@ impl<'a> ObjectView<'a> {
         }
         let v = ObjectView { bytes };
         v.range(32, 1, "layout")?;
-        v.range(40, 1, "program hash")?;
+        let (_, hash_len) = v.range(40, 1, "program hash")?;
+        if hash_len != PROGRAM_HASH_LEN {
+            return Err(ObjectError::Malformed("the program hash is not 32 bytes"));
+        }
         v.range(48, ENTRY_SIZE, "entries")?;
         let (off, n) = v.range(56, FN_SIZE, "functions")?;
+        let mut last_id = None;
         for i in 0..n {
             let at = off + i * FN_SIZE;
             let name = (
@@ -175,6 +184,19 @@ impl<'a> ObjectView<'a> {
             if core::str::from_utf8(&bytes[name.0..name.0 + name.1]).is_err() {
                 return Err(ObjectError::Malformed("a function name is not UTF-8"));
             }
+            // `function` is a binary search over this order.
+            let id = u32_at(bytes, at + 8);
+            if last_id.is_some_and(|last| last >= id) {
+                return Err(ObjectError::Malformed(
+                    "the functions are not in ascending fn_id order",
+                ));
+            }
+            last_id = Some(id);
+        }
+        if v.entries().any(|e| v.function(e.fn_id).is_none()) {
+            return Err(ObjectError::Malformed(
+                "an entry names a function the record does not have",
+            ));
         }
         Ok(v)
     }
@@ -196,6 +218,10 @@ impl<'a> ObjectView<'a> {
         let total = usize::try_from(total).map_err(|_| ObjectError::Malformed("total_len"))?;
         if total < HEADER_SIZE {
             return Err(ObjectError::Malformed("total_len is under the header"));
+        }
+        // No object is that large, and `from_raw_parts` requires it.
+        if total > isize::MAX as usize {
+            return Err(ObjectError::Malformed("total_len"));
         }
         // SAFETY: the caller promises `total_len` readable bytes.
         ObjectView::parse(unsafe { core::slice::from_raw_parts(ptr, total) })
@@ -245,12 +271,12 @@ impl<'a> ObjectView<'a> {
         &self.bytes[off..off + n]
     }
 
-    pub fn program_hash(&self) -> &'a [u8] {
-        let (off, n) = (
-            u32_at(self.bytes, 40) as usize,
-            u32_at(self.bytes, 44) as usize,
-        );
-        &self.bytes[off..off + n]
+    /// The program hash (`parse` checked that it is [`PROGRAM_HASH_LEN`] bytes).
+    pub fn program_hash(&self) -> &'a [u8; PROGRAM_HASH_LEN] {
+        let off = u32_at(self.bytes, 40) as usize;
+        self.bytes[off..off + PROGRAM_HASH_LEN]
+            .try_into()
+            .unwrap_or(&[0; PROGRAM_HASH_LEN])
     }
 
     /// The static stack bound of the entries, in bytes.
@@ -347,7 +373,7 @@ mod build {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use super::{ENTRY_SIZE, Entry, FN_SIZE, HEADER_SIZE, MAGIC, OBJECT_ABI};
+    use super::{ENTRY_SIZE, Entry, FN_SIZE, HEADER_SIZE, MAGIC, OBJECT_ABI, PROGRAM_HASH_LEN};
 
     /// One function of the blob.
     pub struct BlobFn {
@@ -362,7 +388,8 @@ mod build {
     pub struct BlobParts<'a> {
         pub layout_hash: u64,
         pub layout: &'a [u8],
-        pub program_hash: &'a [u8],
+        pub program_hash: &'a [u8; PROGRAM_HASH_LEN],
+        /// Each names one of `fns` (the writer checks).
         pub entries: &'a [Entry],
         /// In ascending `fn_id` order, no duplicates (the writer checks).
         pub fns: &'a [BlobFn],
@@ -381,11 +408,19 @@ mod build {
     }
 
     /// The blob, and the offset of each function's code slot in it (in the order of `fns`), for
-    /// the relocations that fill them. `Err` if a part does not fit the format's `u32`s or the
-    /// functions are not in ascending `fn_id` order.
+    /// the relocations that fill them. `Err` if a part does not fit the format's `u32`s, the
+    /// functions are not in ascending `fn_id` order or an entry names no function of them.
     pub fn build_blob(parts: &BlobParts<'_>) -> Result<(Vec<u8>, Vec<usize>), &'static str> {
         if parts.fns.windows(2).any(|w| w[0].fn_id >= w[1].fn_id) {
             return Err("the functions must be in ascending fn_id order");
+        }
+        if parts.entries.iter().any(|e| {
+            parts
+                .fns
+                .binary_search_by_key(&e.fn_id, |f| f.fn_id)
+                .is_err()
+        }) {
+            return Err("an entry names a function the record does not have");
         }
         let mut b = alloc::vec![0u8; HEADER_SIZE];
         let at =
@@ -395,7 +430,7 @@ mod build {
         b.extend_from_slice(parts.layout);
         align(&mut b, 8);
         let hash_off = at(&b)?;
-        b.extend_from_slice(parts.program_hash);
+        b.extend_from_slice(parts.program_hash.as_slice());
         align(&mut b, 8);
         let entries_off = at(&b)?;
         for e in parts.entries {
@@ -614,12 +649,72 @@ mod tests {
         let r = build_blob(&BlobParts {
             layout_hash: 0,
             layout: &[],
-            program_hash: &[],
+            program_hash: &[0; PROGRAM_HASH_LEN],
             entries: &[],
             fns: &[f(5), f(5)],
             stack_bound: 0,
             largest_frame: 0,
         });
         assert!(r.is_err());
+        // An entry must name one of the functions.
+        let entry = |fn_id| Entry {
+            key: 1,
+            role: 1,
+            fn_id,
+        };
+        let fns = [f(5), f(9)];
+        let build = |entries: &[Entry]| {
+            build_blob(&BlobParts {
+                layout_hash: 0,
+                layout: &[],
+                program_hash: &[0; PROGRAM_HASH_LEN],
+                entries,
+                fns: &fns,
+                stack_bound: 0,
+                largest_frame: 0,
+            })
+        };
+        assert!(build(&[entry(9), entry(5)]).is_ok());
+        assert_eq!(
+            build(&[entry(5), entry(7)]).unwrap_err(),
+            "an entry names a function the record does not have"
+        );
+    }
+
+    #[test]
+    fn a_blob_whose_tables_disagree_is_an_error() {
+        let (blob, _) = sample();
+        let v = ObjectView::parse(&blob).unwrap();
+        let rec = |i| v.code_slot_offset(i);
+        // The program hash is 32 bytes: a shorter one (inside the blob) is refused.
+        let mut bad = blob.clone();
+        bad[44..48].copy_from_slice(&31u32.to_le_bytes());
+        assert_eq!(
+            ObjectView::parse(&bad).unwrap_err(),
+            ObjectError::Malformed("the program hash is not 32 bytes")
+        );
+        // The functions out of order: `function` would miss one of them.
+        let mut bad = blob.clone();
+        bad[rec(1) + 8..rec(1) + 12].copy_from_slice(&50u32.to_le_bytes());
+        assert_eq!(
+            ObjectView::parse(&bad).unwrap_err(),
+            ObjectError::Malformed("the functions are not in ascending fn_id order")
+        );
+        let mut bad = blob.clone();
+        bad[rec(1) + 8..rec(1) + 12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(ObjectView::parse(&bad).is_err(), "a duplicate fn_id");
+        // An entry that names no function.
+        let entries = u32::from_le_bytes(blob[48..52].try_into().unwrap()) as usize;
+        let mut bad = blob.clone();
+        bad[entries + 12..entries + 16].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            ObjectView::parse(&bad).unwrap_err(),
+            ObjectError::Malformed("an entry names a function the record does not have")
+        );
+        // A `total_len` no slice can have is refused by `from_ptr` before it makes the slice.
+        let mut bad = blob.clone();
+        bad[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        // SAFETY: the header is readable; `from_ptr` must refuse the length before it reads on.
+        assert!(unsafe { ObjectView::from_ptr(bad.as_ptr()) }.is_err());
     }
 }
