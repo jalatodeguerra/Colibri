@@ -1337,7 +1337,9 @@ fn every_target_links_into_a_library_whose_tables_point_at_the_code() {
                 assert!(starts.contains(&pc), "{target:?}: FDE {k} at {pc:#x}");
             }
             assert_eq!(
-                file.dynamic_symbols().filter(|s| !s.is_undefined()).count(),
+                file.dynamic_symbols()
+                    .filter(|s| s.is_global() && !s.is_undefined())
+                    .count(),
                 0,
                 "{target:?}: hidden exports"
             );
@@ -1593,9 +1595,10 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         // nothing: the dynamic symbol table, read back from the file the linker wrote.
         let file_bytes = std::fs::read(&so).unwrap();
         let file = object::File::parse(&*file_bytes).unwrap();
+        // (The global ones: GNU ld for aarch64 also puts a local section symbol there.)
         let defined: BTreeSet<String> = file
             .dynamic_symbols()
-            .filter(|s| !s.is_undefined())
+            .filter(|s| s.is_global() && !s.is_undefined())
             .map(|s| s.name().unwrap().to_string())
             .collect();
         assert_eq!(
@@ -1780,7 +1783,9 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         let bytes = std::fs::read(&so).unwrap();
         let file = object::File::parse(&*bytes).unwrap();
         assert_eq!(
-            file.dynamic_symbols().filter(|s| !s.is_undefined()).count(),
+            file.dynamic_symbols()
+                .filter(|s| s.is_global() && !s.is_undefined())
+                .count(),
             0
         );
     }
