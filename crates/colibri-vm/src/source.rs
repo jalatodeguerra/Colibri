@@ -138,7 +138,7 @@ pub(crate) fn check_source_with_stack_budget(
 
 /// [`check_source_with_stack_budget`] against the interfaces of a host (the tests of the
 /// ahead-of-time compiler, whose host functions are written in the test).
-#[cfg(all(test, aot_tier))]
+#[cfg(all(any(test, feature = "aot-fuzz"), aot_tier))]
 pub(crate) fn check_source_with_host(
     src: &str,
     host: &HostEnv,

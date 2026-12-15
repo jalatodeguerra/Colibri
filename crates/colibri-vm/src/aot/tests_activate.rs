@@ -20,7 +20,7 @@ use crate::activate::{
 /// The top bit of a list guard's `iterations`: frozen.
 const FROZEN_BIT: u32 = 1 << 31;
 
-const PROC: &str = r#"
+pub(super) const PROC: &str = r#"
 class Inner { a: float, b: int }
 class Voice { gain: float, buf: List[float], inner: Inner, next: Voice? }
 class Proc {

@@ -1593,7 +1593,7 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
     ];
 
     fn bytes_of(b: &std::rc::Rc<colibri_core::buf::BufObj>) -> Vec<u8> {
-        let [ptr, len, _] = super::super::tests::view_words(b);
+        let [ptr, len, _] = super::super::harness::view_words(b);
         // SAFETY: the buffer is alive and holds `len` 8-byte elements at `ptr`.
         unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize * 8).to_vec() }
     }

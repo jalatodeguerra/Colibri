@@ -5,7 +5,8 @@
 
 use colibri_check::types::IntTy;
 use colibri_rt_abi::{
-    FAULT_ASSERT, FAULT_CONVERT, FAULT_INTRINSIC, FAULT_NONE, FAULT_OVERFLOW, FAULT_PANIC,
+    FAULT_ASSERT, FAULT_BOUNDS, FAULT_CONVERT, FAULT_INTRINSIC, FAULT_NONE, FAULT_OVERFLOW,
+    FAULT_PANIC,
 };
 
 use super::Error;
@@ -25,7 +26,7 @@ const TYPES: [(&str, IntTy); 7] = [
 ];
 
 /// One program with every conversion between `int`, `float`, `f32` and the integer types.
-fn conversions() -> (String, Vec<String>) {
+pub(super) fn conversions() -> (String, Vec<String>) {
     let mut src = String::new();
     let mut names = Vec::new();
     let mut def = |name: String, param: &str, ret: &str, body: String| {
@@ -270,7 +271,7 @@ fn a_conversion_with_u64_is_refused() {
 
 // ---- number methods ----
 
-const METHODS: &str = r#"
+pub(super) const METHODS: &str = r#"
 fn sat_add(a: int, b: int) -> int { return a.saturating_add(b) }
 fn sat_sub(a: int, b: int) -> int { return a.saturating_sub(b) }
 fn sat_mul(a: int, b: int) -> int { return a.saturating_mul(b) }
@@ -424,7 +425,7 @@ fn pow_is_the_interpreters_with_its_two_faults() {
 
 // ---- panic and assert ----
 
-const FAULTS: &str = r#"
+pub(super) const FAULTS: &str = r#"
 fn refuse(x: int) -> int {
     if x < 0 {
         panic("P: negative input")
@@ -465,7 +466,7 @@ fn same_text(x: int) -> int {
 }
 "#;
 
-const FAULT_FNS: [&str; 9] = [
+pub(super) const FAULT_FNS: [&str; 9] = [
     "refuse",
     "refuse_again",
     "check_one",
@@ -669,6 +670,51 @@ fn assert_eq_compare_and_a_message_that_is_not_a_literal_are_refused() {
                 );
             }
             other => panic!("{what}: {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+/// Found by the generated programs of the differential runner (row 13): a condition that needs
+/// temporaries, an element read for one, makes the bytecode load the message into a register of its
+/// own and move it into the window of the call, and the check that a string literal is only ever
+/// the message of a `panic` or an `assert` read the register it was loaded into, not the one it was
+/// moved to: `assert(xs[0] != 1.0, "...")` was refused as "a string literal that is not the message".
+#[test]
+fn an_assert_or_a_panic_whose_condition_needs_temporaries_compiles_with_its_message() {
+    let src = r#"
+fn mk() -> List[float] { return [1.0, 2.0, 3.0] }
+fn first_not_one(xs: List[float]) -> float {
+    assert(xs[0] != 1.0, "A: the first is one")
+    return xs[1]
+}
+fn positive_at(xs: List[float], i: int) -> float {
+    assert(xs[i] > 0.5, "A: not positive")
+    return xs[i]
+}
+fn big_at(xs: List[float], i: int) -> float {
+    if xs[i] > 1.5 { panic("P: big") }
+    return xs[i]
+}
+"#;
+    let mut h = Harness::new(src, &["first_not_one", "positive_at", "big_at"]);
+    let table = h.compiled.literals.clone();
+    assert_eq!(table, ["A: the first is one", "A: not positive", "P: big"]);
+    let xs = Arg::Ref(h.make("mk"));
+    for (f, args, code, text) in [
+        ("first_not_one", vec![], FAULT_ASSERT, "A: the first is one"),
+        ("positive_at", vec![Arg::Int(1)], FAULT_NONE, ""),
+        ("big_at", vec![Arg::Int(0)], FAULT_NONE, ""),
+        ("big_at", vec![Arg::Int(2)], FAULT_PANIC, "P: big"),
+        ("big_at", vec![Arg::Int(3)], FAULT_BOUNDS, ""),
+    ] {
+        let mut all = vec![xs.clone()];
+        all.extend(args);
+        let want = h.interpret(f, &all);
+        let (got, io) = h.run_compiled(f, &all);
+        assert_eq!(got, want, "{f}");
+        assert_eq!(io.fault.code, code, "{f}");
+        if !text.is_empty() {
+            assert_eq!(table[io.fault.aux as usize], text, "{f}");
         }
     }
 }

@@ -91,7 +91,7 @@ fn both(h: &mut Harness, name: &str, cells: &[Cell], rest: &[Arg]) -> (Outcome, 
     (got, io, words(&b))
 }
 
-const SRC: &str = r#"
+pub(super) const SRC: &str = r#"
 fn ld_f(a: Atomic[float]) -> float { return a.load() }
 fn st_f(a: Atomic[float], x: float) { a.store(x) }
 fn sw_f(a: Atomic[float], x: float) -> float { return a.swap(x) }
@@ -425,7 +425,7 @@ fn param_values_out_of_range_is_the_bounds_fault_of_the_interpreter() {
 
 // ---- handles in fields, elements and calls ----
 
-const FIELDS: &str = r#"
+pub(super) const FIELDS: &str = r#"
 class Proc {
     level: Atomic[float]
     hits: Atomic[int]
@@ -495,7 +495,7 @@ fn tally(xs: List[Atomic[int]], i: int) -> int {
 fn param_at(sh: Proc, i: int) -> float { return sh.params.get(i) }
 "#;
 
-const FIELD_ROOTS: [&str; 9] = [
+pub(super) const FIELD_ROOTS: [&str; 9] = [
     "row", "calls", "local", "duo_sum", "ticks", "tally", "param_at", "bump", "pick",
 ];
 

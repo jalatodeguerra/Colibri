@@ -18,6 +18,9 @@ on:
       - "fuzz/**"
       # The generator of the `native_diff` target.
       - "crates/colibri-vm/tests/native_gen/**"
+      # The generator, the runner and the harness of the `aot_diff` target.
+      - "crates/colibri-vm/src/aot/diff*.rs"
+      - "crates/colibri-vm/src/aot/harness.rs"
       # What the `httpd` and `ws_frames` targets are built from.
       - "crates/colibri-std/src/colibri/httpd.colibri"
       - "crates/colibri-std/src/net/ws_frame*.rs"
@@ -64,6 +67,22 @@ jobs:
             time_factor: "3"
             timeout: "30"
             dict: none
+            cache: native
+          # The ahead-of-time compiler of `@realtime` code (real-time design 7.6) against the
+          # interpreter: the input is the choices of a generator of programs over the allow-list
+          # (`crates/colibri-vm/src/aot/diff_gen.rs`), which run compiled and interpreted; the
+          # results, the faults and the state they leave are compared bit for bit. Its seeds are
+          # the choices of generated programs, as for `native_diff`. Under the sanitizer the seeds
+          # and the grown corpus replay at about 15 inputs a second, and new inputs run at 3 to 6
+          # a second; the slowest input of a 4-minute run took 0.3 s.
+          - target: aot_diff
+            seeds: fuzz/seeds-aot_diff
+            features: --features aot
+            max_corpus: "200"
+            time_factor: "2"
+            timeout: "30"
+            dict: none
+            cache: aot
           # The formats. Their input is text (or frames) that is not Colibri, so each has its own
           # seeds and its own dictionary (`dict: none` for the frames: bytes with no words), and
           # none of them needs more than the usual time: 500 to 1,200 inputs a second under the
@@ -96,9 +115,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-          # The native tier (Cranelift) is in the build of `native_diff` only: its own cache, so
-          # that the first job to save does not leave it out for the next night.
-          key: fuzz-${{ env.FUZZ_TOOLCHAIN }}-${{ matrix.features && 'native' || 'plain' }}
+          # Cranelift is in the build of `native_diff` and `aot_diff` only, each with its own
+          # cache, so that the first job to save does not leave it out for the next night.
+          key: fuzz-${{ env.FUZZ_TOOLCHAIN }}-${{ matrix.cache || 'plain' }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
       # The corpus the nightly runs have grown, per target. The committed seeds in

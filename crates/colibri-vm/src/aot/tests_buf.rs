@@ -234,7 +234,7 @@ const INDICES: [i64; 9] = [0, 1, 7, 8, 9, -1, i64::MIN, i64::MAX, 1 << 32];
 
 // ---- the programs ----
 
-const BUFFERS: &str = r#"
+pub(super) const BUFFERS: &str = r#"
 fn rw(b: Buffer[float], k: float) -> float {
     let mut s = 0.0
     for i in 0..b.len() {
@@ -318,7 +318,7 @@ fn a_bounds_fault_of_a_buffer_names_the_length_and_the_index() {
 
 // ---- narrow elements ----
 
-const NARROW: &str = r#"
+pub(super) const NARROW: &str = r#"
 fn getf32(b: Buffer[f32], i: int) -> float {
     let a: float = b[i]
     return a
@@ -349,7 +349,7 @@ fn mixed(f: Buffer[f32], n: Buffer[i32], u: Buffer[u8], x: float, i: int) -> flo
 }
 "#;
 
-const NARROW_FNS: [&str; 13] = [
+pub(super) const NARROW_FNS: [&str; 13] = [
     "getf32",
     "getf32c",
     "putf32",
@@ -522,7 +522,7 @@ fn int_to_float_and_float_to_f32_round_like_the_interpreter() {
 
 // ---- bulk operations ----
 
-const BULK: &str = r#"
+pub(super) const BULK: &str = r#"
 fn b_fill(b: Buffer[float], v: float) { b.fill(v) }
 fn b_fill32(b: Buffer[f32], v: float) { b.fill(f32(v)) }
 fn b_filli(b: Buffer[i32], v: int) { b.fill(i32(v)) }
@@ -552,7 +552,7 @@ fn b_all_buf(a: Buffer[float], b: Buffer[float], c: Buffer[float], k: float) {
 }
 "#;
 
-const BULK_FNS: [&str; 19] = [
+pub(super) const BULK_FNS: [&str; 19] = [
     "b_fill",
     "b_fill32",
     "b_filli",
@@ -851,7 +851,7 @@ fn a_bulk_write_to_a_frozen_buffer_faults_and_leaves_it_alone() {
 
 // ---- slices, calls between functions ----
 
-const SLICES: &str = r#"
+pub(super) const SLICES: &str = r#"
 fn sum_of(s: Slice[float]) -> float {
     let mut t = 0.0
     for i in 0..s.len() { t += s[i] }
@@ -887,7 +887,7 @@ fn copy_narrow(
 }
 "#;
 
-const SLICE_FNS: [&str; 9] = [
+pub(super) const SLICE_FNS: [&str; 9] = [
     "sum_of",
     "ramp",
     "both",
@@ -995,7 +995,7 @@ fn row_slice_bulk_operations() {
 
 // ---- buffers in classes and lists ----
 
-const HOLDER: &str = r#"
+pub(super) const HOLDER: &str = r#"
 class H {
     b: Buffer[float], f: Buffer[f32], bi: Buffer[i32], bu: Buffer[u8], bl: Buffer[int],
     l: List[Buffer[float]], v: float,
@@ -1060,7 +1060,7 @@ fn use_pick(h: H, w: bool, i: int) -> float {
 fn lens(h: H) -> int { return h.b.len() + h.f.len() + h.bi.len() + h.bu.len() + h.bl.len() }
 "#;
 
-const HOLDER_FNS: [&str; 8] = [
+pub(super) const HOLDER_FNS: [&str; 8] = [
     "fld",
     "lst",
     "view_of",

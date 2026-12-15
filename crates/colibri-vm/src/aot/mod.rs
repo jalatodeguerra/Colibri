@@ -98,6 +98,17 @@ pub mod gate;
 mod host;
 mod kinds;
 mod lower;
+// The harness of the differential tests, and what runs through it outside the unit tests: the
+// generated programs of the `aot-fuzz` feature (the fuzz target and the seeded test).
+#[cfg(any(test, feature = "aot-fuzz"))]
+mod diff;
+#[cfg(feature = "aot-fuzz")]
+pub use diff::fuzz_one;
+#[cfg(any(test, feature = "aot-fuzz"))]
+mod diff_gen;
+#[cfg(any(test, feature = "aot-fuzz"))]
+#[allow(unsafe_code)]
+mod harness;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;
@@ -115,6 +126,9 @@ mod tests_buf;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_const;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_diff;
 #[cfg(test)]
 mod tests_num;
 #[cfg(test)]
@@ -354,6 +368,10 @@ pub struct Options {
     /// that the vector loop runs (and how often).
     #[cfg(test)]
     pub vector_probe: Option<usize>,
+    /// Tests only: a deliberate defect of the lowering (the positive controls of the differential
+    /// runner, `tests_diff`).
+    #[cfg(test)]
+    pub mutation: lower::Mutation,
 }
 
 impl Default for Options {
@@ -367,6 +385,8 @@ impl Default for Options {
             capture_unwind: false,
             #[cfg(test)]
             vector_probe: None,
+            #[cfg(test)]
+            mutation: lower::Mutation::None,
         }
     }
 }
@@ -722,6 +742,7 @@ pub fn compile_with<M: Module>(
             #[cfg(test)]
             {
                 em.vector_probe = options.vector_probe;
+                em.mutation = options.mutation;
             }
             em.make_blocks();
             em.emit_all()?;
