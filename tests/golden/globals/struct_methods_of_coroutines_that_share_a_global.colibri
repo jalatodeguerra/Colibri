@@ -3,7 +3,7 @@ impl P {
     fn bump(mut self) { self.x += 1 }
     fn bump_slowly(mut self, who: str) {
         self.x += 1
-        wait(0.01)
+        wait(0.2)
         self.y += 1
         print("{who}: self {self.x} {self.y}")
     }
@@ -23,7 +23,7 @@ fn slow_bump() {
 }
 
 fn watcher() {
-    wait(0.005)
+    wait(0.02)
     print("watcher sees {p.x} {p.y}")
 }
 
