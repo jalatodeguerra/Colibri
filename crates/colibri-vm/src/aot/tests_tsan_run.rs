@@ -12,7 +12,11 @@
 //! **Four cases, one scenario.** They differ in the single access the Vm thread adds (and, for the
 //! last, one option of the walk), nothing else: same binary, same hooks, same program, same loop.
 //!
-//! * `production`: nothing else. The graph is private, so TSan must report nothing.
+//! * `production`: nothing else. The graph is private, so TSan must report nothing. Every call
+//!   also tries to write an element of the frozen `const` list (the graph's private copy): it is
+//!   refused, after reading the list's guard word, and the Vm iterates its own `TABLE` every
+//!   round. Were the list shared, that would be control (c): the production test is as sensitive
+//!   to it as the control (`ActivateOptions::share_frozen_lists` in the production case: reported).
 //! * `write`, positive control (a): the Vm reads a field that compiled code writes (`count`).
 //! * `read`, positive control (b): the Vm writes a field that compiled code only reads (`gain`).
 //!   The spike's hooks had no read hooks and could not see this.
@@ -198,7 +202,6 @@ struct ToAudio {
     block: usize,
     put_table: usize,
     root: usize,
-    case: Case,
 }
 // SAFETY: see above; the addresses are plain numbers and the block is copied to the audio thread.
 unsafe impl Send for ToAudio {}
@@ -228,11 +231,10 @@ fn audio_loop(a: ToAudio, stop: &AtomicBool, calls: &AtomicU64) -> (u64, u64) {
         if n % 16 == 0 {
             block(&mut io, a.root, 0.99);
         }
-        if a.case == Case::Leaf {
-            // Writes an element of the (shared, frozen) list: reads its guard word, then faults
-            // `FROZEN_WRITE` (the frozen bit is in that word); the element is never written.
-            put(&mut io, a.root, 1.0);
-        }
+        // Writes an element of the frozen list: reads its guard word (which says frozen: the
+        // refusal of 7.4.2) and faults `FROZEN_WRITE`; the element is never written. In the
+        // production case the list is the graph's private copy; in `leaf` it is the Vm's.
+        put(&mut io, a.root, 1.0);
         if io.fault.code != 0 {
             faults += 1;
             io.fault.code = 0;
@@ -316,7 +318,6 @@ fn scenario(case: Case) {
         block: h.code_of("block") as usize,
         put_table: h.code_of("put_table") as usize,
         root: root_addr,
-        case,
     };
     let audio = {
         let (stop, calls) = (Arc::clone(&stop), Arc::clone(&calls));
@@ -343,11 +344,9 @@ fn scenario(case: Case) {
         cell.bits.fetch_add(1, Ordering::AcqRel);
         let _ = cell.bits.load(Ordering::Acquire);
         // The Vm's own const list: iterating it writes its guard's `iterations`.
-        if matches!(case, Case::Production | Case::Leaf) {
-            h.machine
-                .call(&mut h.fiber, iter_table, Vec::new())
-                .expect("iter_table");
-        }
+        h.machine
+            .call(&mut h.fiber, iter_table, Vec::new())
+            .expect("iter_table");
         match case {
             Case::Write => {
                 h.machine
@@ -385,11 +384,10 @@ fn scenario(case: Case) {
         counted as u64, n,
         "every call of `process` incremented `count` once"
     );
-    if case == Case::Leaf {
-        assert_eq!(faults, n, "every `put_table` of the shared leaf faulted");
-    } else {
-        assert_eq!(faults, 0, "no fault in {}", case.name());
-    }
+    assert_eq!(
+        faults, n,
+        "every `put_table` is refused: the list is frozen"
+    );
     println!(
         "STATS {} calls={n} rounds={rounds} faults={faults}",
         case.name()
