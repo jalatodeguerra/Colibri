@@ -107,6 +107,12 @@ fn a_root_that_cannot_be_chosen_is_an_error_that_says_why() {
     assert!(err(&[unimplemented]).contains("no class implements `Solo`"));
     // The same function twice is the same root asked for twice, which is a mistake.
     assert!(err(&[implementors(&["apply"]), implementors(&["apply"])]).contains("same key"));
+    let twice = [
+        RootSpec::Function("helper".into()),
+        RootSpec::Function("helper".into()),
+    ];
+    assert!(err(&twice).contains("root twice"), "{}", err(&twice));
+    assert!(err(&[implementors(&["apply", "apply"])]).contains("root twice"));
 }
 
 #[test]

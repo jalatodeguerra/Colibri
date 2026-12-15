@@ -26,8 +26,8 @@ pub enum RootSpec {
 ///
 /// A `Function` root has key `0` and the role `1 + its position among the Function specs`. An
 /// implementor has the class's `TypeId` as key (never 0: ids 0 and 1 are `Option` and `Result`)
-/// and the role `1 + the position of the method in the spec`. Two roots that name the same
-/// function twice, or two specs that would give the same `(key, role)`, are an error.
+/// and the role `1 + the position of the method in the spec`. The same function twice under one
+/// key, or two specs that would give the same `(key, role)`, are an error.
 pub fn resolve_roots(prog: &Program, specs: &[RootSpec]) -> Result<Vec<EntrySpec>, String> {
     let mut out: Vec<EntrySpec> = Vec::new();
     let mut functions = 0u32;
@@ -67,6 +67,18 @@ fn push(out: &mut Vec<EntrySpec>, entry: EntrySpec) -> Result<(), String> {
         return Err(format!(
             "two roots have the same key {} and role {}",
             entry.key, entry.role
+        ));
+    }
+    // The same function under the same key twice is one root asked for twice (`--fn f --fn f`,
+    // or a method named twice in one list). One function under several keys is not: the
+    // interface's default method is the code of every class that does not have its own.
+    if let Some(e) = out
+        .iter()
+        .find(|e| e.key == entry.key && e.root == entry.root)
+    {
+        return Err(format!(
+            "the same function is a root twice (key {}, roles {} and {})",
+            entry.key, e.role, entry.role
         ));
     }
     out.push(entry);
