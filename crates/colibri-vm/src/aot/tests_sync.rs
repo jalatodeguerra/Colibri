@@ -598,6 +598,23 @@ fn a_layout_whose_sync_numbers_the_compiler_cannot_use_is_refused() {
             .expect_err(name);
         assert!(err.contains(says), "{name}: {err}");
     }
+    // The alignment alone, in a cell large enough for the word.
+    let roomy = super::tests::with_entry(&l, "sync.atomic_cell.size", 24);
+    let err = super::Contract::from_layout(&super::tests::with_entry(
+        &roomy,
+        "sync.atomic_cell.bits",
+        4,
+    ))
+    .expect_err("a misaligned word");
+    assert!(err.contains("sync.atomic_cell.bits"), "{err}");
+    assert!(
+        super::Contract::from_layout(&super::tests::with_entry(
+            &roomy,
+            "sync.atomic_cell.bits",
+            8
+        ))
+        .is_ok()
+    );
 }
 
 /// What the activate-time walk (row 12) compares with the `kind` word of a handle it finds in a
@@ -683,8 +700,10 @@ fn every_sync_program_is_an_object_without_undefined_symbols_on_every_target() {
 
 fn words32(bytes: &[u8]) -> Vec<u32> {
     bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect()
 }
 
@@ -862,6 +881,7 @@ fn compiled_code_on_a_thread_and_the_embedding_api_on_another_count_exactly() {
                 // `int`s, an `int`), and the harness outlives the scope.
                 let (_, io) = unsafe { call_hammer(hammer, &handle, ROUNDS, 1) };
                 assert_eq!(io.fault.code, FAULT_NONE);
+                // SAFETY: as above.
                 let (tries, io) = unsafe { call_hammer(cas, &handle, ROUNDS, 10) };
                 assert_eq!(io.fault.code, FAULT_NONE);
                 tries
@@ -1024,7 +1044,14 @@ fn a_parameter_table_is_shared_between_compiled_code_and_the_host_without_tearin
         };
         for round in 0..ROUNDS {
             for i in 0..k {
-                table.set(i, if (round as usize + i) % 2 == 0 { x } else { y });
+                table.set(
+                    i,
+                    if (round as usize + i).is_multiple_of(2) {
+                        x
+                    } else {
+                        y
+                    },
+                );
             }
         }
         done.store(true, Ordering::Release);

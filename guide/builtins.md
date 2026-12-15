@@ -916,7 +916,9 @@ true
 | `p.get(id)`, `p.set(id, v)`, `p.len()` | a parameter (an acquire load, a release store) and the number of parameters. An `id` below 0 or at `len()` or more panics, like a list index |
 
 The orderings are fixed (acquire for a load, release for a store, both for the others) and are not
-a parameter. A `float` is stored as its bits, so `-0.0`, an infinity and the payload of a NaN come
+a parameter. (Compiled `@realtime` code uses the machine's atomic instructions, which are
+sequentially consistent: at least as strong as the ones above, so a program cannot tell the tiers
+apart.) A `float` is stored as its bits, so `-0.0`, an infinity and the payload of a NaN come
 back exactly as they went in. `a == b` says whether two handles name the same cell, and `hash`
 agrees; there is no order. A handle crosses to a thread task (`task.run`) as a handle, so the task
 and the caller share the cell. `const` and `Shared` do not freeze a handle (it stays one shared cell, not a copy). `show` prints the current value (`Atomic[int](3)`, `ParamValues(len 8)`).
