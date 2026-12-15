@@ -1,0 +1,6 @@
+fn main() {
+    let p = ParamValues(2)
+    print(p.get(-1))
+}
+
+// panic: parameter -1 out of bounds for ParamValues of length 2

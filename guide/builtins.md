@@ -16,6 +16,7 @@ An optional result, `T?`, is `none` when there is nothing to return.
 - [`Bytes` and `BytesBuilder`](#bytes-and-bytesbuilder)
 - [`Buffer[T]`](#buffert)
 - [`Slice[T]` and `SliceMut[T]`](#slicet-and-slicemutt)
+- [`Atomic[T]` and `ParamValues`](#atomict-and-paramvalues)
 - [`@realtime`: code for an audio thread](#realtime-code-for-an-audio-thread)
 - [Optionals, `Result` and `Error`](#optionals-result-and-error)
 - [`Coroutine`, `CoGroup` and `Signal`](#coroutine-cogroup-and-signal)
@@ -864,6 +865,68 @@ Slice[f32](len 4)
 A Rust program that embeds Colibri lends memory it owns the same way: see
 [Lend a buffer to the script](embedding.md#lend-a-buffer-to-the-script).
 
+## `Atomic[T]` and `ParamValues`
+
+An `Atomic[T]` is one cell, a `bool`, an `int` or a `float`, that other threads can read and write
+at any time without a lock. It is how a script and its host (or the audio thread of a plug-in)
+share a number: a level meter, a counter, a flag. `ParamValues` is a table of `float`s numbered from
+0, the parameters of a plug-in, shared the same way. Both are handles: `=`, `clone()` and a field
+all name the same cell, so what one holder stores another loads.
+
+```colibri
+fn main() {
+    let level = Atomic[float](0.5)
+    level.store(0.75)
+    print(level.load())
+    let hits = Atomic[int](0)
+    print(hits.fetch_add(2))
+    print(hits.compare_exchange(2, 10))
+    print(hits.load())
+    let params = ParamValues(3)
+    params.set(1, 0.25)
+    print(params.get(1))
+    print(params.len())
+    let same = level.clone()
+    same.store(1.0)
+    print(level.load())
+    print(level == same)
+}
+```
+
+```output
+0.75
+0
+true
+10
+0.25
+3
+1.0
+true
+```
+
+| Form | |
+| --- | --- |
+| `Atomic[float](0.5)`, `Atomic[int](0)`, `Atomic[bool](false)` | a new cell holding the first value (the type goes in the brackets, as for `Buffer[T](n)`) |
+| `a.load()` | the value (an acquire load) |
+| `a.store(v)` | set the value (a release store) |
+| `a.swap(v)` | set the value and return the old one |
+| `a.fetch_add(d)` | `Atomic[int]` only: add `d` and return the old value. It **wraps around** on overflow, where `+` panics: it is one atomic step that cannot look at the result first |
+| `a.compare_exchange(expected, new)` | `Atomic[int]` and `Atomic[bool]`: set `new` if the cell holds `expected`; `true` when it did. The old value is not returned, a retry loop loads it again |
+| `ParamValues(n)` | a table of `n` parameters, all `0.0` (a plug-in gets its table from the host) |
+| `p.get(id)`, `p.set(id, v)`, `p.len()` | a parameter (an acquire load, a release store) and the number of parameters. An `id` below 0 or at `len()` or more panics, like a list index |
+
+The orderings are fixed (acquire for a load, release for a store, both for the others) and are not
+a parameter. A `float` is stored as its bits, so `-0.0`, an infinity and the payload of a NaN come
+back exactly as they went in. `a == b` says whether two handles name the same cell, and `hash`
+agrees; there is no order. A handle crosses to a thread task (`task.run`) as a handle, so the task
+and the caller share the cell. `show` prints the current value (`Atomic[int](3)`, `ParamValues(len 8)`).
+An `Atomic` holds only a `bool`, an `int` or a `float`: anything bigger cannot change in one atomic
+step, and belongs in a `Mutex`.
+
+In `@realtime` code every method above is allowed (the handle is a leaf of the processor graph, kept
+in a field), and making one (`Atomic[T](v)`, `ParamValues(n)`) is refused: the host hands them out
+when it activates the plug-in. See [embedding](embedding.md#share-numbers-with-a-script).
+
 ## `@realtime`: code for an audio thread
 
 A function or method written `@realtime` promises that it can run where nothing may wait: bounded
@@ -916,6 +979,8 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
   with a literal message (a fault, which the host reports from another thread);
 - `Buffer`, `Slice` and `SliceMut`: `[i]`, `len`, `fill`, `copy_from`, `scale`, `add_from`,
   `scale_from`;
+- `Atomic[T]` and `ParamValues` that already exist (in a field): `load`, `store`, `swap`,
+  `fetch_add`, `compare_exchange`, `get`, `set`, `len`;
 - the elements of a `List` of numbers (`xs[i]`, `xs[i] = 1.0`, `xs.len()`), and the fields of a
   class: read any, write numbers and bools;
 - `let` bindings of any of these, including references that already exist (`let l = self.xs`);
@@ -929,7 +994,7 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
 What is refused is what allocates, grows, frees or waits: building text, lists, maps, tuples,
 objects, structs, enum values (but `none` and `some(object)`) and closures; writing a struct or
 a reference into a field or an element; `push` and the other collection methods; `for mut` and
-loops over maps, sets and strings; `Buffer[T](n)` and `clone()`; channels, tasks, `go` and
+loops over maps, sets and strings; `Buffer[T](n)`, `Atomic[T](v)`, `ParamValues(n)` and `clone()`; channels, tasks, `go` and
 `wait`; calls of functions that are not `@realtime`, of function values and through generics;
 recursion; module-level `let mut` and module-level `let` of a list, class or struct (pass the
 processor as an argument and keep state in its fields). A class that implements a `@realtime`

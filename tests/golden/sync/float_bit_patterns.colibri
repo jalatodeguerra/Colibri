@@ -1,0 +1,25 @@
+// A float goes in and out as its bits: the sign of zero, infinities and NaN survive.
+fn main() {
+    let a = Atomic[float](0.0)
+    a.store(-0.0)
+    let z = a.load()
+    print(1.0 / z)
+    a.store(1.0 / 0.0)
+    print(a.load())
+    a.store(-1.0 / 0.0)
+    print(a.load())
+    let nan = 0.0 / 0.0
+    a.store(nan)
+    print(a.load().is_nan())
+    print(a.swap(5e-324))
+    print(a.load() > 0.0)
+    print(a.load() / 2.0)
+}
+
+// expect: -inf
+// expect: inf
+// expect: -inf
+// expect: true
+// expect: nan
+// expect: true
+// expect: 0.0

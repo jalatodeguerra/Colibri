@@ -198,6 +198,43 @@ fn main() -> Result<(), colibri::Error> {
 }
 ```
 
+## Share numbers with a script
+
+A level meter, a counter or the parameter values of a plug-in are numbers that the script and the
+host (or its audio thread) read and write at the same time. `colibri::Atomic<T>` (for `T` equal to
+`bool`, `i64` or `f64`) and `colibri::ParamValues` are the host's side of the script's
+`Atomic[T]` and `ParamValues` ([builtins](builtins.md#atomict-and-paramvalues)): each is an
+`Arc` of one atomic cell (or table), so the value the host passes in is the same cell the script
+holds, and what either stores the other loads, with acquire and release ordering and no lock.
+They are `Send + Sync`, unlike the script's own handle: make them anywhere, hand a clone to
+another thread, and pass another to the `Vm`. A function that returns one gives the host the
+`Arc` of the script's cell.
+
+```rust
+use colibri_runtime as colibri;
+use colibri::{Atomic, ParamValues};
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source(
+        "meter.colibri",
+        "fn bump(level: Atomic[float], p: ParamValues) {\n    level.store(level.load() + 0.5)\n    p.set(2, 1.5)\n}\n",
+    )?;
+    let bump = vm.get_fn::<(Atomic<f64>, ParamValues), ()>("bump")?;
+    let level = Atomic::<f64>::new(0.0);
+    let params = ParamValues::new(4);
+    bump.call(&mut vm, (level.clone(), params.clone()))?;
+    assert_eq!(level.load(), 0.5);
+    assert_eq!(params.get(2), Some(1.5));
+    Ok(())
+}
+```
+
+The Rust type in the signature given to `get_fn` says which cell the parameter is: `Atomic<f64>`
+for an `Atomic[float]`, `Atomic<i64>` for an `Atomic[int]`, `Atomic<bool>` for an `Atomic[bool]`.
+`Atomic::cell()` and `ParamValues::array()` give the `Arc` of the payload (`colibri_core::sync`),
+which an audio thread can load from and store to directly.
+
 ## Lend a buffer to the script
 
 Numbers that a script processes in bulk (audio samples, for example) live in a `Buffer[T]`, and a

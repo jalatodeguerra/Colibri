@@ -1,0 +1,5 @@
+fn main() {
+    let a = Atomic[int](0)
+    let b = Atomic[int](1)
+    print(a < b) // error: 
+}
