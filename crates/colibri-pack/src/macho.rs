@@ -67,7 +67,13 @@ pub fn walk(head: &[u8]) -> Result<Walk, String> {
             return Err(bad("a load command is cut short"));
         }
         let (cmd, cmdsize) = (u32_at(head, at), u32_at(head, at + 4) as usize);
-        if cmdsize < 8 || at + cmdsize > HEADER + size {
+        // `checked_add`: `cmdsize` is any `u32`, which overflows a 32-bit `usize` (this crate
+        // builds for the web too).
+        if cmdsize < 8
+            || at
+                .checked_add(cmdsize)
+                .is_none_or(|end| end > HEADER + size)
+        {
             return Err(bad("a load command has a wrong size"));
         }
         if cmd == LC_SEGMENT_64 && cmdsize >= 72 && head[at + 8..].starts_with(b"__LINKEDIT\0") {
