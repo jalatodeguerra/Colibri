@@ -107,9 +107,9 @@ pub struct Slots {
     /// `Options::tsan`.
     pub tsan_func_entry: u32,
     pub tsan_func_exit: u32,
-    /// `__tsan_read1`, `2`, `4`, `8`, `16`.
+    /// `__tsan_read1`, `2`, `4`, `8` and `__tsan_unaligned_read16`.
     pub tsan_read: [u32; 5],
-    /// `__tsan_write1`, `2`, `4`, `8`, `16`.
+    /// `__tsan_write1`, `2`, `4`, `8` and `__tsan_unaligned_write16`.
     pub tsan_write: [u32; 5],
     /// The first slot of the host shims of a program.
     pub host: u32,
@@ -230,14 +230,14 @@ impl Contract {
                 slot_of("tsan_read2")?,
                 slot_of("tsan_read4")?,
                 slot_of("tsan_read8")?,
-                slot_of("tsan_read16")?,
+                slot_of("tsan_unaligned_read16")?,
             ],
             tsan_write: [
                 slot_of("tsan_write1")?,
                 slot_of("tsan_write2")?,
                 slot_of("tsan_write4")?,
                 slot_of("tsan_write8")?,
-                slot_of("tsan_write16")?,
+                slot_of("tsan_unaligned_write16")?,
             ],
             host: slot_of("host")?,
         };

@@ -274,7 +274,9 @@ impl<'a, 'b> Em<'a, 'b> {
         self.b.ins().store(fl, v, base, off);
     }
 
-    /// In hook mode: the call of `__tsan_read<bytes>` or `__tsan_write<bytes>` on `base + off`.
+    /// In hook mode: the call of `__tsan_read<bytes>` or `__tsan_write<bytes>` on `base + off`
+    /// (for 16 bytes, `__tsan_unaligned_read16`/`write16`: a vector access is aligned to its
+    /// element only; every narrower access is at a multiple of its size).
     ///
     /// Not hooked, on purpose: (1) the `IoBlock` and the tables it points at (const table,
     /// `RtTable`): the audio thread's own scratch and tables that nothing writes while the graph

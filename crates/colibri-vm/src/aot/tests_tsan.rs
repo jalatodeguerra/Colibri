@@ -13,7 +13,7 @@
 //! reports what the hooks tell it is the second half.
 //!
 //! **A ThreadSanitizer build** (`-Z sanitizer=thread`, `cfg(colibri_tsan)`, set by `build.rs`):
-//! the two-thread stress test and the three positive controls, `tests_tsan_run`.
+//! the two-thread stress test and the four positive controls, `tests_tsan_run`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -398,6 +398,13 @@ fn a_buffer_element_is_hooked_at_its_own_width() {
         &[Arg::Buf(b32.clone()), Arg::Int(1), Arg::Float(2.0)],
     );
     assert_eq!(shape(&log), [entry(), w(4, at + 4), Ev::Exit]);
+    let b8 = super::tests_buf::buffer(colibri_core::buf::ElemKind::U8, 4, |i| {
+        CoValue::Int(i as i64 + 7)
+    });
+    let at = view_words(&b8)[0] as usize;
+    let (out, log, _) = record(&h, "u8_get", &[Arg::Buf(b8.clone()), Arg::Int(3)]);
+    assert_eq!(out, Outcome::Int(10));
+    assert_eq!(shape(&log), [entry(), r(1, at + 3), Ev::Exit]);
 }
 
 #[test]
@@ -643,7 +650,7 @@ fn the_vector_loops_are_hooked_with_sixteen_byte_accesses_covering_what_the_scal
     // same ones (the hooks of a 16-byte access cover its 16 bytes).
     let src = LOOPS;
     let roots = [
-        "mix64", "mix32", "widen", "narrow", "fill64", "range", "gain32",
+        "mix64", "mix32", "widen", "narrow", "fill64", "range", "gain32", "range32",
     ];
     let on = hooked(src, &roots);
     let off = hooked_with(
@@ -671,18 +678,12 @@ fn the_vector_loops_are_hooked_with_sixteen_byte_accesses_covering_what_the_scal
         }
         (rd, wr)
     };
-    let mut wide = 0;
+    let (mut wide, mut unaligned) = (0, 0);
     for name in roots {
         let n = 19;
         let mk = |name: &str| -> Vec<Arg> {
             let f32s = matches!(name, "mix32" | "gain32");
-            let buf = |len| {
-                if f32s || name == "widen" && false {
-                    bf32(len)
-                } else {
-                    bf64(len)
-                }
-            };
+            let buf = |len| if f32s { bf32(len) } else { bf64(len) };
             match name {
                 "mix64" | "mix32" => vec![
                     Arg::Buf(buf(n)),
@@ -700,6 +701,13 @@ fn the_vector_loops_are_hooked_with_sixteen_byte_accesses_covering_what_the_scal
                     Arg::Int(17),
                 ],
                 "gain32" => vec![Arg::Buf(bf32(n)), Arg::Float(0.5)],
+                // From an odd index: the `f32` vectors are 4 bytes off an 8-byte boundary.
+                "range32" => vec![
+                    Arg::Buf(bf32(n)),
+                    Arg::Buf(bf32(n)),
+                    Arg::Int(1),
+                    Arg::Int(17),
+                ],
                 _ => unreachable!(),
             }
         };
@@ -716,6 +724,10 @@ fn the_vector_loops_are_hooked_with_sixteen_byte_accesses_covering_what_the_scal
             .iter()
             .filter(|e| matches!(e, Ev::Read(16, _) | Ev::Write(16, _)))
             .count();
+        unaligned += log_v
+            .iter()
+            .filter(|e| matches!(e, Ev::Read(16, a) | Ev::Write(16, a) if a % 8 != 0))
+            .count();
         assert!(
             log_s
                 .iter()
@@ -724,6 +736,10 @@ fn the_vector_loops_are_hooked_with_sixteen_byte_accesses_covering_what_the_scal
         );
     }
     assert!(wide > 0, "the vector loops are hooked at 16 bytes");
+    // A 16-byte access need not be 8-byte aligned, which is why its slots hold the sanitizer's
+    // `unaligned` entry points (`slot::TSAN_UNALIGNED_READ16`): the aligned ones round the address
+    // down to 8 and would name other bytes than these.
+    assert!(unaligned > 0, "an f32 vector off an 8-byte boundary");
 }
 
 #[test]

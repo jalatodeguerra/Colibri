@@ -602,7 +602,10 @@ pub type TsanAccess = unsafe extern "C" fn(*const u8);
 
 /// The functions the TSan slots of a table hold (design 7.6): what `-fsanitize=thread` puts in
 /// front of instrumented code. `read[i]` and `write[i]` are for accesses of 1, 2, 4, 8 and 16
-/// bytes.
+/// bytes: `__tsan_read1`, `__tsan_read2`, `__tsan_read4`, `__tsan_read8` and
+/// **`__tsan_unaligned_read16`** (likewise the writes). The 16-byte accesses are the vectorized
+/// loops', which are aligned to their element only; `__tsan_read16` assumes 8-byte alignment and
+/// would name the wrong bytes (see `slot::TSAN_UNALIGNED_READ16`).
 #[derive(Clone, Copy, Debug)]
 pub struct TsanHooks {
     /// `__tsan_func_entry(return address)`.
@@ -744,7 +747,7 @@ impl RtTableBuilder {
             (slot::TSAN_READ2, slot::TSAN_WRITE2),
             (slot::TSAN_READ4, slot::TSAN_WRITE4),
             (slot::TSAN_READ8, slot::TSAN_WRITE8),
-            (slot::TSAN_READ16, slot::TSAN_WRITE16),
+            (slot::TSAN_UNALIGNED_READ16, slot::TSAN_UNALIGNED_WRITE16),
         ];
         for (i, (r, w)) in widths.into_iter().enumerate() {
             self.fns[r as usize] = hooks.read[i] as *const ();

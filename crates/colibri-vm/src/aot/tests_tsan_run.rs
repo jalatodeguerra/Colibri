@@ -9,7 +9,7 @@
 //! did, and makes the accesses the design allows: the `ParamValues` and `Atomic` cells through
 //! the embedding API's atomics (7.4.9), and iterating its own `const` list.
 //!
-//! **Four cases, one scenario.** They differ in the single access the Vm thread adds (and, for the
+//! **Five cases, one scenario.** They differ in the single access the Vm thread adds (and, for the
 //! last, one option of the walk), nothing else: same binary, same hooks, same program, same loop.
 //!
 //! * `production`: nothing else. The graph is private, so TSan must report nothing. Every call
@@ -23,6 +23,11 @@
 //! * `leaf`, positive control (c): the walk shares the frozen `const` list instead of copying it
 //!   (`ActivateOptions::share_frozen_lists`), the Vm iterates it (writing `Guard.iterations`)
 //!   and compiled code reads the list's guard word (and tries to write an element).
+//! * `vector`, positive control (d): the Vm writes an element of a `Buffer[f32]` that a vectorized
+//!   loop of compiled code reads, the last element of a 16-byte access at an address 4 more than a
+//!   multiple of 8. `__tsan_unaligned_read16` covers it; the aligned `__tsan_read16` rounds the
+//!   address down and misses exactly that element, so this control fails if the table holds the
+//!   aligned entry point.
 //!
 //! **The method.** TSan's reports go to the process's stderr and it can be told not to stop at
 //! the first one, but a test cannot count them in process. Each case therefore runs as a *child
@@ -32,7 +37,7 @@
 //! line, and every control must print `WARNING: ThreadSanitizer: data race`, exit 66, and name an
 //! address inside the memory the case raced on (which the child printed before it started).
 //! A control that is not reported fails its test: that is how "the hooks are blind" shows up.
-//! The parents run one child at a time (a mutex) so that the four cases do not share the cores.
+//! The parents run one child at a time (a mutex) so that the five cases do not share the cores.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,12 +62,12 @@ unsafe extern "C" {
     fn __tsan_read2(a: *const u8);
     fn __tsan_read4(a: *const u8);
     fn __tsan_read8(a: *const u8);
-    fn __tsan_read16(a: *const u8);
+    fn __tsan_unaligned_read16(a: *const u8);
     fn __tsan_write1(a: *const u8);
     fn __tsan_write2(a: *const u8);
     fn __tsan_write4(a: *const u8);
     fn __tsan_write8(a: *const u8);
-    fn __tsan_write16(a: *const u8);
+    fn __tsan_unaligned_write16(a: *const u8);
 }
 
 const SANITIZER: TsanHooks = TsanHooks {
@@ -73,21 +78,22 @@ const SANITIZER: TsanHooks = TsanHooks {
         __tsan_read2,
         __tsan_read4,
         __tsan_read8,
-        __tsan_read16,
+        __tsan_unaligned_read16,
     ],
     write: [
         __tsan_write1,
         __tsan_write2,
         __tsan_write4,
         __tsan_write8,
-        __tsan_write16,
+        __tsan_unaligned_write16,
     ],
 };
 
 /// The processor: the shapes of the spike (a biquad in fields, a list, a buffer) plus what the
 /// design's graph has that the spike's had not: a `const` list the walk copies, an `Atomic`, a
-/// `ParamValues`. `process` reads `gain` and `table` and writes `count`, `xs` and the filter
-/// state; the functions after `block` are the Vm's.
+/// `ParamValues`, and two `f32` buffers for a vectorized loop. `process` reads `gain` and `table`
+/// and writes `count`, `xs` and the filter state; `vec32` reads `fa` and writes `fo` in 16-byte
+/// vectors; the functions from `churn` on are the Vm's.
 const PROG: &str = r#"
 class Biquad { b0: float, b1: float, b2: float, a1: float, a2: float, z1: float, z2: float }
 class Proc {
@@ -99,6 +105,8 @@ class Proc {
     buf: Buffer[float]
     level: Atomic[float]
     params: ParamValues
+    fa: Buffer[f32]
+    fo: Buffer[f32]
 }
 const TABLE = [0.5, 0.25, 0.125, 0.0625]
 fn make() -> Proc {
@@ -111,6 +119,8 @@ fn make() -> Proc {
         buf: Buffer[float](64),
         level: Atomic[float](0.0),
         params: ParamValues(4),
+        fa: Buffer[f32](32),
+        fo: Buffer[f32](32),
     }
 }
 fn process(p: Proc, x: float) -> float {
@@ -132,6 +142,12 @@ fn block(p: Proc, g: float) {
     for i in 0..b.len() { b[i] = b[i] * g + 1.0 }
 }
 fn put_table(p: Proc, v: float) { p.table[0] = v }
+fn vec32(p: Proc, lo: int) {
+    let a = p.fa
+    let o = p.fo
+    let hi = lo + 16
+    for i in lo..hi { o[i] = f32(float(a[i]) * 0.5) }
+}
 
 fn churn(n: int) -> float {
     let mut t = 0.0
@@ -152,6 +168,7 @@ fn iter_table() -> float {
 }
 fn read_count(p: Proc) -> int { return p.count }
 fn set_gain(p: Proc, v: float) { p.gain = v }
+fn set_fa(p: Proc, i: int, v: float) { p.fa[i] = f32(v) }
 "#;
 
 /// The field numbers of `Proc`.
@@ -160,10 +177,12 @@ const F_COUNT: usize = 2;
 const F_TABLE: usize = 4;
 const F_LEVEL: usize = 6;
 const F_PARAMS: usize = 7;
+const F_FA: usize = 8;
 
 /// The rounds of the Vm thread. Each is a `churn(1)`, a sleep of 100 microseconds and the
 /// accesses of the case: a few hundred are enough for TSan to see a race that the Vm makes every
-/// round and the audio thread every call (`the_controls_are_reported_every_time` measures it).
+/// round and the audio thread every call (measured in the notes of row 14: every control reported
+/// in every one of 20 sequential and 24 parallel runs of the suite).
 const ROUNDS: u64 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,10 +191,17 @@ enum Case {
     Write,
     Read,
     Leaf,
+    Vector,
 }
 
 impl Case {
-    const ALL: [Case; 4] = [Case::Production, Case::Write, Case::Read, Case::Leaf];
+    const ALL: [Case; 5] = [
+        Case::Production,
+        Case::Write,
+        Case::Read,
+        Case::Leaf,
+        Case::Vector,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -183,6 +209,7 @@ impl Case {
             Case::Write => "write",
             Case::Read => "read",
             Case::Leaf => "leaf",
+            Case::Vector => "vector",
         }
     }
 
@@ -201,6 +228,9 @@ struct ToAudio {
     process: usize,
     block: usize,
     put_table: usize,
+    vec32: usize,
+    /// The first index of `vec32`'s loop (see `scenario`).
+    lo: i64,
     root: usize,
 }
 // SAFETY: see above; the addresses are plain numbers and the block is copied to the audio thread.
@@ -208,19 +238,21 @@ unsafe impl Send for ToAudio {}
 
 type CallF = extern "C" fn(*mut IoBlock, usize, f64) -> f64;
 type CallU = extern "C" fn(*mut IoBlock, usize, f64);
+type CallI = extern "C" fn(*mut IoBlock, usize, i64);
 
 /// The audio thread: calls compiled code until told to stop; gives the number of calls and of
 /// faults.
 fn audio_loop(a: ToAudio, stop: &AtomicBool, calls: &AtomicU64) -> (u64, u64) {
     let mut io = a.io;
-    // SAFETY: the three addresses are the entries of `process`, `block` and `put_table`
+    // SAFETY: the four addresses are the entries of `process`, `block`, `put_table` and `vec32`
     // compiled in this binary's harness, which outlives the thread; their signatures are
-    // `(io, Proc, float) -> float`, `(io, Proc, float)` and `(io, Proc, float)`.
-    let (process, block, put) = unsafe {
+    // `(io, Proc, float) -> float`, `(io, Proc, float)`, `(io, Proc, float)` and `(io, Proc, int)`.
+    let (process, block, put, vec32) = unsafe {
         (
             std::mem::transmute::<usize, CallF>(a.process),
             std::mem::transmute::<usize, CallU>(a.block),
             std::mem::transmute::<usize, CallU>(a.put_table),
+            std::mem::transmute::<usize, CallI>(a.vec32),
         )
     };
     let (mut n, mut faults) = (0u64, 0u64);
@@ -231,6 +263,7 @@ fn audio_loop(a: ToAudio, stop: &AtomicBool, calls: &AtomicU64) -> (u64, u64) {
         if n % 16 == 0 {
             block(&mut io, a.root, 0.99);
         }
+        vec32(&mut io, a.root, a.lo);
         // Writes an element of the frozen list: reads its guard word (which says frozen: the
         // refusal of 7.4.2) and faults `FROZEN_WRITE`; the element is never written. In the
         // production case the list is the graph's private copy; in `leaf` it is the Vm's.
@@ -258,8 +291,15 @@ fn scenario(case: Case) {
         tsan_hooks: Some(SANITIZER),
         ..Setup::default()
     };
-    let mut h = Harness::build(&setup, PROG, &["process", "block", "put_table"])
+    let mut h = Harness::build(&setup, PROG, &["process", "block", "put_table", "vec32"])
         .expect("the hook-mode build");
+    // `vec32`'s loop is the vector loop (control (d) is about its 16-byte accesses).
+    let vec_fn = h.fn_id("vec32").0;
+    assert!(
+        h.compiled.vectorized.iter().any(|(f, _)| *f == vec_fn),
+        "vec32 is vectorized: {:?}",
+        h.compiled.vectorized
+    );
     let make = h.fn_id("make");
     let root = h
         .machine
@@ -297,6 +337,17 @@ fn scenario(case: Case) {
     let field_at = |i: usize| -> usize {
         word(root_addr + c.class_fields as usize) + i * c.value_size as usize
     };
+    // `vec32` runs `lo..lo + 16`: vector steps at `lo`, `lo + 4`, `lo + 8` (the scalar loop does
+    // the last four). `lo` is chosen so that the last vector access, `fa[lo + 8 .. lo + 12]`, is
+    // at an address 4 more than a multiple of 8: the aligned `__tsan_read16` would name
+    // `fa[lo + 7 .. lo + 11]` and miss `fa[lo + 11]`, which nothing else of compiled code reads.
+    let fa_data = {
+        let obj = word(field_at(F_FA) + c.value_word as usize) + c.rc_data as usize;
+        word(obj + c.buf_ptr as usize)
+    };
+    let lo: usize = if fa_data.is_multiple_of(8) { 1 } else { 0 };
+    assert_eq!((fa_data + 4 * (lo + 8)) % 8, 4, "fa at {fa_data:#x}");
+    let racy = lo + 11;
     let target = match case {
         Case::Production => (0, 0),
         Case::Write => (field_at(F_COUNT), field_at(F_COUNT) + c.value_size as usize),
@@ -306,6 +357,7 @@ fn scenario(case: Case) {
             let it = word(list + c.list_guard as usize) + (c.rc_data + c.guard_iterations) as usize;
             (it, it + 8)
         }
+        Case::Vector => (fa_data + 4 * racy, fa_data + 4 * racy + 4),
     };
     println!("TARGET {} {:#x} {:#x}", case.name(), target.0, target.1);
     std::io::stdout().flush().unwrap();
@@ -317,6 +369,8 @@ fn scenario(case: Case) {
         process: h.code_of("process") as usize,
         block: h.code_of("block") as usize,
         put_table: h.code_of("put_table") as usize,
+        vec32: h.code_of("vec32") as usize,
+        lo: lo as i64,
         root: root_addr,
     };
     let audio = {
@@ -331,6 +385,7 @@ fn scenario(case: Case) {
     let iter_table = h.fn_id("iter_table");
     let read_count = h.fn_id("read_count");
     let set_gain = h.fn_id("set_gain");
+    let set_fa = h.fn_id("set_fa");
     let mut rounds = 0u64;
     while rounds < ROUNDS {
         // Unrelated Colibri code, then the 100 microseconds of the spike's shape.
@@ -364,6 +419,19 @@ fn scenario(case: Case) {
                         ],
                     )
                     .expect("set_gain");
+            }
+            Case::Vector => {
+                h.machine
+                    .call(
+                        &mut h.fiber,
+                        set_fa,
+                        vec![
+                            root_val.clone(),
+                            CoValue::Int(racy as i64),
+                            CoValue::Float(rounds as f64),
+                        ],
+                    )
+                    .expect("set_fa");
             }
             Case::Production | Case::Leaf => {}
         }
@@ -573,4 +641,9 @@ fn control_b_a_field_that_compiled_code_only_reads_is_reported_when_the_vm_write
 #[test]
 fn control_c_a_shared_frozen_list_is_reported_when_the_vm_iterates_it() {
     control(Case::Leaf);
+}
+
+#[test]
+fn control_d_an_f32_element_that_a_vector_loop_reads_unaligned_is_reported_when_the_vm_writes_it() {
+    control(Case::Vector);
 }

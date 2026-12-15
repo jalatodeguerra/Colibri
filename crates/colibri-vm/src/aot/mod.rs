@@ -77,7 +77,8 @@
 //! thread. With the option on, every function calls `__tsan_func_entry` (with its return address)
 //! first and `__tsan_func_exit` before every return (a fault's common return included), and
 //! every load and store of heap memory is preceded by `__tsan_read<N>` or `__tsan_write<N>`
-//! (N = 1, 2, 4, 8, and 16 for the vectorized loops' 128-bit accesses) on its address: class
+//! (N = 1, 2, 4, 8; the vectorized loops' 128-bit accesses call `__tsan_unaligned_read16` or
+//! `__tsan_unaligned_write16`, since they are aligned to their element only) on its address: class
 //! fields and field blocks, the `Value` payloads that fields and list elements hold (**reads
 //! too**: the spike hooked stores and pointer loads only and a race where the Vm writes what
 //! compiled code reads went unreported), list headers, the guard words, buffer headers and
@@ -92,11 +93,11 @@
 //! through them (with the option off the machine code is byte for byte what it was before the
 //! option existed: 1389 of the 1392 objects of the corpus hash equal across the change, and the
 //! other three embed the address of a test-only probe). The recorded program hash of a hook-mode
-//! object is masked ([`Options::bind_program_hash`]), so it cannot be mistaken for a production
-//! one, and the stack bound counts a run-time function below every frame. `tests_tsan` checks the
+//! object is masked ([`Options::bind_program_hash`]), so it differs from a production one (the
+//! runner's comparison of the recorded hash with the pack's is row 15), and the stack bound counts a run-time function below every frame. `tests_tsan` checks the
 //! hooks with a recording table (the exact sequence of each form, entry and exit on every path,
 //! none on the block); `tests_tsan_run` (a build with `-Z sanitizer=thread` only) runs the
-//! two-thread stress test and the three positive controls.
+//! two-thread stress test and the four positive controls.
 //!
 //! **Module values** (row 12, part 2; design 6.2 and 7.3). A `const` whose initialiser is a
 //! literal constant expression ([`fold`]: literals, `-`, `!`, `&&`, `||`, the arithmetic and
@@ -396,9 +397,10 @@ pub struct Options {
     /// (never a symbol: the object still has none). TSan cannot see uninstrumented machine code,
     /// so without the hooks a "clean" run proves nothing. **A test configuration only**: a
     /// production table has those slots null, so the object this makes is not for it; the
-    /// recorded program hash of such an object differs ([`Options::bind_program_hash`]) and
-    /// `activate` refuses it against a production pack. Off, the machine code is byte for byte
-    /// what it was before the option existed (`tests_tsan`). See the module documentation.
+    /// recorded program hash of such an object differs ([`Options::bind_program_hash`]), so the
+    /// runner's comparison with the pack's hash (row 15) will refuse it against a production pack.
+    /// Off, the machine code is byte for byte what it was before the option existed (measured
+    /// once over the corpus when the option was added; see the module documentation).
     pub tsan: bool,
     /// The linkage of the compiled functions: `Export` (the default, what an in-process module
     /// looks them up by) or `Local` (an object, which exports its tables only: [`emit_object`]
@@ -429,8 +431,8 @@ impl Options {
     /// computed for the program (design 7.2). The options that change the machine code without
     /// changing the program are part of the identity of the object: a production object records
     /// `program_hash` as it is, and a hook-mode object ([`Options::tsan`]) records it masked, so
-    /// the two can never be mistaken for each other (the comparison at `activate` fails) and no
-    /// hook-mode object matches the hash of a pack built for production. The mask is a bijection
+    /// the two can never be mistaken for each other (once the runner compares the recorded hash
+    /// with the pack's, row 15) and no hook-mode object matches the hash of a pack built for production. The mask is a bijection
     /// (xor with a fixed pattern of non-zero bytes), so it differs in every byte.
     pub fn bind_program_hash(&self, program_hash: &[u8; 32]) -> [u8; 32] {
         let mut h = *program_hash;
