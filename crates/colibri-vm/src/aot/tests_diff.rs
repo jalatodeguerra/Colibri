@@ -926,8 +926,12 @@ fn generated_programs_run_the_same_compiled() {
     let seeds_dir = std::env::var("COLIBRI_AOT_FUZZ_SEEDS").ok();
     let (mut calls, mut faults, mut states, mut bad) = (0, 0, 0, 0);
     let (mut activated, mut loose) = (0, 0);
+    let mut codes = [0usize; colibri_rt_abi::FAULT_CODES as usize];
     for seed in first..first + iters {
         let (r, src, bytes, g_activated, g_loose) = run_seed(seed);
+        for (c, n) in codes.iter_mut().zip(r.fault_codes) {
+            *c += n;
+        }
         activated += usize::from(g_activated);
         loose += usize::from(g_loose);
         if dump {
@@ -951,7 +955,7 @@ fn generated_programs_run_the_same_compiled() {
     }
     eprintln!(
         "{iters} programs ({activated} activated, {loose} with NaNs compared by class), {calls} \
-         calls, {faults} faulted, {states} states compared"
+         calls, {faults} faulted, {states} states compared; faults by code {codes:?}"
     );
     assert_eq!(bad, 0, "{bad} programs disagree (the seeds are above)");
     if iters >= 100 {
@@ -961,6 +965,23 @@ fn generated_programs_run_the_same_compiled() {
             loose * 2 < iters as usize,
             "{loose} of {iters} compared NaNs by class"
         );
+        // Every fault the generator is written to reach is reached, in both tiers alike.
+        for code in [
+            colibri_rt_abi::FAULT_OVERFLOW,
+            colibri_rt_abi::FAULT_DIV_ZERO,
+            colibri_rt_abi::FAULT_BOUNDS,
+            colibri_rt_abi::FAULT_FROZEN_WRITE,
+            colibri_rt_abi::FAULT_PANIC,
+            colibri_rt_abi::FAULT_ASSERT,
+            colibri_rt_abi::FAULT_CONVERT,
+            colibri_rt_abi::FAULT_INTRINSIC,
+        ] {
+            assert!(
+                codes[code as usize] > 0,
+                "no generated call faulted {}",
+                colibri_rt_abi::fault_name(code)
+            );
+        }
     }
     // Not a run that faults everywhere or nowhere: both sides of the comparisons are reached.
     assert!(faults * 10 > calls, "{faults} of {calls} calls faulted");
@@ -968,6 +989,85 @@ fn generated_programs_run_the_same_compiled() {
         states * 10 > calls,
         "{states} of {calls} calls compared state"
     );
+}
+
+/// The generator keeps writing what its documentation lists (`diff_gen.rs`): across a fixed
+/// range of seeds the sources have every form below (a generator that drifted to trivial
+/// programs would still pass the comparisons; the faults it reaches are checked by
+/// [`generated_programs_run_the_same_compiled`]).
+#[test]
+fn the_generated_programs_cover_the_allow_list() {
+    let wanted = [
+        "for i",
+        "while w",
+        "{ break }",
+        "{ continue }",
+        "match ",
+        "{ return ",
+        "} else {",
+        "Buffer[float]",
+        "SliceMut[float]",
+        "Slice[float]",
+        "Buffer[f32]",
+        "SliceMut[f32]",
+        "Slice[f32]",
+        "Buffer[i32]",
+        "Buffer[u8]",
+        "Buffer[int]",
+        ".len()",
+        "[-1]",
+        ".fill(",
+        ".scale(",
+        ".copy_from(",
+        ".add_from(",
+        ".scale_from(",
+        ".v = ",
+        ".n = ",
+        ".on = ",
+        ".k = ",
+        ".c.v = ",
+        ".xs[",
+        ".ns[",
+        ".level.load()",
+        ".level.swap(",
+        ".level.store(",
+        ".hits.load()",
+        ".hits.fetch_add(",
+        ".hits.compare_exchange(",
+        ".hits.store(",
+        ".pv.get(",
+        ".pv.set(",
+        ".pv.len()",
+        "GAIN",
+        "STEPS",
+        "TABLE[",
+        "IDS[",
+        "SCALE",
+        "COUNT",
+        "int(",
+        "float(",
+        "f32(",
+        "i32(",
+        "u8(",
+        ".sqrt()",
+        ".sin()",
+        ".pow(",
+        ".atan2(",
+        ".wrapping_",
+        ".saturating_",
+        ".clamp(",
+        ".min(",
+        ".is_nan()",
+        "assert(",
+        "panic(",
+        "= g0(",
+    ];
+    let mut missing: Vec<&str> = wanted.to_vec();
+    for seed in 0..300 {
+        let (g, _) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
+        missing.retain(|w| !g.src.contains(w));
+    }
+    assert!(missing.is_empty(), "no program of 300 has {missing:?}");
 }
 
 /// The positive control of the generator: a defect of the lowering is seen by the generated

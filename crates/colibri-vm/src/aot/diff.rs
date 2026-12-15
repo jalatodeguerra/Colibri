@@ -166,6 +166,8 @@ pub(super) struct Report {
     pub not_called: Vec<String>,
     /// How many disagreements there were of each [`Miss`].
     pub by_kind: [usize; 5],
+    /// How many calls faulted alike in both tiers, by fault code.
+    pub fault_codes: [usize; colibri_rt_abi::FAULT_CODES as usize],
 }
 
 /// What a disagreement was about (the positive controls check that the comparison they aim at
@@ -776,6 +778,9 @@ fn one_call(
     }
     if let (Outcome::Fault(o), Some(message)) = (&want, &message) {
         r.faults += 1;
+        if let Some(n) = r.fault_codes.get_mut(o.code as usize) {
+            *n += 1;
+        }
         let f = io.fault;
         if f.code != o.code {
             at(
