@@ -25,6 +25,7 @@ pub(crate) mod error;
 pub mod external;
 pub mod fiber;
 pub mod format;
+pub mod frozen;
 pub mod heap;
 pub(crate) mod hooks;
 pub mod host;
