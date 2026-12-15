@@ -1029,14 +1029,23 @@ a record from a build of another layout is refused with
 `ActivateReason::Object`, before anything is walked.
 
 The record also holds the **program hash** its build computed (`colibri build-rt` prints it): a
-SHA-256 of the pack the program was built from, the version of `colibri`, the layout numbers and
+SHA-256 of the pack the program was built from, the version of `colibri`, the layout numbers,
 every option that changes the code (the budget, the vectorizer, ThreadSanitizer hook mode, the
-audit). `activate_object` takes a `ProgramId`, made without the compiler from the bytes of the
+audit) and the record's table of host shims. `activate_object` takes a `ProgramId`, made without the compiler from the bytes of the
 pack you loaded (`colibri_pack::Pack::program_bytes`) with `colibri_runtime::program_id`, and
 refuses a record whose hash differs: `ActivateReason::Program` says whether the record's options
 are unreadable, whether it is a hook-mode object, or that the hash differs (another pack, version,
 layout or set of options: the hash cannot say which). A record built in ThreadSanitizer hook mode is
-refused unless the host says it runs such code. The activation plan in the record also holds the
+refused unless the host says it runs such code.
+
+Code that calls realtime host functions reaches them through **host shims**, the slots of the
+run-time table from 256 on. The record names each (its number, `module.name` and the signature the
+code was compiled against), so a host fills them by name, `RtTableBuilder::with_object_shims(&view,
+&shim_of)` of `colibri-rt-abi`, and activates with `Vm::activate_object_with_shims(root, record,
+&id, &shim_of)`, which refuses a shim that is missing, has another signature or a null pointer
+with `ActivateReason::Shim` (the function and the two signatures in the message).
+`activate_object` is the same for a host with no shims, so a record whose code calls one is
+refused by it. The activation plan in the record also holds the
 declared types of every entry's parameters: `check_handle_param(&plan, fn_id, index, &value)` checks
 an `Atomic` or `ParamValues` argument against them with no program loaded (`plan_of(record)` decodes
 the plan once). The reader validates every offset and length
