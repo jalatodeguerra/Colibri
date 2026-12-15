@@ -436,6 +436,50 @@ fn grab_make() {
         assert!(windows != arm && arm != x86 && x86 != windows);
     }
 
+    /// An object written among the package's assets would be packed by the next build, which
+    /// would then never give the same hash twice: it is refused, as the pack is.
+    #[test]
+    fn the_object_is_never_an_asset() {
+        let dir = Dir::new("asset", &[]);
+        let app = dir.0.join("app");
+        std::fs::create_dir_all(app.join("out")).unwrap();
+        std::fs::write(
+            app.join("colibri.toml"),
+            "[package]\nname = \"app\"\n\n[build]\nassets = [\"out/\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("main.colibri"),
+            "@realtime\nfn f() -> int { return 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("out/keep.txt"), "kept\n").unwrap();
+        let build = || {
+            dir.colibri(&[
+                "app",
+                "--object",
+                "app/out/f.o",
+                "--pack",
+                "f.pack",
+                "--fn",
+                "f",
+            ])
+        };
+        // The first build: there is no object yet, so it is no asset.
+        let out = build();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let first = dir.read("f.pack");
+        // The second would pack the first one's object.
+        let out = build();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(
+            text(&out.stderr).contains("the object output is the asset `out/f.o`"),
+            "{}",
+            text(&out.stderr)
+        );
+        assert_eq!(dir.read("f.pack"), first, "nothing was written");
+    }
+
     #[cfg(target_os = "linux")]
     mod linked {
         use std::cell::RefCell;

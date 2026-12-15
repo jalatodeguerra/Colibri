@@ -272,6 +272,21 @@ mod imp {
         {
             return Err(fail(format!("an output is the source file `{name}`")));
         }
+        // The pack's own output is refused as an asset by `make_pack`; the object is refused
+        // here, or each build would pack the one before it (and the hash would never repeat).
+        if let Ok(object) = fs::canonicalize(&args.object) {
+            let root = crate::assets::package_root(&path);
+            if let Some(asset) = pack
+                .assets
+                .iter()
+                .find(|a| fs::canonicalize(root.join(&a.path)).is_ok_and(|p| p == object))
+            {
+                return Err(fail(format!(
+                    "the object output is the asset `{}`: write it outside the assets",
+                    asset.path
+                )));
+            }
+        }
         let head = pack
             .program_bytes()
             .map_err(|e| fail(format!("cannot make the pack: {e}")))?;
