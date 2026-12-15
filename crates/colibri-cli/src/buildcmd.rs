@@ -1127,7 +1127,7 @@ mod tests {
         assert_eq!(picked(&fs, &[]), Ok(None));
         // One dependency's is taken, the package's own comes before any dependency's.
         assert_eq!(
-            picked(&fs, &[a.clone()]),
+            picked(&fs, std::slice::from_ref(&a)),
             Ok(Some((PathBuf::from("a").join("r.so"), "a".to_string())))
         );
         assert_eq!(

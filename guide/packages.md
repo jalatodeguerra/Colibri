@@ -308,6 +308,16 @@ audio = { path = "../audio", features = ["wav"], default-features = false }
 
 - `[build] assets = ["data/", "img/*.png"]` lists files that `import assets` reads from the
   package folder under `run` and `test`, and from inside the executable after `colibri build`.
+- `[build] runner = "runners/host.so"` names the file `colibri build` copies as the runner (an
+  executable, or with `--lib` a shared library), a path inside the package folder written with
+  `/` (no `..`, no link out of the folder). It is there for a package that ships a runner, or for a
+  dependency that needs one (a plugin framework): `colibri build --lib` needs no `--runner` then.
+  A program has one runner, chosen in this order: `--runner` on the command line, then the
+  `[build] runner` of the package being built, then the `[build] runner` of a dependency. Two
+  dependencies that name different files are an error that names both: say which in your own
+  `[build]`, or pass `--runner`. The runner is checked as `--runner` is (same version, same
+  platform and kind, same Rust bindings); without `--target` the platform is the one the build
+  runs on.
 - `[rust-dependencies]` lists Rust crates that the package calls; see
   [Rust bindings](rust-bindings.md). The optional [`sqlite`](../packages/sqlite) package is one
   that depends on a Rust crate.
