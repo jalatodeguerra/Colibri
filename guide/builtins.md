@@ -919,7 +919,7 @@ The orderings are fixed (acquire for a load, release for a store, both for the o
 a parameter. A `float` is stored as its bits, so `-0.0`, an infinity and the payload of a NaN come
 back exactly as they went in. `a == b` says whether two handles name the same cell, and `hash`
 agrees; there is no order. A handle crosses to a thread task (`task.run`) as a handle, so the task
-and the caller share the cell. `show` prints the current value (`Atomic[int](3)`, `ParamValues(len 8)`).
+and the caller share the cell. `const` and `Shared` do not freeze a handle (it stays one shared cell, not a copy). `show` prints the current value (`Atomic[int](3)`, `ParamValues(len 8)`).
 An `Atomic` holds only a `bool`, an `int` or a `float`: anything bigger cannot change in one atomic
 step, and belongs in a `Mutex`.
 
