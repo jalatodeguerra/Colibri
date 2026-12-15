@@ -1,11 +1,10 @@
 //! The pack of `colibri build`: a program (its source files and its assets) written after the code
 //! of a `colibri` executable, so that the executable runs it when it starts. The format is the
-//! crate `colibri-pack` (re-exported here, so that it builds for the web too); this is what only
-//! the tool does: reading and writing a pack with files on disk, finding the pack at the end of a
-//! file that may be a signed Mac program, and the pack of the running executable.
+//! crate `colibri-pack` (re-exported here, with its readers: from a path, from the running
+//! executable, from the library the code is in); this is what only the tool does: writing a pack
+//! with files on disk.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Component, Path};
 
 pub use colibri_pack::*;
@@ -96,93 +95,6 @@ fn write_disk_asset(asset: &PackAsset, out: &mut dyn Write) -> Result<(), String
     Ok(())
 }
 
-/// The trailer of a file, if it has one: where the payload is and how long. `Ok(None)` is an
-/// ordinary executable (the check is one seek and one read of 32 bytes).
-fn trailer<R: Read + Seek>(file: &mut R) -> Result<Option<(u64, u64)>, String> {
-    let io = |e: std::io::Error| format!("cannot read the program's data: {e}");
-    let size = file.seek(SeekFrom::End(0)).map_err(io)?;
-    if let Some(found) = trailer_ending_at(file, size)? {
-        return Ok(Some(found));
-    }
-    // A program signed on macOS has the signature after the data (see `macho`), and up to a few
-    // bytes of padding between the trailer and the signature.
-    let Some(end) = crate::macho::signed_end(file, size).map_err(io)? else {
-        return Ok(None);
-    };
-    for pad in 0..=crate::macho::SLACK {
-        if let Some(at) = end.checked_sub(pad)
-            && let Some(found) = trailer_ending_at(file, at)?
-        {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
-}
-
-/// Where the payload of the pack in a file starts and how long it is (the trailer follows it),
-/// found as the reader finds it. For tests.
-#[doc(hidden)]
-pub fn payload_range<R: Read + Seek>(file: &mut R) -> Result<Option<(u64, u64)>, String> {
-    trailer(file)
-}
-
-/// Whether a file already holds a pack (a runner must not).
-pub fn has_pack<R: Read + Seek>(file: &mut R) -> Result<bool, String> {
-    trailer(file).map(|t| t.is_some())
-}
-
-/// The pack at the end of a file, `Ok(None)` if there is none, `Err` if there is one and it is
-/// damaged. Only the head is read: the assets stay where they are, `assets_at` bytes into the
-/// file.
-pub fn read_from<R: Read + Seek>(file: &mut R) -> Result<Option<Pack>, String> {
-    let Some((offset, len)) = trailer(file)? else {
-        return Ok(None);
-    };
-    let io = |e: std::io::Error| format!("cannot read the program's data: {e}");
-    let damaged = |what: &str| format!("the program's data is damaged ({what})");
-    file.seek(SeekFrom::Start(offset)).map_err(io)?;
-    let mut head_len = [0u8; 8];
-    if len < 16 {
-        return Err(damaged("it is cut short"));
-    }
-    file.read_exact(&mut head_len).map_err(io)?;
-    let head_len = u64::from_le_bytes(head_len);
-    // `len` fits the file: the trailer was checked against its size.
-    if head_len > len - 16 {
-        return Err(damaged("the head is longer than the data"));
-    }
-    const MAX_HEAD_LEN: u64 = 64 * 1024 * 1024;
-    if head_len > MAX_HEAD_LEN {
-        return Err(damaged("the head is too large"));
-    }
-    let mut head =
-        vec![0u8; usize::try_from(head_len + 16).map_err(|_| "the program is too large")?];
-    head[..8].copy_from_slice(&head_len.to_le_bytes());
-    file.read_exact(&mut head[8..]).map_err(io)?;
-    let mut pack = Pack::decode_head(&head, len - 16 - head_len)?;
-    pack.assets_at += offset;
-    Ok(Some(pack))
-}
-
-/// The pack at the end of the running executable, with the open file the assets are read from,
-/// if it is a built program.
-///
-/// Failing to locate or open the running executable (for example an execute-only binary without
-/// read permission) returns an error so a built program cannot silently fall through to CLI
-/// argument parsing; an ordinary `colibri` binary can open itself, finds no pack marker, and
-/// returns `Ok(None)`.
-pub fn read_own() -> Result<Option<(Pack, File)>, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate the running executable: {e}"))?;
-    let mut file = File::open(&exe).map_err(|e| {
-        format!(
-            "cannot open the running executable `{}`: {e}",
-            exe.display()
-        )
-    })?;
-    Ok(read_from(&mut file)?.map(|pack| (pack, file)))
-}
-
 /// `path` written with `/` between the pieces, whatever the system, for a pack: `None` if a
 /// piece is not text.
 pub fn portable(path: &Path) -> Option<String> {
@@ -214,7 +126,7 @@ pub fn portable(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use colibri_runtime::BuildCfg;
-    use std::io::Cursor;
+    use std::io::{Cursor, Seek, SeekFrom};
 
     fn sample() -> Pack {
         Pack {

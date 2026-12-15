@@ -269,7 +269,7 @@ pub(crate) fn check_bindings(
             "the runner `{shown}` holds other Rust bindings than this package needs: {needs}; build one with `colibri bindings -o FILE`"
         )),
         None => Err(format!(
-            "the runner `{shown}` is a plain `colibri`, with none of {needs} built in; build a runner with `colibri bindings -o FILE`"
+            "the runner `{shown}` has none of {needs} built in (it is a plain `colibri`, or a library built without them); build a runner with `colibri bindings -o FILE`"
         )),
     }
 }

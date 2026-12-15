@@ -2,9 +2,11 @@
 //! `colibri` executable, so that the executable runs it when it starts (`colibri build`), or
 //! on its own, which is what the web runner (`colibri-web`) loads.
 //!
-//! This crate is the format only (no files, no command line), so that it builds for the web too:
-//! the tool's disk reading and writing, and the check of a signed Mac program, are in
-//! `colibri-lang`.
+//! This crate is the format and the reading of a pack from a file ([`disk`]: from a path, from the
+//! running executable, from the library the code is in, including the check of a signed Mac
+//! program), with no command line and nothing of the tool, so that it builds for the web too and
+//! a library that embeds `colibri-runtime` can load its own program with it. Writing a pack from
+//! files on disk (and the assets of a package) is in `colibri-lang`.
 //!
 //! A built file is the runner (a copy of `colibri`), then the payload, then a 32-byte trailer:
 //!
@@ -47,7 +49,15 @@
 //! assets must fill the rest of the payload exactly. Nothing here allocates what a length says
 //! before it has been checked against the bytes that are left, so a damaged pack is an error and
 //! never a crash.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+pub mod disk;
+pub mod macho;
+pub mod marker;
+
+pub use disk::{
+    has_pack, payload_range, read_from, read_own, read_path, read_this_library, this_library_path,
+};
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

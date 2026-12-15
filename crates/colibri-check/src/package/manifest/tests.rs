@@ -64,6 +64,33 @@ fn a_bad_build_table_is_named() {
 }
 
 #[test]
+fn the_build_table_names_a_runner() {
+    let m =
+        ok("[package]\nname = \"x\"\n[build]\nrunner = \"runners/host.so\"\nassets = [\"a/\"]\n");
+    assert_eq!(
+        m.build.runner.as_ref().map(|(r, _)| r.as_str()),
+        Some("runners/host.so")
+    );
+    assert_eq!(m.build.assets.len(), 1);
+    assert!(
+        ok("[package]\nname = \"x\"\n[build]\n")
+            .build
+            .runner
+            .is_none()
+    );
+    let head = "[package]\nname = \"x\"\n[build]\n";
+    let one = |body: &str| errs(&format!("{head}{body}")).join("; ");
+    // A runner is a file of the package: a plain relative path, as an asset's is.
+    for bad in ["../x.so", "/abs/x.so", "a//b", "a\\\\b", "", "a/./b"] {
+        let e = one(&format!("runner = \"{bad}\""));
+        assert!(e.contains("not a valid runner path"), "{bad}: {e}");
+    }
+    assert!(one("runner = [\"a.so\"]").contains("must be a path"));
+    // The hint for an unknown key lists both keys.
+    assert!(one("runners = \"x\"").contains("unknown key `runners` in `[build]`"));
+}
+
+#[test]
 fn a_manifest_without_dependencies_is_fine() {
     assert!(ok("[package]\nname = \"x\"\n").dependencies.is_empty());
 }

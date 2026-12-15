@@ -167,12 +167,28 @@ fn parse_build(table: &Table, build: &mut Build, errors: &mut Vec<Diagnostic>) {
                 Diagnostic::error("`assets` must be a list of patterns", entry.value.span)
                     .with_hint("write `assets = [\"data/\", \"img/logo.png\"]`"),
             ),
+            ("runner", ValueKind::Str(text)) => match super::super::assets::path_problem(text) {
+                None => build.runner = Some((text.clone(), entry.value.span)),
+                Some(problem) => errors.push(
+                    Diagnostic::error(
+                        format!("`{text}` is not a valid runner path: {problem}"),
+                        entry.value.span,
+                    )
+                    .with_hint(
+                        "write a path relative to the package folder, as in `runner = \"runners/host.so\"`",
+                    ),
+                ),
+            },
+            ("runner", _) => errors.push(
+                Diagnostic::error("`runner` must be a path as text", entry.value.span)
+                    .with_hint("write `runner = \"runners/host.so\"`"),
+            ),
             (other, _) => errors.push(
                 Diagnostic::error(
                     format!("unknown key `{other}` in `[build]`"),
                     entry.key_span,
                 )
-                .with_hint("the only key is `assets`"),
+                .with_hint("the keys are `assets` and `runner`"),
             ),
         }
     }

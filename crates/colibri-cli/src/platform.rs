@@ -105,8 +105,49 @@ fn describe(os: &str, arch: &str) -> String {
     format!("{os} {arch}")
 }
 
+/// What a runner is: the executable `colibri build` copies, or the shared library (`.so`,
+/// `.dll`, `.dylib`) that `colibri build --lib` copies. The library is told from an executable
+/// by the file's own header (an ELF `ET_DYN`, a PE with the DLL flag, a Mach-O dylib or bundle);
+/// an ELF position-independent executable is `ET_DYN` too, so a library given as an
+/// executable runner on Linux is not told apart here (a file that cannot be started is what the
+/// program that results from it says).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunnerKind {
+    Executable,
+    Library,
+}
+
+impl RunnerKind {
+    /// How a message names it.
+    pub fn noun(self) -> &'static str {
+        match self {
+            RunnerKind::Executable => "an executable",
+            RunnerKind::Library => "a shared library",
+        }
+    }
+
+    /// The file name suffix a library of `target` has: `.so`, `.dll` or `.dylib`.
+    pub fn library_suffix(target: Target) -> &'static str {
+        match target.os {
+            Os::Linux => ".so",
+            Os::Windows => ".dll",
+            Os::Macos => ".dylib",
+        }
+    }
+}
+
 /// Checks that the file is an executable of `target`'s format and processor.
 pub fn check_format<R: Read + Seek>(file: &mut R, target: Target) -> Result<(), String> {
+    check_format_of(file, target, RunnerKind::Executable)
+}
+
+/// [`check_format`] for a runner of `kind`: the executable that `--runner` copies, or the shared
+/// library that `--lib --runner` copies. Both have the format and processor of `target`.
+pub fn check_format_of<R: Read + Seek>(
+    file: &mut R,
+    target: Target,
+    kind: RunnerKind,
+) -> Result<(), String> {
     let io = |e: std::io::Error| format!("cannot read the runner: {e}");
     let mut start = [0u8; 64];
     file.seek(SeekFrom::Start(0)).map_err(io)?;
@@ -114,15 +155,33 @@ pub fn check_format<R: Read + Seek>(file: &mut R, target: Target) -> Result<(), 
     let start = &start[..n];
     let wrong = |found: String| {
         format!(
-            "the runner is {found}, not an executable for {}",
+            "the runner is {found}, not {} for {}",
+            kind.noun(),
             target.name()
         )
     };
-    let want = |ok: bool, os: &str, arch: &str| {
-        if ok {
-            Ok(())
-        } else {
-            Err(wrong(describe(os, arch)))
+    // `lib`: whether the file's header says it is a shared library (`None`: it does not say,
+    // as in a fat Mach-O, which holds one header per slice).
+    let want = |ok: bool, os: &str, arch: &str, lib: Option<bool>| {
+        if !ok {
+            return Err(wrong(describe(os, arch)));
+        }
+        match lib {
+            Some(is_lib) if is_lib != (kind == RunnerKind::Library) => {
+                let found = if is_lib {
+                    RunnerKind::Library
+                } else {
+                    RunnerKind::Executable
+                };
+                Err(format!(
+                    "the runner is {} ({}), not {} for {}",
+                    found.noun(),
+                    describe(os, arch),
+                    kind.noun(),
+                    target.name()
+                ))
+            }
+            _ => Ok(()),
         }
     };
     if start.starts_with(b"\x7fELF") && n >= 20 {
@@ -138,27 +197,40 @@ pub fn check_format<R: Read + Seek>(file: &mut R, target: Target) -> Result<(), 
             0xb7 => "aarch64",
             _ => "another processor",
         };
+        // `e_type`: 3 is `ET_DYN`, which is a shared library or a position-independent
+        // executable; 2 is `ET_EXEC`.
+        let e_type = u16::from_le_bytes([start[16], start[17]]);
+        let lib = match (kind, e_type) {
+            (RunnerKind::Library, 3) => Some(true),
+            (RunnerKind::Library, _) => Some(false),
+            // A PIE and a library are both `ET_DYN`: nothing to say against either.
+            (RunnerKind::Executable, _) => None,
+        };
         return want(
             target.os == Os::Linux && arch == target.arch_name(),
             "a Linux (ELF) program for",
             arch,
+            lib,
         );
     }
     if start.starts_with(b"MZ") && n >= 64 {
         let at = u32::from_le_bytes([start[60], start[61], start[62], start[63]]);
-        let mut pe = [0u8; 6];
+        let mut pe = [0u8; 24];
         file.seek(SeekFrom::Start(u64::from(at))).map_err(io)?;
         let got = read_up_to(file, &mut pe).map_err(io)?;
-        if got == 6 && &pe[..4] == b"PE\0\0" {
+        if got >= 6 && &pe[..4] == b"PE\0\0" {
             let arch = match u16::from_le_bytes([pe[4], pe[5]]) {
                 0x8664 => "x86_64",
                 0xaa64 => "aarch64",
                 _ => "another processor",
             };
+            // The characteristics of the file header: `IMAGE_FILE_DLL` is 0x2000.
+            let lib = (got >= 24).then(|| u16::from_le_bytes([pe[22], pe[23]]) & 0x2000 != 0);
             return want(
                 target.os == Os::Windows && arch == target.arch_name(),
                 "a Windows (PE) program for",
                 arch,
+                lib,
             );
         }
     }
@@ -169,10 +241,23 @@ pub fn check_format<R: Read + Seek>(file: &mut R, target: Target) -> Result<(), 
     };
     if start.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) && n >= 8 {
         let arch = cpu(u32::from_le_bytes([start[4], start[5], start[6], start[7]]));
+        // `filetype`: 6 is a dylib and 8 a bundle (what a plug-in is); 2 is an executable.
+        let file_type = match start.get(12..16) {
+            Some(t) => u32::from_le_bytes([t[0], t[1], t[2], t[3]]),
+            None => 0,
+        };
+        let lib = match file_type {
+            6 | 8 => Some(true),
+            2 => Some(false),
+            // Another kind of file (or a header cut short): not judged for an executable, as
+            // before; never a library.
+            _ => (kind == RunnerKind::Library).then_some(false),
+        };
         return want(
             target.os == Os::Macos && arch == target.arch_name(),
             "a macOS (Mach-O) program for",
             arch,
+            lib,
         );
     }
     if start.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) && n >= 8 {
@@ -191,12 +276,14 @@ pub fn check_format<R: Read + Seek>(file: &mut R, target: Target) -> Result<(), 
                 target.os == Os::Macos && archs.contains(&target.arch_name()),
                 "a macOS (Mach-O) program for",
                 &archs.join("+"),
+                None,
             );
         }
     }
-    Err(wrong(
-        "not an executable of a known kind (ELF, PE or Mach-O)".to_string(),
-    ))
+    Err(wrong(format!(
+        "not {} of a known kind (ELF, PE or Mach-O)",
+        kind.noun()
+    )))
 }
 
 fn read_up_to<R: Read>(file: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -210,34 +297,8 @@ fn read_up_to<R: Read>(file: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(got)
 }
 
-const PREFIX: &str = "\u{1}colibri-runner-version=";
-const TEXT: &str = concat!(
-    "\u{1}colibri-runner-version=",
-    env!("CARGO_PKG_VERSION"),
-    "\u{2}"
-);
-
-const fn bytes_of<const N: usize>(s: &str) -> [u8; N] {
-    let b = s.as_bytes();
-    let mut out = [0u8; N];
-    let mut i = 0;
-    while i < N {
-        out[i] = b[i];
-        i += 1;
-    }
-    out
-}
-
-/// The bytes every `colibri` carries: the prefix, its version, and a 2 byte. [`build`
-/// ](crate::buildcmd) reads them (through [`own_version`]), which keeps them in the file.
-#[used]
-pub static MARKER: [u8; TEXT.len()] = bytes_of(TEXT);
-
-/// The version of this `colibri`, as the marker in its own data says.
-pub fn own_version() -> &'static str {
-    let bytes: &'static [u8; TEXT.len()] = std::hint::black_box(&MARKER);
-    std::str::from_utf8(&bytes[PREFIX.len()..bytes.len() - 1]).expect("the version is text")
-}
+use colibri_pack::marker::VERSION_PREFIX as PREFIX;
+pub use colibri_pack::marker::{MARKER, own_version};
 
 /// The version of the `colibri` in a file, if the marker is there: the text between a prefix and
 /// a 2 byte, made of the characters a version has. A prefix followed by anything else (the
@@ -367,6 +428,89 @@ mod tests {
         // The message names both sides.
         let e = ok(&elf(0x3e), "windows-aarch64").unwrap_err();
         assert!(e.contains("Linux") && e.contains("windows-aarch64"), "{e}");
+    }
+
+    fn lib_ok(bytes: &[u8], target: &str) -> Result<(), String> {
+        check_format_of(
+            &mut Cursor::new(bytes),
+            target.parse().unwrap(),
+            RunnerKind::Library,
+        )
+    }
+
+    fn elf_type(machine: u16, e_type: u16) -> Vec<u8> {
+        let mut b = elf(machine);
+        b[16..18].copy_from_slice(&e_type.to_le_bytes());
+        b
+    }
+
+    fn dll(machine: u16, is_dll: bool) -> Vec<u8> {
+        let mut b = pe(machine);
+        let flags: u16 = if is_dll { 0x2022 } else { 0x0022 };
+        b[0x96..0x98].copy_from_slice(&flags.to_le_bytes());
+        b
+    }
+
+    fn macho_type(cpu: u32, file_type: u32) -> Vec<u8> {
+        let mut b = macho(cpu);
+        b[12..16].copy_from_slice(&file_type.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn a_library_runner_must_be_a_shared_library_of_the_target() {
+        // The three formats: a shared object, a DLL, a dylib or a bundle.
+        assert!(lib_ok(&elf_type(0x3e, 3), "linux-x86_64").is_ok());
+        assert!(lib_ok(&elf_type(0xb7, 3), "linux-aarch64").is_ok());
+        assert!(lib_ok(&dll(0x8664, true), "windows-x86_64").is_ok());
+        assert!(lib_ok(&dll(0xaa64, true), "windows-aarch64").is_ok());
+        assert!(lib_ok(&macho_type(0x0100_000c, 6), "macos-aarch64").is_ok());
+        assert!(lib_ok(&macho_type(0x0100_0007, 8), "macos-x86_64").is_ok());
+        // A fat file does not say what each slice is: its processors are what is looked at.
+        assert!(lib_ok(&fat(&[0x0100_0007, 0x0100_000c]), "macos-aarch64").is_ok());
+        // An executable is not a library: a program (`ET_EXEC`), an EXE, a Mach-O executable.
+        for (bytes, target) in [
+            (elf_type(0x3e, 2), "linux-x86_64"),
+            (dll(0x8664, false), "windows-x86_64"),
+            (macho_type(0x0100_000c, 2), "macos-aarch64"),
+            // What a header that says nothing is (all zeros in `macho`): not a library.
+            (macho(0x0100_000c), "macos-aarch64"),
+        ] {
+            let e = lib_ok(&bytes, target).unwrap_err();
+            assert!(e.contains("not a shared library"), "{target}: {e}");
+        }
+        // And a library is not an executable, where the header tells (a PE, a Mach-O).
+        let exe_ok = |bytes: &[u8], target: &str| ok(bytes, target);
+        for (bytes, target) in [
+            (dll(0x8664, true), "windows-x86_64"),
+            (macho_type(0x0100_000c, 6), "macos-aarch64"),
+            (macho_type(0x0100_000c, 8), "macos-aarch64"),
+        ] {
+            let e = exe_ok(&bytes, target).unwrap_err();
+            assert!(e.contains("a shared library"), "{target}: {e}");
+            assert!(e.contains("not an executable"), "{target}: {e}");
+        }
+        assert!(exe_ok(&macho_type(0x0100_000c, 2), "macos-aarch64").is_ok());
+        assert!(exe_ok(&dll(0x8664, false), "windows-x86_64").is_ok());
+        // The platform is still judged: processor and system.
+        assert!(lib_ok(&elf_type(0x3e, 3), "linux-aarch64").is_err());
+        assert!(lib_ok(&dll(0x8664, true), "windows-aarch64").is_err());
+        assert!(lib_ok(&elf_type(0x3e, 3), "windows-x86_64").is_err());
+        assert!(lib_ok(b"#!/bin/sh\n", "linux-x86_64").is_err());
+        // A 32-bit ELF library is no better than a 32-bit executable.
+        let mut small = elf_type(0x3e, 3);
+        small[4] = 1;
+        assert!(lib_ok(&small, "linux-x86_64").is_err());
+        // The file names follow the system.
+        let suffix = |t: &str| RunnerKind::library_suffix(t.parse().unwrap());
+        assert_eq!(
+            [
+                suffix("linux-x86_64"),
+                suffix("windows-aarch64"),
+                suffix("macos-aarch64")
+            ],
+            [".so", ".dll", ".dylib"]
+        );
     }
 
     #[test]

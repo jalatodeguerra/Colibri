@@ -17,6 +17,15 @@
 //! bindings marker is compared; a plain `colibri` or the runner of another project is refused).
 //! Another platform needs `--runner`, a project runner built there: nothing is cross-compiled.
 //!
+//! `--lib --runner PATH` writes a shared library instead (`.so`, `.dll`, `.dylib`): the runner is
+//! then a library built by whoever embeds the engine (a plugin, say), which holds the same
+//! version marker (and bindings marker) and which finds its program at run time with
+//! `colibri-pack`, from the path its host gives it or from where it was loaded. The checks are
+//! the executable's, with the header of a shared library instead of an executable's.
+//!
+//! The runner may also be named by the manifest: `[build] runner = "path"` in the `colibri.toml`
+//! of the package or of a dependency (see [`manifest_runner`]).
+//!
 //! A program for macOS has its `__LINKEDIT` segment extended over the pack ([`crate::macho`]), so
 //! that `codesign -s -` accepts it: this build does that itself on a Mac, and elsewhere warns
 //! that it must be done there.
@@ -32,7 +41,7 @@ use crate::assets;
 use crate::depscmd::{self, DepFlags};
 use crate::macho;
 use crate::pack::{self, Kind, Pack, PackDisk, PackFile, Start};
-use crate::platform::{self, Target};
+use crate::platform::{self, RunnerKind, Target};
 
 /// What `colibri build` was asked for.
 pub struct Options<'a> {
@@ -46,6 +55,19 @@ pub struct Options<'a> {
     pub target: Option<Target>,
     /// A `colibri` of the target's platform, to copy instead of this one.
     pub runner: Option<&'a Path>,
+    /// Write a shared library, copied from a library runner (`runner`, or `[build] runner` of
+    /// the manifest), instead of an executable.
+    pub lib: bool,
+}
+
+impl Options<'_> {
+    fn kind(&self) -> RunnerKind {
+        if self.lib {
+            RunnerKind::Library
+        } else {
+            RunnerKind::Executable
+        }
+    }
 }
 
 /// Builds the executable, printing problems to stderr.
@@ -86,7 +108,8 @@ fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
     refuse_library(path, "build")?;
     // A package with `[rust-dependencies]` is shipped with a runner that has them built in.
     let project = project_of(options)?;
-    let runner = choose_runner(options, project.as_ref()).map_err(fail)?;
+    let declared = manifest_runner(options)?;
+    let runner = choose_runner(options, project.as_ref(), declared.as_ref()).map_err(fail)?;
     // As `colibri run` does: the dependencies are fetched and locked before anything is read.
     depscmd::prepare(path, options.deps)?;
     let substituted = Substituted {
@@ -105,7 +128,7 @@ fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
     let reads = recorder.into_files();
     let out = match options.out {
         Some(out) => out.to_path_buf(),
-        None => default_out(path, options.target),
+        None => default_out(path, options.target, options.lib),
     };
     let pack = make_pack(path, reads, &out)?;
     if out.is_dir() {
@@ -124,7 +147,7 @@ fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
         return Err(fail(format!(
             "the output `{}` is {}: choose another with `-o`",
             out.display(),
-            if options.runner.is_some() {
+            if options.runner.is_some() || declared.is_some() {
                 "the runner itself"
             } else {
                 "the running `colibri` itself"
@@ -147,6 +170,13 @@ fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
         .filter(|f| f.path.ends_with(".colibri"))
         .count();
     let size = fs::metadata(&out).map_or(0, |m| m.len());
+    if let Some(declared) = &declared {
+        eprintln!(
+            "  runner {} (`[build] runner` of {})",
+            runner.path.display(),
+            declared.whose()
+        );
+    }
     if let Some(project) = &project {
         let runner_size = fs::metadata(&runner.path).map_or(0, |m| m.len());
         eprintln!(
@@ -272,8 +302,13 @@ pub(crate) fn program_name(path: &Path) -> String {
     )
 }
 
-fn default_out(path: &Path, target: Option<Target>) -> PathBuf {
-    let suffix = target.map_or(std::env::consts::EXE_SUFFIX, Target::exe_suffix);
+fn default_out(path: &Path, target: Option<Target>, lib: bool) -> PathBuf {
+    let target = target.or_else(Target::host);
+    let suffix = if lib {
+        target.map_or("", RunnerKind::library_suffix)
+    } else {
+        target.map_or(std::env::consts::EXE_SUFFIX, Target::exe_suffix)
+    };
     PathBuf::from(format!("{}{suffix}", program_name(path)))
 }
 
@@ -377,9 +412,160 @@ fn project_of(options: &Options<'_>) -> Result<Option<Project>, ExitCode> {
     Ok((!found.is_empty()).then_some(Project { root, found }))
 }
 
+/// A runner that a manifest names (`[build] runner`), found and checked to be a file below the
+/// folder of the package that names it.
+struct Declared {
+    /// The runner file.
+    path: PathBuf,
+    /// The package that names it.
+    package: String,
+    /// It is the package being built, and not one of its dependencies.
+    root: bool,
+}
+
+impl Declared {
+    /// `package `x``, or `the dependency `x``, for a message.
+    fn whose(&self) -> String {
+        if self.root {
+            format!("the package `{}`", self.package)
+        } else {
+            format!("the dependency `{}`", self.package)
+        }
+    }
+}
+
+/// What a manifest's text says about `[build] runner`: it names one, or has dependencies that
+/// may (their manifests are read after they are fetched), or neither.
+fn manifest_wants_runner(manifest: &Path) -> crate::delegate::Wants {
+    use crate::delegate::Wants;
+    let Ok(text) = fs::read_to_string(manifest) else {
+        return Wants::No;
+    };
+    let Ok(table) = toml::de::DeTable::parse(&text) else {
+        return Wants::No;
+    };
+    let table = table.get_ref();
+    let has = |section: &str, key: Option<&str>| {
+        table.get(section).is_some_and(|v| {
+            v.get_ref().as_table().is_some_and(|t| match key {
+                Some(key) => t.contains_key(key),
+                None => !t.is_empty(),
+            })
+        })
+    };
+    if has("build", Some("runner")) {
+        Wants::Yes
+    } else if has("dependencies", None) {
+        Wants::Maybe
+    } else {
+        Wants::No
+    }
+}
+
+/// The runner a manifest names, when `--runner` is not given. Precedence, first to last:
+///
+/// 1. `--runner PATH` of the command line (this function is not asked);
+/// 2. `[build] runner` of the package being built;
+/// 3. `[build] runner` of a dependency (direct or not).
+///
+/// The path is relative to the folder of the package that sets it, and has to be a file inside
+/// that folder (a link that leaves it is refused). Two dependencies that name different files
+/// are an error, said with both: the package being built settles it by naming one itself or by
+/// passing `--runner`. A package's own key is never compared with its dependencies', it wins.
+fn manifest_runner(options: &Options<'_>) -> Result<Option<Declared>, ExitCode> {
+    use crate::delegate::Wants;
+    if options.runner.is_some() {
+        return Ok(None);
+    }
+    let folder = crate::delegate::package_folder(options.path);
+    let wants = manifest_wants_runner(&folder.join(colibri::MANIFEST_FILE));
+    if wants == Wants::No {
+        return Ok(None);
+    }
+    // The dependencies are fetched first: their manifests are what is read.
+    depscmd::prepare_once(options.path, options.deps)?;
+    let found =
+        colibri::declared_runners(&colibri::DiskFs, &folder, crate::build_cfg()).map_err(fail)?;
+    if wants == Wants::Yes && !found.iter().any(|d| d.root) {
+        // The manifest names a runner, but it was not read: it has a problem. The check says
+        // what, as it does for any manifest.
+        crate::checkcmd::check_on(
+            &colibri::DiskFs,
+            options.path,
+            &[],
+            false,
+            false,
+            &mut colibri_std::interface,
+        )?;
+        return Err(fail(format!(
+            "cannot read `[build] runner` in `{}`",
+            folder.join(colibri::MANIFEST_FILE).display()
+        )));
+    }
+    pick_runner(&colibri::DiskFs, &found).map_err(fail)
+}
+
+/// [`manifest_runner`] on the packages that set the key (the root first).
+fn pick_runner(
+    fs: &dyn colibri::SourceFs,
+    found: &[colibri::DeclaredRunner],
+) -> Result<Option<Declared>, String> {
+    let resolve = |d: &colibri::DeclaredRunner| -> Result<Declared, String> {
+        let whose = if d.root {
+            format!("the package `{}`", d.package)
+        } else {
+            format!("the dependency `{}`", d.package)
+        };
+        let path = d.dir.join(&d.path);
+        if !fs.is_file(&path) {
+            return Err(format!(
+                "`[build] runner = \"{}\"` of {whose} is not a file (`{}`)",
+                d.path,
+                path.display()
+            ));
+        }
+        if !fs.inside(&path, &d.dir) {
+            return Err(format!(
+                "`[build] runner = \"{}\"` of {whose} leaves the package folder (a link on the way): the runner must be a file of the package",
+                d.path
+            ));
+        }
+        Ok(Declared {
+            path,
+            package: d.package.clone(),
+            root: d.root,
+        })
+    };
+    if let Some(root) = found.iter().find(|d| d.root) {
+        return resolve(root).map(Some);
+    }
+    let mut chosen: Option<Declared> = None;
+    for d in found {
+        let next = resolve(d)?;
+        match &chosen {
+            None => chosen = Some(next),
+            Some(first) if fs.canonical(&first.path) == fs.canonical(&next.path) => {}
+            Some(first) => {
+                return Err(format!(
+                    "the dependencies `{}` and `{}` name different runners with `[build] runner` (`{}` and `{}`): a program has one runner. Name the one to use in the `[build] runner` of this package, or pass `--runner`",
+                    first.package,
+                    next.package,
+                    first.path.display(),
+                    next.path.display()
+                ));
+            }
+        }
+    }
+    Ok(chosen)
+}
+
 /// The file to copy as the runner: this `colibri`, a project runner built here (for a package
-/// with Rust bindings), or `--runner` after its checks.
-fn choose_runner(options: &Options<'_>, project: Option<&Project>) -> Result<Chosen, String> {
+/// with Rust bindings), `--runner` after its checks, or the runner a manifest names.
+fn choose_runner(
+    options: &Options<'_>,
+    project: Option<&Project>,
+    declared: Option<&Declared>,
+) -> Result<Chosen, String> {
     let list = || {
         platform::TARGETS
             .iter()
@@ -387,7 +573,15 @@ fn choose_runner(options: &Options<'_>, project: Option<&Project>) -> Result<Cho
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let Some(given) = options.runner else {
+    let given = options.runner.or(declared.map(|d| d.path.as_path()));
+    let Some(given) = given else {
+        if options.lib {
+            return Err(
+                "`--lib` needs `--runner PATH`, a shared library built to carry a program \
+                 (`colibri` itself is no library), or a `[build] runner` in `colibri.toml`"
+                    .to_string(),
+            );
+        }
         let foreign = options.target.filter(|t| Some(*t) != Target::host());
         if let Some(target) = foreign {
             return Err(if project.is_some() {
@@ -416,13 +610,30 @@ fn choose_runner(options: &Options<'_>, project: Option<&Project>) -> Result<Cho
             })
             .map_err(|e| format!("cannot find the running `colibri` to copy: {e}"));
     };
-    let Some(target) = options.target else {
-        return Err(format!(
-            "`--runner` needs `--target`, the platform the runner is for (one of: {})",
-            list()
-        ));
+    // An explicit `--runner` for an executable says which platform it is for. A library, and a
+    // runner a manifest names, are for the platform this `colibri` runs on unless `--target`
+    // says another.
+    let target = match options.target {
+        Some(target) => target,
+        None if options.runner.is_none() || options.lib => Target::host().ok_or_else(|| {
+            format!(
+                "this system is not one of the platforms a program can be built for: say which with `--target` (one of: {})",
+                list()
+            )
+        })?,
+        None => {
+            return Err(format!(
+                "`--runner` needs `--target`, the platform the runner is for (one of: {})",
+                list()
+            ));
+        }
     };
-    check_runner(given, target, project.map(|p| p.found.as_slice()))?;
+    check_runner(
+        given,
+        target,
+        options.kind(),
+        project.map(|p| p.found.as_slice()),
+    )?;
     Ok(Chosen {
         path: given.to_path_buf(),
         interfaces: Vec::new(),
@@ -479,12 +690,14 @@ fn project_runner(options: &Options<'_>, project: &Project) -> Result<Chosen, St
     })
 }
 
-/// Refuses a runner that is not a `colibri` of `target`'s platform and of this version, and, for
+/// Refuses a runner that is not a `colibri` (or, for `RunnerKind::Library`, a shared library that
+/// carries the same markers) of `target`'s platform and of this version, and, for
 /// a package with Rust bindings, one that does not hold exactly those bindings (for one without,
 /// one that holds any).
 fn check_runner(
     runner: &Path,
     target: Target,
+    kind: RunnerKind,
     bindings: Option<&[colibri_runtime::ProjectBinding]>,
 ) -> Result<(), String> {
     let shown = runner.display();
@@ -493,7 +706,7 @@ fn check_runner(
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(format!("the runner `{shown}` is not a file"));
     }
-    platform::check_format(&mut file, target).map_err(|e| format!("`{shown}`: {e}"))?;
+    platform::check_format_of(&mut file, target, kind).map_err(|e| format!("`{shown}`: {e}"))?;
     // (A runner that is a built program already is refused when it is copied.)
     use std::io::Seek;
     file.rewind()
@@ -523,7 +736,7 @@ fn check_runner(
                 .map_err(|e| format!("cannot read the runner `{shown}`: {e}"))?;
             if marker.is_some() {
                 Err(format!(
-                    "the runner `{shown}` is a project runner with Rust bindings built in, and this package declares none: use a plain `colibri` as the runner"
+                    "the runner `{shown}` is a runner with Rust bindings built in, and this package declares none: use a runner without them (a plain `colibri`, or a library built without bindings)"
                 ))
             } else {
                 Ok(())
@@ -877,6 +1090,171 @@ mod tests {
         let b = temp_name("out", 0);
         assert_ne!(a, b);
         assert!(a.starts_with(".out.") && a.ends_with(".colibri-build"));
+    }
+
+    fn declared(package: &str, dir: &str, path: &str, root: bool) -> colibri::DeclaredRunner {
+        colibri::DeclaredRunner {
+            package: package.to_string(),
+            dir: PathBuf::from(dir),
+            path: path.to_string(),
+            root,
+            from_git: false,
+        }
+    }
+
+    fn files(names: &[&str]) -> colibri::MemoryFs {
+        let mut fs = colibri::MemoryFs::new();
+        for name in names {
+            fs.insert(name, "runner");
+        }
+        fs
+    }
+
+    fn picked(
+        fs: &colibri::MemoryFs,
+        found: &[colibri::DeclaredRunner],
+    ) -> Result<Option<(PathBuf, String)>, String> {
+        pick_runner(fs, found).map(|d| d.map(|d| (d.path, d.package)))
+    }
+
+    #[test]
+    fn the_package_comes_before_its_dependencies_and_two_dependencies_must_agree() {
+        let fs = files(&["app/own.so", "a/r.so", "b/r.so"]);
+        let own = declared("app", "app", "own.so", true);
+        let a = declared("a", "a", "r.so", false);
+        let b = declared("b", "b", "r.so", false);
+        // Nothing named: nothing chosen.
+        assert_eq!(picked(&fs, &[]), Ok(None));
+        // One dependency's is taken, the package's own comes before any dependency's.
+        assert_eq!(
+            picked(&fs, &[a.clone()]),
+            Ok(Some((PathBuf::from("a").join("r.so"), "a".to_string())))
+        );
+        assert_eq!(
+            picked(&fs, &[own.clone(), a.clone(), b.clone()]),
+            Ok(Some((
+                PathBuf::from("app").join("own.so"),
+                "app".to_string()
+            )))
+        );
+        // Two dependencies with different files disagree, and the message names both.
+        let err = picked(&fs, &[a.clone(), b.clone()]).unwrap_err();
+        assert!(
+            err.contains("`a` and `b`") && err.contains("different runners"),
+            "{err}"
+        );
+        // The same file named twice (one package reached twice, or two names for one file) is
+        // not a disagreement.
+        let again = declared("a-again", "a", "r.so", false);
+        assert!(picked(&fs, &[a.clone(), again]).unwrap().is_some());
+        // A runner that is not there is an error that names its package, also when it is a
+        // dependency's, and also when the package's own key would have won over a good one.
+        let missing = declared("m", "m", "gone.so", false);
+        let err = picked(&fs, &[missing]).unwrap_err();
+        assert!(
+            err.contains("the dependency `m`") && err.contains("gone.so"),
+            "{err}"
+        );
+        let err = picked(&fs, &[declared("app", "app", "gone.so", true), a]).unwrap_err();
+        assert!(err.contains("the package `app`"), "{err}");
+    }
+
+    #[test]
+    fn a_library_runner_is_for_this_platform_unless_the_target_says_otherwise() {
+        let dir = scratch("host-lib");
+        let host = Target::host().expect("the tests run on a platform that is a target");
+        // The header of a shared library of this platform, and the version marker.
+        let mut lib = vec![0u8; 64];
+        match host.os {
+            platform::Os::Linux => {
+                lib[..4].copy_from_slice(b"\x7fELF");
+                lib[4] = 2;
+                lib[5] = 1;
+                lib[16..18].copy_from_slice(&3u16.to_le_bytes());
+                let machine: u16 = if host.arch == platform::Arch::X86_64 {
+                    0x3e
+                } else {
+                    0xb7
+                };
+                lib[18..20].copy_from_slice(&machine.to_le_bytes());
+            }
+            platform::Os::Windows => {
+                lib = vec![0u8; 0x100];
+                lib[..2].copy_from_slice(b"MZ");
+                lib[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+                lib[0x80..0x84].copy_from_slice(b"PE\0\0");
+                let machine: u16 = if host.arch == platform::Arch::X86_64 {
+                    0x8664
+                } else {
+                    0xaa64
+                };
+                lib[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+                lib[0x96..0x98].copy_from_slice(&0x2022u16.to_le_bytes());
+            }
+            platform::Os::Macos => {
+                lib[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+                let cpu: u32 = if host.arch == platform::Arch::X86_64 {
+                    0x0100_0007
+                } else {
+                    0x0100_000c
+                };
+                lib[4..8].copy_from_slice(&cpu.to_le_bytes());
+                lib[12..16].copy_from_slice(&6u32.to_le_bytes());
+            }
+        }
+        lib.extend(
+            format!(
+                "\u{1}colibri-runner-version={}\u{2}",
+                platform::own_version()
+            )
+            .bytes(),
+        );
+        let runner = dir.join("runner");
+        fs::write(&runner, &lib).unwrap();
+        let options = |lib: bool, runner: Option<&Path>, target: Option<Target>| Options {
+            path: Path::new("prog.colibri"),
+            out: None,
+            deps: DepFlags::default(),
+            target,
+            runner: runner.map(|_| &*Box::leak(runner.unwrap().to_path_buf().into_boxed_path())),
+            lib,
+        };
+        // `--lib --runner` without `--target`: this platform. (An executable runner without a
+        // target is still refused, as before.)
+        let chosen = choose_runner(&options(true, Some(&runner), None), None, None).unwrap();
+        assert_eq!(chosen.path, runner);
+        let err = choose_runner(&options(false, Some(&runner), None), None, None)
+            .err()
+            .expect("an executable runner needs --target");
+        assert!(err.contains("needs `--target`"), "{err}");
+        // A runner that a manifest names takes the platform's default too.
+        let named = Declared {
+            path: runner.clone(),
+            package: "p".to_string(),
+            root: true,
+        };
+        assert!(choose_runner(&options(true, None, None), None, Some(&named)).is_ok());
+        // `--lib` with nothing to copy.
+        let err = choose_runner(&options(true, None, None), None, None)
+            .err()
+            .expect("a library needs a runner");
+        assert!(err.contains("`--lib` needs `--runner"), "{err}");
+        // The default names follow the kind and the target.
+        let linux: Target = "linux-x86_64".parse().unwrap();
+        let windows: Target = "windows-aarch64".parse().unwrap();
+        assert_eq!(
+            default_out(Path::new("prog.colibri"), Some(linux), true),
+            PathBuf::from("prog.so")
+        );
+        assert_eq!(
+            default_out(Path::new("prog.colibri"), Some(windows), true),
+            PathBuf::from("prog.dll")
+        );
+        assert_eq!(
+            default_out(Path::new("prog.colibri"), Some(windows), false),
+            PathBuf::from("prog.exe")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -173,11 +173,16 @@ pub struct Manifest {
 /// ```toml
 /// [build]
 /// assets = ["data/", "img/*.png"]   # the files `import assets` can read, see [`super::assets`]
+/// runner = "runners/host.so"        # the runner `colibri build` copies, relative to this folder
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Build {
     /// The patterns of `assets`, as written, with the place of each.
     pub assets: Vec<(String, Span)>,
+    /// `runner`: the file `colibri build` copies as the runner (an executable, or with `--lib` a
+    /// shared library), a path relative to the package folder, as written, with its place. Any
+    /// package of the program may set it; which one counts is decided by `colibri build`.
+    pub runner: Option<(String, Span)>,
 }
 
 /// The `[features]` table of `colibri.toml`:

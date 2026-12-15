@@ -171,6 +171,9 @@ impl<'a> Loader<'a> {
             declares_rust: manifest
                 .as_ref()
                 .and_then(|(m, _)| m.rust_dependencies.first().map(|r| r.span)),
+            runner: manifest
+                .as_ref()
+                .and_then(|(m, _)| m.build.runner.as_ref().map(|(r, _)| r.clone())),
             deps: Vec::new(),
             known_features: HashSet::new(),
             enabled_features: HashSet::new(),

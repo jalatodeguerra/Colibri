@@ -351,8 +351,8 @@ pub use class::{
 /// ```
 pub use colibri_bind::{export, module};
 pub use colibri_check::package::{
-    AssetPatterns, Build, GitSpec, Manifest, RustDependency, RustSource, asset_path_problem,
-    parse_manifest,
+    AssetPatterns, Build, DeclaredRunner, GitSpec, Manifest, RustDependency, RustSource,
+    asset_path_problem, parse_manifest,
 };
 pub use colibri_check::package::{
     BuildCfg, COMPLETE_MARKER, DiskFs, Entry, MemoryFs, Recorded, RecordingFs, SourceFs, WEB_OS,
@@ -814,6 +814,17 @@ pub fn declares_rust_bindings(
     cfg: BuildCfg,
 ) -> Result<bool, String> {
     colibri_check::package::declares_rust_bindings(fs, dir, cfg)
+        .map_err(|e| format!("{}: {}", e.path, e.message))
+}
+
+/// The packages of the program in `dir` (the root first) that set `[build] runner` in their
+/// manifests, from the manifests alone, as [`declares_rust_bindings`] reads them.
+pub fn declared_runners(
+    fs: &dyn SourceFs,
+    dir: &Path,
+    cfg: BuildCfg,
+) -> Result<Vec<DeclaredRunner>, String> {
+    colibri_check::package::declared_runners(fs, dir, cfg)
         .map_err(|e| format!("{}: {}", e.path, e.message))
 }
 
