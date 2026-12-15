@@ -597,6 +597,22 @@ impl fmt::Display for TableError {
 
 impl std::error::Error for TableError {}
 
+/// One hook of an access: `extern "C" fn(addr)`, as the sanitizer's `__tsan_read8` and friends.
+pub type TsanAccess = unsafe extern "C" fn(*const u8);
+
+/// The functions the TSan slots of a table hold (design 7.6): what `-fsanitize=thread` puts in
+/// front of instrumented code. `read[i]` and `write[i]` are for accesses of 1, 2, 4, 8 and 16
+/// bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct TsanHooks {
+    /// `__tsan_func_entry(return address)`.
+    pub func_entry: unsafe extern "C" fn(*const u8),
+    /// `__tsan_func_exit()`.
+    pub func_exit: unsafe extern "C" fn(),
+    pub read: [TsanAccess; 5],
+    pub write: [TsanAccess; 5],
+}
+
 /// A table that owns its entries: the [`RtTable`] a block points at, with a stable address.
 #[derive(Debug)]
 pub struct RtTableBuf {
@@ -713,6 +729,27 @@ impl RtTableBuilder {
         self.fns[slot::BUF_SCALE as usize] = rt_buf_scale as Scale as *const ();
         self.fns[slot::BUF_ADD_FROM as usize] = rt_buf_add_from as Two as *const ();
         self.fns[slot::BUF_SCALE_FROM as usize] = rt_buf_scale_from as Two as *const ();
+        self
+    }
+
+    /// Sets the twelve TSan slots (`slot::TSAN..slot::TSAN_END`) of a table that an object made in
+    /// hook mode runs with (`Options::tsan`, design 7.6): the sanitizer's own functions in a
+    /// sanitized test host, a recorder in the unit tests. A production table never calls this, so
+    /// its range stays null, and a production object never calls through it.
+    pub fn with_tsan(&mut self, hooks: &TsanHooks) -> &mut Self {
+        self.fns[slot::TSAN_FUNC_ENTRY as usize] = hooks.func_entry as *const ();
+        self.fns[slot::TSAN_FUNC_EXIT as usize] = hooks.func_exit as *const ();
+        let widths = [
+            (slot::TSAN_READ1, slot::TSAN_WRITE1),
+            (slot::TSAN_READ2, slot::TSAN_WRITE2),
+            (slot::TSAN_READ4, slot::TSAN_WRITE4),
+            (slot::TSAN_READ8, slot::TSAN_WRITE8),
+            (slot::TSAN_READ16, slot::TSAN_WRITE16),
+        ];
+        for (i, (r, w)) in widths.into_iter().enumerate() {
+            self.fns[r as usize] = hooks.read[i] as *const ();
+            self.fns[w as usize] = hooks.write[i] as *const ();
+        }
         self
     }
 
@@ -964,6 +1001,25 @@ mod tests {
             assert!(t.get(n).is_null(), "{n}");
         }
         assert_eq!(t.get(slot::HOST + 1), s.ptr);
+        // `with_tsan` fills the twelve hook slots and nothing else.
+        unsafe extern "C" fn enter(_: *const u8) {}
+        unsafe extern "C" fn leave() {}
+        unsafe extern "C" fn acc(_: *const u8) {}
+        let mut b = RtTableBuilder::new();
+        b.with_tsan(&TsanHooks {
+            func_entry: enter,
+            func_exit: leave,
+            read: [acc; 5],
+            write: [acc; 5],
+        });
+        let hooked = b.finish();
+        for n in slot::TSAN..slot::TSAN_END {
+            assert!(!hooked.get(n).is_null(), "hook slot {n}");
+        }
+        assert!(hooked.get(slot::TSAN_END).is_null());
+        assert!(hooked.get(slot::TSAN - 1).is_null());
+        assert_eq!(hooked.get(slot::TSAN_FUNC_ENTRY), enter as *const ());
+        assert_eq!(hooked.get(slot::TSAN_FUNC_EXIT), leave as *const ());
         // SAFETY: the table is live and boxed, so its address is stable.
         let table = unsafe { &*t.as_ptr() };
         assert_eq!(table.n as usize, t.len());
