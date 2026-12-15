@@ -67,6 +67,7 @@
 //! integer types (and `u64`) as values of their own, `const` folding and the const table, string
 //! values (the messages of a `panic` and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
 
+pub mod activate;
 pub mod contract;
 mod emit;
 pub mod gate;
@@ -76,6 +77,9 @@ mod lower;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_activate;
 #[cfg(test)]
 mod tests_bench;
 #[cfg(test)]
