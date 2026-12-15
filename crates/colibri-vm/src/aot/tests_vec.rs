@@ -542,6 +542,71 @@ fn a_source_that_is_short_by_a_few_elements_faults_at_its_end() {
     }
 }
 
+/// The bounds part of the hoisted test, with memory on both sides of every view: each view lies
+/// in the middle of a block of its own, so a vector loop that ran outside a view would read and
+/// write readable memory instead of crashing, and the test fails on the bytes of the block or on
+/// the fault record (`aux` holds the faulting index) rather than on a signal. The views start at
+/// an odd element, so that the vector accesses are not 16-byte aligned.
+#[test]
+fn a_loop_past_a_view_inside_a_larger_block_is_the_scalar_loop_byte_for_byte() {
+    const GUARD: usize = 17;
+    let h = both(LOOPS, &names());
+    let mut faulted = 0;
+    for (f32s, name) in [(false, "range"), (true, "range32")] {
+        let w = if f32s { 4 } else { 8 };
+        for len in [0usize, 1, 5, 9, 17] {
+            let n = len as i64;
+            for (lo, hi) in [
+                (-1, n),
+                (-2, n + 2),
+                (-5, -1),
+                (-4, 9),
+                (0, n + 1),
+                (0, n + 6),
+                (1, n + 9),
+                (3, n + 13),
+                (0, n),
+            ] {
+                let mut results = Vec::new();
+                for hh in [&h.0, &h.1] {
+                    let total = (GUARD + len + GUARD) * w;
+                    let mut out: Vec<u8> = (0..total).map(|b| (b * 37 % 61) as u8).collect();
+                    let mut src: Vec<u8> = (0..total).map(|b| (b * 13 % 59) as u8).collect();
+                    // SAFETY: the views are `len` elements at `GUARD` elements into blocks of
+                    // `GUARD + len + GUARD` elements.
+                    let (o, a) = unsafe {
+                        (
+                            out.as_mut_ptr().add(GUARD * w),
+                            src.as_mut_ptr().add(GUARD * w),
+                        )
+                    };
+                    let args = [
+                        Arg::View(o, len as u64),
+                        Arg::View(a, len as u64),
+                        Arg::Int(lo),
+                        Arg::Int(hi),
+                    ];
+                    let (r, io) = hh.run_compiled(name, &args);
+                    results.push((r, io.fault.code, io.fault.aux, io.fault.line, out, src));
+                }
+                let (v, s) = (&results[0], &results[1]);
+                let bad = lo < 0 && lo < hi || hi > n;
+                assert_eq!(s.1 == FAULT_BOUNDS, bad, "{name} {len} {lo}..{hi}");
+                faulted += usize::from(bad);
+                assert_eq!(v.0, s.0, "{name} {len} {lo}..{hi}: the outcome");
+                assert_eq!(
+                    (v.1, v.2, v.3),
+                    (s.1, s.2, s.3),
+                    "{name} {len} {lo}..{hi}: code, aux, line"
+                );
+                assert!(v.4 == s.4, "{name} {len} {lo}..{hi}: the destination block");
+                assert!(v.5 == s.5, "{name} {len} {lo}..{hi}: the source block");
+            }
+        }
+    }
+    assert!(faulted > 50, "{faulted}");
+}
+
 /// A frozen destination refuses the first store of the loop (and only a loop that runs one).
 #[test]
 fn a_frozen_destination_faults_on_the_first_store_and_nothing_is_written() {
