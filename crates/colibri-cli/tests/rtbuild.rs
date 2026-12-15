@@ -21,16 +21,21 @@ impl Dir {
         Dir(dir)
     }
 
+    /// Runs `colibri build-rt`. A system that is not a target of an object (macOS) builds for
+    /// x86-64 Linux: the object is only written and read there, and the gate checks it.
     fn colibri(&self, args: &[&str]) -> Output {
-        std::process::Command::new(env!("CARGO_BIN_EXE_colibri"))
-            .current_dir(&self.0)
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_colibri"));
+        cmd.current_dir(&self.0)
             .env("COLIBRI_HOME", self.0.join("home"))
             .arg("build-rt")
-            .args(args)
-            .output()
-            .expect("the colibri binary runs")
+            .args(args);
+        if !args.contains(&"--target") && colibri_lang::rtbuild::host_triple().is_none() {
+            cmd.args(["--target", "x86_64-unknown-linux-gnu"]);
+        }
+        cmd.output().expect("the colibri binary runs")
     }
 
+    #[cfg(feature = "aot")]
     fn read(&self, name: &str) -> Vec<u8> {
         std::fs::read(self.0.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
     }

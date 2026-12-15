@@ -74,10 +74,18 @@ pub(super) fn emit(
 }
 
 /// The pack the objects of the tests that activate from a record claim to be made from.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) const PACK: &[u8] = b"the pack of the object tests";
 
 /// [`emit`] with the program hash of `PACK`, the default options and this build's version: what
 /// a runner that loaded `PACK` accepts.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) fn emit_for_pack(
     h: &Harness,
     target: Target,

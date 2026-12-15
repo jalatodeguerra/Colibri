@@ -274,11 +274,11 @@ fn function_cost(
     let live = |pc: usize| an.states[pc].is_some();
     // Every jump: from where to where.
     let mut jumps: Vec<(usize, usize)> = Vec::new();
-    for pc in 0..n {
+    for (pc, &code) in an.code.iter().enumerate() {
         if !live(pc) {
             continue;
         }
-        let mut op = an.code[pc];
+        let mut op = code;
         if let Some(slot) = op.jump_slot() {
             let off = match slot {
                 crate::bytecode::JumpSlot::Wide(o) => i64::from(*o),

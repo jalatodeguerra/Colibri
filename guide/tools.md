@@ -15,6 +15,7 @@ code, and building an executable. [Debugging](debugging.md), [testing](testing.m
 | `colibri lsp` | the language server, for editors |
 | `colibri debug` | the debug adapter, see [debugging](debugging.md) |
 | `colibri build [file or folder]` | one executable that holds the program (`--target`, `--web`) |
+| `colibri build-rt [file or folder]` | compile the `@realtime` code to an object file and a pack, see [Building real-time code](#building-real-time-code-build-rt) |
 | `colibri new NAME`, `colibri update` | start a package, move its git dependencies, see [packages](packages.md) |
 | `colibri bindings` | build and describe the Rust crates of a package, see [Rust bindings](rust-bindings.md) |
 
@@ -35,6 +36,7 @@ here with the arguments `build --src site`.
 - [The profiler](#the-profiler)
 - [The native tier: `--native`](#the-native-tier---native)
 - [Building: `build`](#building-build)
+- [Building real-time code: `build-rt`](#building-real-time-code-build-rt)
 
 ## Formatting: `fmt`
 
@@ -624,3 +626,52 @@ release; one built from source without it says so, and `--web-runner FILE` names
 
 A package that calls Rust crates is built with a runner that has them inside, which needs Rust and
 cargo once; see [Rust bindings](rust-bindings.md#shipping-with-colibri-build).
+
+## Building real-time code: `build-rt`
+
+`colibri build-rt` compiles the `@realtime` code of a program to an object file for a host that is
+not `colibri` to link (a plugin written in Rust or C), and writes the pack that goes with it. It
+needs a `colibri` built with `cargo build --features aot` (the compiler is left out of the
+release, which only runs programs), and no cargo project of yours.
+
+```console
+$ colibri build-rt dsp.colibri --object dsp.o --pack dsp.pack \
+      --fn total --implements Block:process
+built dsp.o (9800 bytes, x86_64-unknown-linux-gnu) and dsp.pack
+  program hash 10a9377424538cca29951a0a6230bba4663e7982ae5337ebfb11d2fede370148
+  2 entries, 2 functions compiled; stack bound 16 bytes (limit 262144)
+  entry total (key 0, role 1): budget 4194304 + 0/frame + 0/event
+  entry Gain.process (key 41, role 1): budget 0 + 0/frame + 0/event
+```
+
+The program is checked first and nothing of it runs. The roots are named with `--fn NAME` (key 0,
+role 1, 2, .. in the order given) and `--implements INTERFACE:method,method` (for every non-generic
+class that implements the interface: the class's type number as key, the position of the method in
+the list as role). The object holds the call graph of the roots; the build stops, naming the
+function, line, pc and instruction, at a form that has no compiled form, and when an entry's static
+stack bound is over `--stack-limit` (256 KiB by default). The object has no undefined symbol: the
+build checks it, so the link of a plugin needs nothing but the object.
+
+The **program hash** (32 bytes, SHA-256) covers the pack's bytes (the program's sources, its
+`@when` settings and the length and check sum of its assets), this version of `colibri`, the
+layout numbers of the compiled code and every option that changes the code or what it means:
+`--no-budget`, `--no-vectorize`, `--tsan`, `--rt-audit`, and the budget policy. A host computes
+the same hash from the pack it loaded, without the compiler, and `Vm::activate_object` refuses an
+object whose hash differs (`ActivateReason::Program` says whether the pack, the version, or the
+options are what differ): an object that was built from other sources, by another `colibri`, or
+with other options never runs. The paths in the pack are the ones the program was read with, so
+build from the same folder, with the same relative names, to get the same files and the same hash;
+with the same inputs the two files are the same bytes.
+
+Each entry records the **budget** that the host puts in `io.budget` for a call: `base + per_frame *
+frames + per_event * events` (never below `base`). The build derives the three numbers from the
+loops the entry can reach: a counted `for` costs its trip count, a loop whose bound is the number of
+frames (`--budget-frames-fn host.frames` names the host function that returns it) or of events
+grows with them, and a loop whose count it cannot see is taken to run `--budget-unknown-trip` times
+(1048576). The estimate is multiplied by `--budget-safety` (4). `--budget-base`, `--budget-per-frame`
+and `--budget-per-event` replace the derived numbers. The charge stays exact: a loop that runs
+over its budget faults with `BUDGET`, whatever the numbers are. `--no-budget` records an unlimited
+budget, and no loop is charged.
+
+`--target` is `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` or `x86_64-pc-windows-msvc`
+(the system `colibri` runs on, when it is one of them), and `@when(os == ..)` is decided for it.

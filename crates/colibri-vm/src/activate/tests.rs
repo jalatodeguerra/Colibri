@@ -773,7 +773,8 @@ fn a_stale_object_another_colibri_and_other_options_are_refused_with_their_own_r
     let e = program_refusal(&wrong, &id(), false);
     assert_eq!(e.reason, Reason::Program(HashMismatch::Differs));
     // Every one of those objects is fine for the program it was made from.
-    for (opts, version) in [(&off, VERSION_OF_TESTS)] {
+    {
+        let (opts, version) = (&off, VERSION_OF_TESTS);
         let own = program_id_for(PACK, version).unwrap();
         let mut r = rig(SRC);
         let root = r.call("make");

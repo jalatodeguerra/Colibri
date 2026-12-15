@@ -88,7 +88,7 @@ enum Command {
     /// two files. Needs a `colibri` built with `--features aot`
     BuildRt {
         #[command(flatten)]
-        args: colibri_lang::rtbuild::RtArgs,
+        args: Box<colibri_lang::rtbuild::RtArgs>,
         #[command(flatten)]
         build: BuildFlags,
         #[command(flatten)]

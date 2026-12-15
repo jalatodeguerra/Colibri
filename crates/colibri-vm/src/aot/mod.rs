@@ -41,8 +41,14 @@
 //! `io.budget`, a counted `for` subtracts its trip count once, at its entry (before the vector plan
 //! is consulted, so the vector and the scalar loop charge alike), and a budget that cannot pay is
 //! the `BUDGET` fault with the function and the line of the loop; [`Options::budget`] turns it off.
-//! The numbers the Rust layer puts in `io.budget` (`base + kf * frames + ke * events`) are row 15's:
-//! they come from the loop structure of the entry points, which the `clap` package builds. Row 9
+//! The numbers the Rust layer puts in `io.budget` (`base + kf * frames + ke * events`, never below
+//! `base`) are the entry's [`BudgetHint`](colibri_rt_abi::BudgetHint) in the object's record,
+//! derived by [`budget`] from the loop structure of the entry's call graph (row 15) and replaceable
+//! by [`BudgetPolicy::overrides`]. A `for` that is not a counted range (`for x in list`, anything
+//! but `for i in a..b`) charges one per back edge, as a `while` does: that is one per iteration, the
+//! exact count, so the guarantee is unchanged (a finite budget stops every runaway loop) and no
+//! hint can weaken it; what the hint decides is only how many iterations the entry is allowed.
+//! Row 9
 //! also lowers every conversion of the allow-list (`int`, `float`, `f32` and the integer types but
 //! `u64`; `float` to an integer is the `CONVERT` fault for `nan` and out of range), every numeric
 //! method the `@realtime` pass admits on `int` and `float`, `assert(cond, "literal")` and
@@ -398,9 +404,10 @@ pub struct Options {
     pub runtime_stack: u64,
     /// Whether compiled loops charge `io.budget` (design 7.4.4): a decrement on every `while`
     /// back edge and one charge of the trip count at the entry of a counted `for`; exhaustion is
-    /// the `BUDGET` fault. On by default; off, no loop touches the block's budget. The build
-    /// that sets it from `[realtime] budget` of `colibri.toml` is the `clap` package's (row 15):
-    /// nothing reads that key yet.
+    /// the `BUDGET` fault. On by default; off, no loop touches the block's budget, the
+    /// entries record [`BudgetHint::UNLIMITED`] and the program hash differs. `colibri build-rt`
+    /// sets it (`--no-budget`); the `[realtime] budget` key of `colibri.toml` is the `clap`
+    /// package's.
     pub budget: bool,
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have
     /// the scalar loop to compare with.

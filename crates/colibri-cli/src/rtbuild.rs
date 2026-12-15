@@ -20,7 +20,7 @@
 //! compiler (Cranelift) is a large dependency that a program runner does not need. Without it
 //! the command says so and exits with 2.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::depscmd::DepFlags;
@@ -186,6 +186,7 @@ mod imp {
 mod imp {
     use std::fs;
     use std::io::{IsTerminal, Write};
+    use std::path::Path;
 
     use colibri_runtime::{self as colibri, RecordingFs};
     use colibri_vm::aot::{

@@ -1023,10 +1023,22 @@ runner has the **object record** that the build linked into the plugin (the byte
 `colibri_object`) and no compiled program; `Vm::activate_object(root, record)` takes what to
 expect from the record's activation plan (each field's declared type, the implementations, the
 `const` table) instead of from the loaded program, and first compares the layout numbers and the
-`IoBlock` abi and size the code was built with against the running binary's (`IoBlock` abi 4 since
-the const table joined it): a record from a build of another layout is refused with
+`IoBlock` abi and size the code was built with against the running binary's (`IoBlock` abi 5):
+a record from a build of another layout is refused with
 `ActivateReason::Layout`, a damaged or truncated one with
-`ActivateReason::Object`, before anything is walked. The reader validates every offset and length
+`ActivateReason::Object`, before anything is walked.
+
+The record also holds the **program hash** its build computed (`colibri build-rt` prints it): a
+SHA-256 of the pack the program was built from, the version of `colibri`, the layout numbers and
+every option that changes the code (the budget, the vectorizer, ThreadSanitizer hook mode, the
+audit). `activate_object` takes a `ProgramId`, made without the compiler from the bytes of the
+pack you loaded (`colibri_pack::Pack::program_bytes`) with `colibri_runtime::program_id`, and
+refuses a record whose hash differs: `ActivateReason::Program` says whether the options, the hook
+mode or something else (the pack, the version) differs. A record built in ThreadSanitizer hook mode is
+refused unless the host says it runs such code. The activation plan in the record also holds the
+declared types of every entry's parameters: `check_handle_param(&plan, fn_id, index, &value)` checks
+an `Atomic` or `ParamValues` argument against them with no program loaded (`plan_of(record)` decodes
+the plan once). The reader validates every offset and length
 of the record and never reads past it.
 
 A field is refused **by its declared type**, whatever it holds today: a class with a field of

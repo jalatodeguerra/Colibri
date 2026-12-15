@@ -94,7 +94,7 @@ pub const EXPORTED_SYMBOLS: [&str; 4] = [SYM_OBJECT, SYM_LAYOUT, SYM_LAYOUT_HASH
 /// The version of the format of the blob.
 ///
 /// 4: the build options the object was made with (header offset 96), and a loop budget hint in
-/// every entry (row 15).
+/// every entry.
 pub const OBJECT_ABI: u32 = 4;
 /// The first eight bytes of the blob.
 pub const MAGIC: [u8; 8] = *b"COLIBRIO";
