@@ -410,10 +410,22 @@ impl Ctx<'_, '_> {
                     if self.an.states[pc].is_none() {
                         continue;
                     }
+                    // Where the loop is left: past its back edge, or by the one `Jmp` that the
+                    // bytecode compiler puts after the `Step` of the exit path.
                     let exits = |op_off: i64| {
-                        usize::try_from(pc as i64 + 1 + op_off)
-                            .map(|t| t > back)
-                            .unwrap_or(false)
+                        let Ok(mut t) = usize::try_from(pc as i64 + 1 + op_off) else {
+                            return false;
+                        };
+                        while t < self.an.code.len() && matches!(self.an.code[t], Op::Step { .. }) {
+                            t += 1;
+                        }
+                        if t > back {
+                            return true;
+                        }
+                        let Some(Op::Jmp { off }) = self.an.code.get(t).copied() else {
+                            return false;
+                        };
+                        usize::try_from(t as i64 + 1 + i64::from(off)).is_ok_and(|to| to > back)
                     };
                     match self.an.code[pc] {
                         Op::JmpNotLtI { b, off, .. } | Op::JmpNotLeI { b, off, .. }

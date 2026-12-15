@@ -151,6 +151,9 @@ mod tests_bench;
 mod tests_budget;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_hints;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_buf;
 #[cfg(test)]
 #[allow(unsafe_code)]
