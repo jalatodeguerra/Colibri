@@ -43,6 +43,8 @@ pub struct ExtraOptions {
     pub exact: bool,
     /// Emit test results and timings as JSON instead of human-readable text.
     pub json: bool,
+    /// The debug audit of `@realtime` code (`--realtime`, design 6.4): see [`crate::rtaudit`].
+    pub realtime: bool,
 }
 
 /// The `Vm` of `colibri test`: what the tests print (and what the workers of their thread tasks
@@ -51,9 +53,26 @@ pub struct ExtraOptions {
 /// stays quiet on standard error as well and a failing one shows both.
 #[doc(hidden)]
 pub fn build_test_vm(options: &Options, captured: &colibri::SyncBuffer) -> colibri::Vm {
+    build_test_vm_with(options, captured, None)
+}
+
+/// [`build_test_vm`] with the calls into `@realtime` functions audited by `audit` (the VM then
+/// runs the interpreter, compiling everything at load so that no compile happens inside a call).
+#[doc(hidden)]
+pub fn build_test_vm_with(
+    options: &Options,
+    captured: &colibri::SyncBuffer,
+    audit: Option<std::rc::Rc<crate::rtaudit::Auditor>>,
+) -> colibri::Vm {
     let mut builder = crate::vm_builder()
         .allow_all()
         .track_leaks(options.leaks.is_some());
+    if let Some(audit) = audit {
+        builder = builder
+            .native(colibri::NativeMode::Off)
+            .compile_all_at_load(true)
+            .realtime_audit(audit);
+    }
     if !options.nocapture {
         builder = builder.stdout_shared(Box::new(captured.clone()));
     }
@@ -89,7 +108,11 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
         return code;
     }
     let captured = colibri::SyncBuffer::new();
-    let mut vm = build_test_vm(options, &captured);
+    let audit = match audit_for(extra) {
+        Ok(audit) => audit,
+        Err(code) => return code,
+    };
+    let mut vm = build_test_vm_with(options, &captured, audit.clone());
     if !extra.list && options.profile_rc {
         // Before the load: the counting is part of the code that gets compiled.
         crate::profilecmd::start_rc(&mut vm);
@@ -97,6 +120,9 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
     if let Err(e) = vm.load_tests(&options.path) {
         eprint!("{}", e.render(stderr_color));
         return ExitCode::from(1);
+    }
+    if let (Some(audit), Some(program)) = (&audit, vm.program_shared()) {
+        audit.attach(program);
     }
     // After loading: checking the program is not the tests' time.
     if !extra.list
@@ -310,6 +336,27 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+/// The auditor of `--realtime`, or `None` without it; `Err` when this binary cannot count.
+fn audit_for(
+    extra: ExtraOptions,
+) -> Result<Option<std::rc::Rc<crate::rtaudit::Auditor>>, ExitCode> {
+    if !extra.realtime {
+        return Ok(None);
+    }
+    if !crate::rtaudit::installed() {
+        eprintln!(
+            "error: `--realtime` needs the counting allocator, which this `colibri` does not have installed"
+        );
+        return Err(ExitCode::from(2));
+    }
+    if !cfg!(feature = "aot") {
+        eprintln!(
+            "realtime: the comparison with compiled code is unavailable (this `colibri` was built without the `aot` feature); the interpreter runs with the allocation counter"
+        );
+    }
+    Ok(Some(crate::rtaudit::Auditor::new()))
 }
 
 fn round_ms(elapsed: std::time::Duration) -> f64 {

@@ -71,6 +71,9 @@ pub struct CompileEnv {
     /// clones or releases a reference-counted value, so a run can say which lines do it. Off,
     /// the code is the same as if the mode did not exist.
     pub count_rc: bool,
+    /// By function id: the function is `@realtime` and an audit is installed, so its slot holds
+    /// a stub beside the body (`rtguard`). Empty (no function is guarded) unless one is.
+    pub rt_guarded: Vec<bool>,
     /// Compile for a debugger (`Machine::set_debug`): every statement gets a `Step` of its own
     /// (the totals are the same), the chunk keeps a statement table and its scopes, jumps are
     /// not fused, nothing runs as a leaf, and the chunk is entered in the debugger's list so a
@@ -210,6 +213,7 @@ impl CompileEnv {
             .collect();
         CompileEnv {
             count_rc: false,
+            rt_guarded: Vec::new(),
             debug: None,
             type_inert,
             type_free,

@@ -141,6 +141,8 @@ pub(crate) trait RuntimeEngine: HostCx {
     /// Compile every function when a program is loaded, patched or extended (see
     /// [`crate::VmBuilder::compile_all_at_load`]); the default is to compile lazily.
     fn set_compile_all(&mut self, on: bool);
+    /// Audits the calls into `@realtime` functions (see [`crate::VmBuilder::realtime_audit`]).
+    fn set_rt_guard(&mut self, hooks: Option<std::rc::Rc<dyn colibri_vm::RtHooks>>);
     /// Sets the native tier's mode (nothing without the `native` feature).
     fn set_native(&mut self, mode: colibri_vm::NativeMode);
     /// What the native tier has done so far (all zero when there is none).

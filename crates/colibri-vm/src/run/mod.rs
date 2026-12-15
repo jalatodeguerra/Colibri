@@ -1404,7 +1404,8 @@ impl Machine {
         }
         // The one check of a frame's chunk and pc that calls make (`Running::set_trusted`).
         if start >= callee.verified_len {
-            return Err(self.unrunnable(fiber, caller, pc));
+            // Cold: a frame that cannot be run, or a call of a guarded function (`rtguard`).
+            return self.push_call_unverified(fiber, callee, new_base, ret, caller, pc, captures);
         }
         self.core.budget.left -= i64::from(steps);
         if self.core.budget.left < 0 || fiber.visible_depth() >= self.max_depth {
