@@ -50,10 +50,11 @@
 //! these prefixes ([`EXTENSION_PREFIXES`]) and names of lower-case words joined by dots, so an
 //! extension can neither shadow nor imitate a core entry:
 //!
-//! * `sync.handle.*`, `sync.atomic_cell.*`, `sync.atomic_array.*`, `sync.ring.*` and
-//!   `sync.buffer_slot.*` (row 7c): `SyncHandle`, `AtomicCell`, `AtomicArray`, the `Ring` header
-//!   and the `BufferSlot` audio cells, each a `repr(C)` struct of core with its own `offset_of!`
-//!   constants.
+//! * `sync.ring.*` and `sync.buffer_slot.*` (row 10): the `Ring` header and the `BufferSlot`
+//!   audio cells, each a `repr(C)` struct of core with its own `offset_of!` constants. (The
+//!   `sync.handle.*`, `sync.atomic_cell.*`, `sync.atomic_array.*` and `sync.kind.*` entries of
+//!   row 7c, the `Value::Sync` handle and its two payloads, are core entries: see
+//!   [`crate::sync`].)
 //! * `io.*` (row 7b): the `IoBlock`, its `abi` number and its `size`.
 //!
 //! Adding an entry changes the hash, as it must. Changing the meaning of an entry's number, or
@@ -81,6 +82,7 @@ use std::sync::OnceLock;
 use crate::buf::{BufObj, ElemKind};
 use crate::heap::ListObj;
 use crate::probe::{self, Scratch, ptr_at, read_at, tag_of};
+use crate::sync::{self, AtomicArray, AtomicCell, SyncHandle};
 use crate::value::{DynVal, Value, layout as contract};
 
 /// The version of the list's meaning and encoding (the value of `format.version`).
@@ -278,6 +280,7 @@ impl Layout {
         let (str_ptr, str_len, str_data) = measure_str(&heap)?;
         check_buf(&heap)?;
         check_dyn(&heap)?;
+        check_sync(&heap)?;
         check_guard_frozen(&heap)?;
 
         let mut l = Layout::new();
@@ -312,6 +315,7 @@ impl Layout {
         e("tag.some_obj", u64::from(heap.tag_some_obj));
         e("tag.dyn", u64::from(contract::TAG_DYN));
         e("tag.buf", u64::from(contract::TAG_BUF));
+        e("tag.sync", u64::from(contract::TAG_SYNC));
 
         e("rc.data", rc_data);
 
@@ -346,6 +350,18 @@ impl Layout {
 
         e("dyn.impl_id", contract::DYN_IMPL_ID as u64);
         e("dyn.val", contract::DYN_VAL as u64);
+
+        // The core `Value::Sync` handles and their payloads (row 7c, design 8.4).
+        e("sync.handle.kind", SyncHandle::KIND as u64);
+        e("sync.handle.payload", SyncHandle::PAYLOAD as u64);
+        e("sync.atomic_cell.bits", AtomicCell::BITS as u64);
+        e("sync.atomic_cell.size", AtomicCell::SIZE as u64);
+        e("sync.atomic_array.len", AtomicArray::LEN as u64);
+        e("sync.atomic_array.cells", AtomicArray::CELLS as u64);
+        e("sync.kind.bool", u64::from(sync::KIND_BOOL));
+        e("sync.kind.int", u64::from(sync::KIND_INT));
+        e("sync.kind.float", u64::from(sync::KIND_FLOAT));
+        e("sync.kind.params", u64::from(sync::KIND_PARAMS));
         Ok(l)
     }
 
@@ -501,7 +517,7 @@ fn inconsistent<T: TryInto<u64>>(what: &'static str, found: T, expected: u64) ->
 
 /// Every tag that the entries name is the one the contract declares, as built values show.
 fn check_tags() -> Result<(), LayoutError> {
-    let built: [(&'static str, Value, u8); 8] = [
+    let built: [(&'static str, Value, u8); 9] = [
         ("tag.u64", Value::U64(1), contract::TAG_U64),
         ("tag.ptr", Value::Ptr(1), contract::TAG_PTR),
         ("tag.f32", Value::F32(1.0), contract::TAG_F32),
@@ -523,6 +539,11 @@ fn check_tags() -> Result<(), LayoutError> {
                     .map_err(|_| LayoutError::Unsupported { what: "a buffer" })?,
             ),
             contract::TAG_BUF,
+        ),
+        (
+            "tag.sync",
+            Value::Sync(SyncHandle::params(AtomicArray::new(0))),
+            contract::TAG_SYNC,
         ),
     ];
     for (what, v, tag) in built {
@@ -566,6 +587,7 @@ fn check_rc_word_and_data(rc_data: u64) -> Result<(), LayoutError> {
         impl_id: 7,
         val: Value::Unit,
     });
+    let sync = SyncHandle::params(AtomicArray::new(0));
     // The distance of each object from the pointer in its value.
     let distance = |v: &Value, obj: *const u8| -> u64 {
         // SAFETY: every value here holds a thin `Rc` in the 8 bytes at `WORD`, which are
@@ -581,7 +603,7 @@ fn check_rc_word_and_data(rc_data: u64) -> Result<(), LayoutError> {
         };
         (std::ptr::from_ref(list.guard()).cast::<u8>() as usize).wrapping_sub(gw as usize) as u64
     };
-    let kinds: [(&'static str, u64); 6] = [
+    let kinds: [(&'static str, u64); 7] = [
         (
             "rc.data of a class object",
             distance(
@@ -612,6 +634,13 @@ fn check_rc_word_and_data(rc_data: u64) -> Result<(), LayoutError> {
             distance(
                 &Value::Dyn(Rc::clone(&dynv)),
                 Rc::as_ptr(&dynv).cast::<u8>(),
+            ),
+        ),
+        (
+            "rc.data of a sync handle",
+            distance(
+                &Value::Sync(Rc::clone(&sync)),
+                Rc::as_ptr(&sync).cast::<u8>(),
             ),
         ),
         ("rc.data of a guard", guard_word_distance),
@@ -781,6 +810,74 @@ fn check_dyn(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
             u64::from(contract::TAG_INT),
         ),
         ("dyn.val (payload)", word, 0x0102_0304_0506_0708),
+    ];
+    for (what, found, expected) in checks {
+        if found != expected {
+            return Err(LayoutError::Inconsistent {
+                what,
+                found,
+                expected,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A `Value::Sync` handle and its payloads read back through the offsets of the contract: the
+/// handle's `kind` and `payload`, then the cell's word, and the array's `len` and `cells`.
+fn check_sync(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
+    let unsupported = || LayoutError::Unsupported {
+        what: "a sync handle",
+    };
+    let cell = SyncHandle::atomic_with(sync::KIND_INT, &Value::Int(0x0102_0304_0506_0708))
+        .ok_or_else(unsupported)?;
+    let array = SyncHandle::params(AtomicArray::from_values(&[1.5, -2.0, 4.0]));
+    let (vc, va) = (
+        Value::Sync(Rc::clone(&cell)),
+        Value::Sync(Rc::clone(&array)),
+    );
+    // SAFETY: each value is a `Sync`: a thin `Rc` at `WORD`, whose object (a live `SyncHandle`) is
+    // `rc_data` bytes on, checked against `Rc::as_ptr` before anything is read from it. `kind` is
+    // a `u32` and `payload` a pointer at the offsets that `offset_of!` gives, both initialised.
+    // The payload of the cell is a live `AtomicCell` whose word is read at `BITS`; the payload of
+    // the array is a live `AtomicArray`, whose `len` and `cells` are read at their offsets, and
+    // `cells` names 3 initialised words, the third of which is read.
+    let (ckind, cbits, akind, alen, a2) = unsafe {
+        let handle = |v: &Value, rc: *const SyncHandle| -> Result<*const u8, LayoutError> {
+            let o = ptr_at(v, contract::WORD).wrapping_offset(heap.rc_data as isize);
+            if std::ptr::eq(o, rc.cast::<u8>()) {
+                Ok(o)
+            } else {
+                Err(unsupported())
+            }
+        };
+        let oc = handle(&vc, Rc::as_ptr(&cell))?;
+        let oa = handle(&va, Rc::as_ptr(&array))?;
+        let cp = read_at::<*const u8>(oc, SyncHandle::PAYLOAD as i32);
+        let ap = read_at::<*const u8>(oa, SyncHandle::PAYLOAD as i32);
+        let cells = read_at::<*const u64>(ap, AtomicArray::CELLS as i32);
+        (
+            read_at::<u32>(oc, SyncHandle::KIND as i32),
+            read_at::<u64>(cp, AtomicCell::BITS as i32),
+            read_at::<u32>(oa, SyncHandle::KIND as i32),
+            read_at::<u64>(ap, AtomicArray::LEN as i32),
+            read_at::<u64>(cells.cast::<u8>(), 16),
+        )
+    };
+    let checks: [(&'static str, u64, u64); 5] = [
+        (
+            "sync.handle.kind (cell)",
+            u64::from(ckind),
+            u64::from(sync::KIND_INT),
+        ),
+        ("sync.atomic_cell.bits", cbits, 0x0102_0304_0506_0708),
+        (
+            "sync.handle.kind (array)",
+            u64::from(akind),
+            u64::from(sync::KIND_PARAMS),
+        ),
+        ("sync.atomic_array.len", alen, 3),
+        ("sync.atomic_array.cells (element 2)", a2, 4.0f64.to_bits()),
     ];
     for (what, found, expected) in checks {
         if found != expected {
@@ -1006,14 +1103,14 @@ mod tests {
     ///
     /// It may change, and only on purpose: when a number of the contract changes (a field
     /// moves, a `repr(C)` type grows, a tag is renumbered, the standard library lays out `Rc`
-    /// differently) or an entry is added (rows 7b and 7c add theirs to a clone, not to this list;
-    /// a new core entry is a change of the contract). Then compiled code built before is refused,
+    /// differently) or an entry is added (row 7b adds its own to a clone, not to this list;
+    /// a new core entry, such as row 7c's `sync.*` ones, is a change of the contract). Then compiled code built before is refused,
     /// which is the point. Update `GOLDEN`, and `GOLDEN_ENTRIES`, in the same commit as the change,
     /// and say why in its message. It does not depend on the platform or the compiler version: a
     /// change of this number between two machines is a layout that differs. (The value below was
     /// also computed from the failure message's list by an FNV-1a written apart from this code.)
-    const GOLDEN: u64 = 0x7b49_871d_0788_aa2a;
-    const GOLDEN_ENTRIES: usize = 58;
+    const GOLDEN: u64 = 0x6a80_c21f_2bcc_cbb1;
+    const GOLDEN_ENTRIES: usize = 69;
 
     #[test]
     fn the_hash_of_the_running_layout_is_the_pinned_one() {
@@ -1156,12 +1253,19 @@ mod tests {
         let mut names: Vec<&str> = l.entries().iter().map(|e| e.name.as_str()).collect();
         assert!(names.iter().all(|n| well_formed(n)), "{names:?}");
         assert_eq!(names[0], "format.version");
-        // None of them is an extension's.
-        assert!(
-            names
-                .iter()
-                .all(|n| !EXTENSION_PREFIXES.contains(&n.split('.').next().unwrap()))
-        );
+        // None of them is an extension's (`io.*`), and the only `sync.*` entries are row 7c's
+        // handle and payloads: the ring and the buffer slot of row 10 are pushed.
+        assert!(names.iter().all(|n| !n.starts_with("io.")));
+        assert!(names.iter().filter(|n| n.starts_with("sync.")).all(|n| {
+            [
+                "sync.handle.",
+                "sync.atomic_cell.",
+                "sync.atomic_array.",
+                "sync.kind.",
+            ]
+            .iter()
+            .any(|p| n.starts_with(p))
+        }));
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), l.entries().len());
@@ -1222,7 +1326,11 @@ mod tests {
         let mut l = running().clone();
         assert_eq!(l.push("io.abi", 1), Ok(()));
         assert_eq!(l.push("sync.ring.head", 16), Ok(()));
-        assert_eq!(l.push("sync.atomic_cell.bits", 0), Ok(()));
+        // A core entry of the `sync.` family cannot be pushed again, whatever its number.
+        assert_eq!(
+            l.push("sync.atomic_cell.bits", 0),
+            Err(LayoutError::Duplicate("sync.atomic_cell.bits".into()))
+        );
         for bad in [
             "rc.data",
             "rc.strong",

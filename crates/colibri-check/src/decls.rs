@@ -38,6 +38,8 @@ const PRELUDE_CLASSES: &[&str] = &[
     "Buffer",
     "Slice",
     "SliceMut",
+    "Atomic",
+    "ParamValues",
 ];
 
 /// The prelude classes of thread tasks.

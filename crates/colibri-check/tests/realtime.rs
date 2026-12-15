@@ -401,6 +401,44 @@ fn growing_cloning_and_allocating_calls_are_refused() {
     );
 }
 
+/// `Atomic[T]` and `ParamValues` (design 8.4): every method is a plain instruction, the handle
+/// may sit in a field of the processor's graph, and making one allocates.
+#[test]
+fn atomic_and_param_values_methods_are_accepted_and_construction_is_refused() {
+    let f = accepted(
+        "class Hold { a: Atomic[int], p: ParamValues, g: Atomic[float], b: Atomic[bool] }\n\
+         @realtime\nfn f(h: Hold, a: Atomic[int], x: Atomic[float], b: Atomic[bool], p: ParamValues) -> float {\n\
+         \x20   a.store(1)\n    let n = a.fetch_add(2) + a.swap(3) + a.load() + h.a.load()\n\
+         \x20   let done = b.compare_exchange(false, true) && a.compare_exchange(3, 4)\n\
+         \x20   b.store(done)\n    x.store(0.5)\n    p.set(0, x.swap(1.5))\n\
+         \x20   return p.get(0) + x.load() + float(p.len() + n)\n}\nfn main() {}\n",
+    );
+    assert!(f.forms.contains(&Form::Sync), "{:?}", f.forms);
+    refused(
+        "@realtime\nfn f() -> int {\n    let a = Atomic[int](0)\n    return a.load()\n}\nfn main() {}\n",
+        &[Kind::SyncNew],
+    );
+    refused(
+        "@realtime\nfn f() -> int {\n    let p = ParamValues(4)\n    return p.len()\n}\nfn main() {}\n",
+        &[Kind::SyncNew],
+    );
+    // Not held by a `const`: the const table copies, and a copy would not be shared.
+    refused(
+        "const K = Atomic[int](0)\n@realtime\nfn f() -> int => K.load()\nfn main() {}\n",
+        &[Kind::ModuleState],
+    );
+}
+
+#[test]
+fn the_sync_form_is_a_first_compiler_form() {
+    let src = "@realtime\nfn f(a: Atomic[int]) -> int => a.load()\nfn main() {}\n";
+    assert!(
+        check_with(src, &HostEnv::new(), Some(Since::M1))
+            .errors
+            .is_empty()
+    );
+}
+
 // ---- calls ----
 
 #[test]

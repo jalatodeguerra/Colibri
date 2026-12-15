@@ -1323,6 +1323,28 @@ pub enum Builtin {
     BufAddFrom,
     /// `b.scale_from(src, k)`: `b[i] = src[i] * k`, floating-point buffers.
     BufScaleFrom,
+    // ---- Atomic[T] and ParamValues (real-time design 8.4) ----
+    /// `Atomic[T](v)`: a new cell holding `v`. The second argument is the kind, an `int`
+    /// literal: `colibri_core::sync::KIND_BOOL`, `KIND_INT` or `KIND_FLOAT`.
+    AtomicNew,
+    /// `a.load()`: acquire.
+    AtomicLoad,
+    /// `a.store(v)`: release.
+    AtomicStore,
+    /// `a.swap(v)`: returns the old value.
+    AtomicSwap,
+    /// `a.fetch_add(d)` of an `Atomic[int]`: returns the old value, wraps on overflow.
+    AtomicFetchAdd,
+    /// `a.compare_exchange(expected, new)` of an `Atomic[int]` or `Atomic[bool]`: whether it swapped.
+    AtomicCompareExchange,
+    /// `ParamValues(n)`: `n` parameters, all `0.0`.
+    ParamsNew,
+    /// `p.get(id)`.
+    ParamsGet,
+    /// `p.set(id, v)`.
+    ParamsSet,
+    /// `p.len()`.
+    ParamsLen,
     // ---- ranges and iterators ----
     RangeContains,
     RangeLen,

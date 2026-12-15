@@ -1335,6 +1335,10 @@ impl Machine {
                     sync!();
                     tri!(self.op_buf(fiber, &chunk, base, pc, kind, [x, b, i]));
                 }
+                Op::Sync { kind, x, h, a } => {
+                    sync!();
+                    tri!(self.op_sync(fiber, &chunk, base, pc, kind, [x, h, a]));
+                }
                 Op::Site { .. } => internal!("an operand word was executed"),
                 Op::Trap => internal!("the code ran past its end"),
                 Op::Unsupported { site } => {

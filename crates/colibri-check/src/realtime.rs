@@ -25,8 +25,8 @@ use colibri_syntax::{Diagnostic, SourceMap, Span};
 
 use crate::hir::*;
 use crate::types::{
-    BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, SLICE_MUT_TYPE, SLICE_TYPE, Ty, TypeId,
-    is_buffer_family, is_slice_type,
+    ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE,
+    SLICE_MUT_TYPE, SLICE_TYPE, Ty, TypeId, is_buffer_family, is_slice_type,
 };
 
 /// A milestone of the design (section 11): the compiler that lowers a form exists from that
@@ -76,6 +76,9 @@ pub enum Form {
     ListAccess,
     /// `Buffer`, `Slice` and `SliceMut`: index, `len` and the bulk operations.
     Buffers,
+    /// `Atomic[T]` (`load`, `store`, `swap`, `fetch_add`, `compare_exchange`) and `ParamValues`
+    /// (`get`, `set`, `len`): the handles of design 8.4, never their construction.
+    Sync,
     /// `let` bindings and reassignment of locals of a reference type.
     RefLocals,
     /// `f32` and the narrow integer types as values, locals and arithmetic.
@@ -108,12 +111,13 @@ pub enum Form {
 
 impl Form {
     /// Every form, in the order of the enum.
-    pub const ALL: [Form; 19] = [
+    pub const ALL: [Form; 20] = [
         Form::Scalars,
         Form::ForRange,
         Form::ForList,
         Form::ListAccess,
         Form::Buffers,
+        Form::Sync,
         Form::RefLocals,
         Form::NarrowNum,
         Form::Coercions,
@@ -137,6 +141,7 @@ impl Form {
             | Form::ForRange
             | Form::ListAccess
             | Form::Buffers
+            | Form::Sync
             | Form::RefLocals
             | Form::Coercions
             | Form::ClassFields
@@ -161,6 +166,7 @@ impl Form {
             Form::ForList => "for over a list of scalars",
             Form::ListAccess => "list element, len",
             Form::Buffers => "Buffer, Slice, SliceMut",
+            Form::Sync => "Atomic, ParamValues",
             Form::RefLocals => "locals of a reference type",
             Form::NarrowNum => "f32 and narrow integers",
             Form::Coercions => "f32 to float, buffer to view",
@@ -223,6 +229,8 @@ pub enum Kind {
     Clone,
     /// `Buffer[T](n)`.
     BufferNew,
+    /// `Atomic[T](v)` and `ParamValues(n)`: they allocate the shared cell.
+    SyncNew,
     /// `Channel`, `Mutex`, `Shared`, `task.run`, `go`, `wait*`, `join`, `recv`, `send`.
     Blocking,
     /// A write of a reference to a class field or a container element.
@@ -279,6 +287,7 @@ impl Kind {
             Kind::Collection => "collection",
             Kind::Clone => "clone",
             Kind::BufferNew => "buffer_new",
+            Kind::SyncNew => "sync_new",
             Kind::Blocking => "blocking",
             Kind::RefWrite => "ref_write",
             Kind::Pattern => "pattern",
@@ -301,7 +310,7 @@ impl Kind {
     }
 
     /// Every kind, in the order of the enum.
-    pub const ALL: [Kind; 32] = [
+    pub const ALL: [Kind; 33] = [
         Kind::NotYet,
         Kind::StringBuilding,
         Kind::ObjectNew,
@@ -321,6 +330,7 @@ impl Kind {
         Kind::Collection,
         Kind::Clone,
         Kind::BufferNew,
+        Kind::SyncNew,
         Kind::Blocking,
         Kind::RefWrite,
         Kind::Pattern,
@@ -384,6 +394,9 @@ impl Kind {
             }
             Kind::Clone => "a clone allocates; copy into a buffer that exists (`copy_from`)",
             Kind::BufferNew => "allocate buffers at `activate` and pass them in",
+            Kind::SyncNew => {
+                "make the `Atomic` or the `ParamValues` at `activate` (the host's `Link` hands them out) and keep it in a field"
+            }
             Kind::Blocking => {
                 "use `Atomic`, `Ring` and the buffer swap to talk to the main thread; never wait"
             }
@@ -923,6 +936,11 @@ fn held(program: &Program, ty: &Ty, at: Held) -> Result<Vec<TypeId>, NotHeld> {
                     Held::Graph => Ok(vec![]),
                     Held::Const => Err(NotHeld::new(Kind::BufferNew, format!("the buffer {}", shown()))),
                 },
+                // A handle on shared state: a leaf of the graph (design 8.3, leaf rule (c)).
+                TypeDefKind::Class { .. } if is_sync_type(*id) => match at {
+                    Held::Graph => Ok(vec![]),
+                    Held::Const => Err(NotHeld::new(Kind::SyncNew, format!("the handle {}", shown()))),
+                },
                 TypeDefKind::Class { .. } if !is_object_class(program, *id) => Err(NotHeld::new(
                     Kind::Unlisted,
                     format!("the built-in type {}", shown()),
@@ -1036,6 +1054,12 @@ fn reach(
 fn is_user_type(program: &Program, id: TypeId) -> bool {
     id.0 >= FIRST_USER_TYPE + program.host_types
         || matches!(id, BUFFER_TYPE | SLICE_TYPE | SLICE_MUT_TYPE)
+        || is_sync_type(id)
+}
+
+/// Whether `id` is `Atomic` or `ParamValues`: the core `Value::Sync` handles.
+fn is_sync_type(id: TypeId) -> bool {
+    matches!(id, ATOMIC_TYPE | PARAM_VALUES_TYPE)
 }
 
 /// Whether a value of `id` is a class object of Colibri code (`Value::Obj`): the only payload
@@ -1276,7 +1300,9 @@ impl<'a> Walker<'a> {
                     TypeDefKind::Interface { .. } => Fine,
                     TypeDefKind::HostClass => Fine,
                     TypeDefKind::Class { .. } => {
-                        if matches!(*id, BUFFER_TYPE | SLICE_TYPE | SLICE_MUT_TYPE) {
+                        if matches!(*id, BUFFER_TYPE | SLICE_TYPE | SLICE_MUT_TYPE)
+                            || is_sync_type(*id)
+                        {
                             Fine
                         } else if !args.is_empty() || !def.params.is_empty() {
                             Refused(
@@ -2223,7 +2249,9 @@ impl<'a> Walker<'a> {
         let handle =
             |t: &Ty| matches!(t, Ty::Adt(id, _) if self.prog.types[id.0 as usize].is_host_class());
         for p in &sig.params {
-            let ok = scalar(p) || handle(p) || matches!(p, Ty::Adt(id, _) if is_buffer_family(*id));
+            let ok = scalar(p)
+                || handle(p)
+                || matches!(p, Ty::Adt(id, _) if is_buffer_family(*id) || is_sync_type(*id));
             if !ok {
                 return Some(format!("takes a `{}`", self.render(p)));
             }
@@ -2393,6 +2421,13 @@ impl<'a> Walker<'a> {
             BufLen | BufFill | BufCopyFrom | BufScale | BufAddFrom | BufScaleFrom => {
                 self.allow(Form::Buffers, span)
             }
+            AtomicLoad | AtomicStore | AtomicSwap | AtomicFetchAdd | AtomicCompareExchange
+            | ParamsGet | ParamsSet | ParamsLen => self.allow(Form::Sync, span),
+            AtomicNew | ParamsNew => self.refuse(
+                Kind::SyncNew,
+                span,
+                "creating an `Atomic` or a `ParamValues` allocates and is refused".to_string(),
+            ),
             BufNew => self.refuse(
                 Kind::BufferNew,
                 span,

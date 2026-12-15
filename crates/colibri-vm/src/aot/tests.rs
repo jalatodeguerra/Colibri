@@ -3109,6 +3109,11 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         "panic_with_a_literal_not_taken",
         "assert_with_a_literal_message",
         "f32_widens_to_float",
+        // 7c part 2: `Atomic` and `ParamValues` (the interpreter runs them; `Op::Sync` is not lowered).
+        "atomic_load_store_swap",
+        "atomic_fetch_add_compare_exchange",
+        "param_values_get_set_len",
+        "sync_handles_in_a_field",
     ];
     let mut want = m1_rows();
     want.sort();

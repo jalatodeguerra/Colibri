@@ -182,7 +182,7 @@ fn the_prelude_class_has_its_own_id_after_the_iterator_adapters() {
     assert_eq!(p.types[BUFFER_TYPE.0 as usize].name, "Buffer");
     assert_eq!(p.types[BUFFER_TYPE.0 as usize].params.len(), 1);
     // `Slice` and `SliceMut` follow it (the lent views, see tests/slice.rs).
-    assert_eq!(BUFFER_TYPE.0 + 3, colibri_check::types::FIRST_USER_TYPE);
+    assert_eq!(BUFFER_TYPE.0 + 5, colibri_check::types::FIRST_USER_TYPE);
 }
 
 // ---- the constructor ----

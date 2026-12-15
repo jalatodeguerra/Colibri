@@ -45,6 +45,10 @@ pub enum TypeDesc {
     Slice(Box<TypeDesc>),
     /// `SliceMut[T]`: writable numeric memory lent for one call, [`crate::NumBuffer::slice_mut`].
     SliceMut(Box<TypeDesc>),
+    /// `Atomic[T]`, `T` being `bool`, `int` or `float`: [`crate::Atomic`] on the Rust side.
+    Atomic(Box<TypeDesc>),
+    /// `ParamValues`: [`crate::ParamValues`] on the Rust side.
+    ParamValues,
     /// `Channel[T]`: a queue between tasks and coroutines (a return type only: the host makes it
     /// and hands it to the script, see [`crate::StrChannel`]).
     Channel(Box<TypeDesc>),
@@ -99,6 +103,8 @@ impl fmt::Display for TypeDesc {
             TypeDesc::Buffer(t) => write!(f, "Buffer[{t}]"),
             TypeDesc::Slice(t) => write!(f, "Slice[{t}]"),
             TypeDesc::SliceMut(t) => write!(f, "SliceMut[{t}]"),
+            TypeDesc::Atomic(t) => write!(f, "Atomic[{t}]"),
+            TypeDesc::ParamValues => f.write_str("ParamValues"),
             TypeDesc::Channel(t) => write!(f, "Channel[{t}]"),
             TypeDesc::Result(t) => write!(f, "Result[{t}]"),
             TypeDesc::Tuple(items) => write!(f, "({})", list(items)),
@@ -219,6 +225,15 @@ impl TypeDesc {
                 }
                 _ => return None,
             },
+            Ty::Adt(colibri_check::types::ATOMIC_TYPE, args) => match args.as_slice() {
+                [t @ (Ty::Bool | Ty::Float | Ty::Int(IntTy::I64))] => {
+                    TypeDesc::Atomic(Box::new(of(t)?))
+                }
+                _ => return None,
+            },
+            Ty::Adt(colibri_check::types::PARAM_VALUES_TYPE, args) if args.is_empty() => {
+                TypeDesc::ParamValues
+            }
             Ty::Adt(colibri_check::types::CHANNEL_TYPE, args) => match args.as_slice() {
                 [t] => TypeDesc::Channel(Box::new(of(t)?)),
                 _ => return None,
@@ -284,7 +299,16 @@ impl SigDesc {
             )
         };
         for p in &self.params {
-            if !(number(p) || matches!(p, T::Buffer(_) | T::Slice(_) | T::SliceMut(_) | T::Host(_)))
+            if !(number(p)
+                || matches!(
+                    p,
+                    T::Buffer(_)
+                        | T::Slice(_)
+                        | T::SliceMut(_)
+                        | T::Host(_)
+                        | T::Atomic(_)
+                        | T::ParamValues
+                ))
             {
                 return Some(format!("takes a `{p}`"));
             }

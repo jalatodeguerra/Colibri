@@ -149,6 +149,10 @@ pub fn runtime_key(v: &Value) -> Option<TypeKey> {
         Value::Host(r) => TypeKey::Adt(r.ty),
         Value::Range(_) => TypeKey::Range,
         Value::Buf(_) => TypeKey::Adt(colibri_check::types::BUFFER_TYPE),
+        Value::Sync(h) if h.kind() == crate::sync::KIND_PARAMS => {
+            TypeKey::Adt(colibri_check::types::PARAM_VALUES_TYPE)
+        }
+        Value::Sync(_) => TypeKey::Adt(colibri_check::types::ATOMIC_TYPE),
         Value::Weak(_)
         | Value::Dyn(_)
         | Value::Fn(..)

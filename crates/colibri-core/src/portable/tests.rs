@@ -349,6 +349,7 @@ impl Dumper {
                     _ => self.out.push_str("weak-none"),
                 }
             }
+            Value::Sync(h) => write!(self.out, "sync@{}", h.describe()).unwrap(),
             Value::Host(_) | Value::Iter(_) => self.out.push_str("<opaque>"),
         }
     }

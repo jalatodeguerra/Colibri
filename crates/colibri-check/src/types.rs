@@ -106,6 +106,8 @@ pub fn prelude_class_maker(id: TypeId) -> Option<&'static str> {
         BYTES_BUILDER_TYPE => Some("`BytesBuilder()`"),
         BUFFER_TYPE => Some("`Buffer[T](n)`"),
         SLICE_TYPE | SLICE_MUT_TYPE => Some("a `Buffer[T]` passed where a slice is expected"),
+        ATOMIC_TYPE => Some("`Atomic[T](value)`"),
+        PARAM_VALUES_TYPE => Some("`ParamValues(n)`"),
         _ => None,
     }
 }
@@ -146,8 +148,28 @@ pub fn buffer_elem_code(elem: &Ty) -> Option<u8> {
     }
 }
 
+/// The built-in `Atomic[T]` (real-time design 8.4): a handle on one atomic cell that threads
+/// share, `T` one of `bool`, `int` and `float`. A reference type (the handle is shared by `clone`
+/// and by `=`), declared in the prelude like `Buffer`.
+pub const ATOMIC_TYPE: TypeId = TypeId(38);
+
+/// The built-in `ParamValues` (real-time design 8.4): the table of parameter values, a handle on
+/// an array of atomic floats that threads share.
+pub const PARAM_VALUES_TYPE: TypeId = TypeId(39);
+
+/// The number that stands for the element type `elem` of an `Atomic` (the `KIND_*` of
+/// `colibri_core::sync`: 1 `bool`, 2 `int`, 3 `float`), if an atomic can hold it.
+pub fn atomic_kind_code(elem: &Ty) -> Option<u8> {
+    match elem {
+        Ty::Bool => Some(1),
+        Ty::Int(IntTy::I64) => Some(2),
+        Ty::Float => Some(3),
+        _ => None,
+    }
+}
+
 /// The first id a user-defined type can have.
-pub const FIRST_USER_TYPE: u32 = 38;
+pub const FIRST_USER_TYPE: u32 = 40;
 /// The index of `ok` in the prelude `Result`.
 pub const VARIANT_OK: u32 = 0;
 /// The index of `err` in the prelude `Result`.

@@ -17,7 +17,7 @@ use colibri_core::prelude::*;
 use colibri_core::value::Value;
 use colibri_syntax::Span;
 
-use crate::bytecode::{AnchorKind, BufKind, Chunk, Op, PlaceSite, Site};
+use crate::bytecode::{AnchorKind, BufKind, Chunk, Op, PlaceSite, Site, SyncKind};
 use crate::fiber::{VmFiber, is_scalar_value};
 use crate::heap::project;
 use crate::machine::Machine;
@@ -428,6 +428,56 @@ impl Machine {
             return Err(self.buf_panic(fiber, span, &buf, e));
         }
         Ok(())
+    }
+
+    /// The methods of an `Atomic[T]` and a `ParamValues` (`Op::Sync`): out of the interpreter loop,
+    /// like `op_buf`. `regs` are the instruction's `x`, `h` and `a`; a second argument is in `a + 1`.
+    #[inline(never)]
+    pub(crate) fn op_sync(
+        &mut self,
+        fiber: &mut VmFiber,
+        chunk: &Chunk,
+        base: usize,
+        pc: usize,
+        kind: SyncKind,
+        regs: [u16; 3],
+    ) -> Result<(), Ctl> {
+        use colibri_core::sync::SyncError;
+        let span = chunk.spans[pc - 1];
+        let [x, h, a] = regs.map(|reg| base + usize::from(reg));
+        let Value::Sync(handle) = &fiber.regs[h] else {
+            return Err(self.internal(fiber, span, "an atomic instruction on a non-handle"));
+        };
+        let regs = &fiber.regs;
+        let done: Result<Option<Value>, SyncError> = match kind {
+            SyncKind::Load => handle.load().map(Some),
+            SyncKind::Store => handle.store(&regs[a]).map(|()| None),
+            SyncKind::Swap => handle.swap(&regs[a]).map(Some),
+            SyncKind::FetchAdd => match regs[a] {
+                Value::Int(d) => handle.fetch_add(d).map(|old| Some(Value::Int(old))),
+                _ => Err(SyncError::IllTyped),
+            },
+            SyncKind::CompareExchange => handle
+                .compare_exchange(&regs[a], &regs[a + 1])
+                .map(|swapped| Some(Value::Bool(swapped))),
+            SyncKind::ParamGet => match regs[a] {
+                Value::Int(id) => handle.param_get(id).map(|v| Some(Value::Float(v))),
+                _ => Err(SyncError::IllTyped),
+            },
+            SyncKind::ParamSet => match (&regs[a], &regs[a + 1]) {
+                (Value::Int(id), Value::Float(v)) => handle.param_set(*id, *v).map(|()| None),
+                _ => Err(SyncError::IllTyped),
+            },
+            SyncKind::ParamLen => handle.param_len().map(|n| Some(Value::Int(n as i64))),
+        };
+        match done {
+            Ok(Some(v)) => {
+                Self::put_reg(fiber, x, v);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => Err(self.sync_panic(fiber, span, e)),
+        }
     }
 
     /// `xs[i]` and `m[k]` with an empty path: the instructions of the commonest places, which

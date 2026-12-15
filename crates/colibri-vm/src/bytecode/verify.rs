@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use super::{BufKind, Chunk, Op, PAD, Reg};
+use super::{BufKind, Chunk, Op, PAD, Reg, SyncKind};
 
 impl Op {
     /// One past the highest register that the dispatch loop reads or writes without a bounds
@@ -71,6 +71,19 @@ impl Op {
                 ..
             } => end!(x, b),
             Op::Buf { x, b, i, .. } => end!(x, b, i),
+            Op::Sync {
+                kind: SyncKind::Load | SyncKind::ParamLen,
+                x,
+                h,
+                ..
+            } => end!(x, h),
+            Op::Sync {
+                kind: SyncKind::CompareExchange | SyncKind::ParamSet,
+                x,
+                h,
+                a,
+            } => end!(x, h, a.saturating_add(1)),
+            Op::Sync { x, h, a, .. } => end!(x, h, a),
             Op::Math { d, a, b, .. } => end!(d, a, b),
             Op::AddFieldF { d, l, b, .. }
             | Op::SubFieldF { d, l, b, .. }

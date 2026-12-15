@@ -1,0 +1,109 @@
+//! `Atomic[T]` and `ParamValues` (real-time design 8.4): the constructors and the built-in
+//! methods, for the paths that go through [`Builtin`]. The Vm's `Op::Sync` calls the same
+//! [`SyncHandle`] methods and reports a failure through [`SyncOps::sync_panic`], so every path
+//! says the same thing.
+
+use colibri_check::hir::Builtin;
+use colibri_syntax::Span;
+
+use crate::builtin::bytes_steps;
+use crate::ctl::{Ctl, Eval};
+use crate::engine::Engine;
+use crate::prelude::*;
+use crate::sync::{AtomicArray, SyncError, SyncHandle};
+use crate::value::Value;
+
+/// The most parameters a `ParamValues(n)` made by a script has.
+pub const MAX_PARAMS: usize = 1 << 20;
+
+fn message(e: SyncError) -> String {
+    match e {
+        SyncError::Bounds(b) => format!(
+            "parameter {} out of bounds for ParamValues of length {}",
+            b.index, b.len
+        ),
+        SyncError::IllTyped => "an ill-typed operation on an `Atomic` or `ParamValues`".to_string(),
+    }
+}
+
+#[doc(hidden)]
+pub trait SyncOps: Engine {
+    /// The panic (or internal error, for a program the checker should have refused) for `e`.
+    fn sync_panic(&self, fiber: &mut Self::Fiber, span: Span, e: SyncError) -> Ctl {
+        let text = message(e);
+        match e {
+            SyncError::IllTyped => self.internal(fiber, span, &text),
+            SyncError::Bounds(_) => self.panic(fiber, span, text),
+        }
+    }
+
+    /// An `Atomic` or `ParamValues` built-in: `args[0]` is the receiver (the initial value or
+    /// the length, for the constructors).
+    fn sync_op(
+        &mut self,
+        fiber: &mut Self::Fiber,
+        op: Builtin,
+        args: &[Value],
+        span: Span,
+    ) -> Eval {
+        match op {
+            Builtin::AtomicNew => {
+                let (Some(init), Some(Value::Int(kind))) = (args.first(), args.get(1)) else {
+                    return Err(self.internal(fiber, span, "ill-typed `Atomic` constructor"));
+                };
+                let made = u32::try_from(*kind)
+                    .ok()
+                    .and_then(|k| SyncHandle::atomic_with(k, init));
+                return match made {
+                    Some(h) => Ok(Value::Sync(h)),
+                    None => Err(self.internal(fiber, span, "ill-typed `Atomic` constructor")),
+                };
+            }
+            Builtin::ParamsNew => {
+                let Some(Value::Int(n)) = args.first() else {
+                    return Err(self.internal(fiber, span, "ill-typed `ParamValues` constructor"));
+                };
+                if *n < 0 {
+                    return Err(self.panic(
+                        fiber,
+                        span,
+                        format!("`ParamValues` needs a length that is not negative, found {n}"),
+                    ));
+                }
+                let Some(len) = usize::try_from(*n).ok().filter(|&n| n <= MAX_PARAMS) else {
+                    return Err(self.panic(
+                        fiber,
+                        span,
+                        format!("a `ParamValues` of {n} parameters is too many (the most is {MAX_PARAMS})"),
+                    ));
+                };
+                let bytes = len * 8;
+                self.charge_bulk(fiber, span, bytes_steps(bytes), op, bytes)?;
+                self.mem_reserve(fiber, span, bytes)?;
+                return Ok(Value::Sync(SyncHandle::params(AtomicArray::new(len))));
+            }
+            _ => {}
+        }
+        let Some(Value::Sync(h)) = args.first() else {
+            return Err(self.internal(fiber, span, "an `Atomic` method on a non-handle"));
+        };
+        let done = match (op, args.get(1), args.get(2)) {
+            (Builtin::AtomicLoad, _, _) => h.load(),
+            (Builtin::AtomicStore, Some(v), _) => h.store(v).map(|()| Value::Unit),
+            (Builtin::AtomicSwap, Some(v), _) => h.swap(v),
+            (Builtin::AtomicFetchAdd, Some(Value::Int(d)), _) => h.fetch_add(*d).map(Value::Int),
+            (Builtin::AtomicCompareExchange, Some(e), Some(n)) => {
+                h.compare_exchange(e, n).map(Value::Bool)
+            }
+            (Builtin::ParamsGet, Some(Value::Int(i)), _) => h.param_get(*i).map(Value::Float),
+            (Builtin::ParamsSet, Some(Value::Int(i)), Some(Value::Float(v))) => {
+                h.param_set(*i, *v).map(|()| Value::Unit)
+            }
+            (Builtin::ParamsLen, _, _) => h.param_len().map(|n| Value::Int(n as i64)),
+            _ => Err(SyncError::IllTyped),
+        };
+        done.map_err(|e| self.sync_panic(fiber, span, e))
+    }
+}
+
+impl<E: Engine> SyncOps for E {}

@@ -296,6 +296,8 @@ fn equal(
         (Value::Obj(x), Value::Obj(y)) => Rc::ptr_eq(x, y),
         // So is a buffer: two are equal when they are one buffer, whatever they hold.
         (Value::Buf(x), Value::Buf(y)) => Rc::ptr_eq(x, y),
+        // A handle is equal to every handle on the same cell.
+        (Value::Sync(x), Value::Sync(y)) => x.same_payload(y),
         (Value::Host(x), Value::Host(y)) => x.index == y.index && x.generation == y.generation,
         (Value::Weak(x), Value::Weak(y)) => Weak::ptr_eq(x, y),
         _ => same_range(a, b),
@@ -414,6 +416,7 @@ pub(crate) fn values_identical(a: &Value, b: &Value) -> bool {
         (Value::Set(x), Value::Set(y)) => Rc::ptr_eq(x, y),
         (Value::Obj(x), Value::Obj(y)) => Rc::ptr_eq(x, y),
         (Value::Buf(x), Value::Buf(y)) => Rc::ptr_eq(x, y),
+        (Value::Sync(x), Value::Sync(y)) => x.same_payload(y),
         (Value::Host(x), Value::Host(y)) => x.index == y.index && x.generation == y.generation,
         _ => false,
     }
