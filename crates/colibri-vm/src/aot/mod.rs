@@ -60,8 +60,8 @@
 //! and acquire-release of `colibri_core::sync`. `fetch_add` wraps; a float is a bit cast;
 //! `Atomic[bool].compare_exchange` is the interpreter's retry loop. Compiled code never reads a
 //! handle's `kind` word (the checker typed every access): the activate-time walk compares it with
-//! [`sync_handle_kind`] of the field's type (row 12). Thread-sanitizer hooks for these accesses
-//! are row 14.
+//! [`sync_handle_kind`] of the field's type (row 12). In hook mode (below) those atomic accesses
+//! are the one kind of access that gets no hook.
 //!
 //! The hand-over of the object graph is [`crate::activate`] (row 12, part 1: the ownership walk,
 //! the private frozen copies, the guard words). It is outside this module and needs no Cranelift,
@@ -71,6 +71,32 @@
 //! `tests_activate` is its suite (it runs compiled code), and the embedding door is
 //! `colibri_runtime::Vm::activate` (and `activate_object`, from the record, for a runner that has
 //! no compiler), in every build.
+//!
+//! **Hook mode** (row 14, design 7.6; [`Options::tsan`]). ThreadSanitizer cannot see machine code
+//! it did not instrument, so a plain run of compiled code proves nothing about races with the Vm
+//! thread. With the option on, every function calls `__tsan_func_entry` (with its return address)
+//! first and `__tsan_func_exit` before every return (a fault's common return included), and
+//! every load and store of heap memory is preceded by `__tsan_read<N>` or `__tsan_write<N>`
+//! (N = 1, 2, 4, 8, and 16 for the vectorized loops' 128-bit accesses) on its address: class
+//! fields and field blocks, the `Value` payloads that fields and list elements hold (**reads
+//! too**: the spike hooked stores and pointer loads only and a race where the Vm writes what
+//! compiled code reads went unreported), list headers, the guard words, buffer headers and
+//! elements, and the immutable words of a sync handle. Not hooked: the `IoBlock` and the tables it
+//! points at (the audio thread's own scratch, and the hooks are reached through the table), and
+//! the atomic cells of `Atomic` and `ParamValues` (a plain hook before an atomic access would be
+//! reported against the Vm side's atomic access of the same word, which the design shares on
+//! purpose, 7.4.9; the sync accesses the Vm makes are atomics TSan sees, so a non-atomic access of
+//! a cell by the Vm is still reported). The hooks are reached through the extra table slots
+//! `colibri_rt_abi::slot::TSAN_*`, never a symbol, so the object still has no undefined symbol and
+//! the same gate runs on it; a production table has them null and a production object has no call
+//! through them (with the option off the machine code is byte for byte what it was before the
+//! option existed: 1389 of the 1392 objects of the corpus hash equal across the change, and the
+//! other three embed the address of a test-only probe). The recorded program hash of a hook-mode
+//! object is masked ([`Options::bind_program_hash`]), so it cannot be mistaken for a production
+//! one, and the stack bound counts a run-time function below every frame. `tests_tsan` checks the
+//! hooks with a recording table (the exact sequence of each form, entry and exit on every path,
+//! none on the block); `tests_tsan_run` (a build with `-Z sanitizer=thread` only) runs the
+//! two-thread stress test and the three positive controls.
 //!
 //! **Module values** (row 12, part 2; design 6.2 and 7.3). A `const` whose initialiser is a
 //! literal constant expression ([`fold`]: literals, `-`, `!`, `&&`, `||`, the arithmetic and
