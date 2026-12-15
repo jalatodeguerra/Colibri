@@ -34,6 +34,12 @@ fn minmax(out: SliceMut[float], a: Slice[float], lo: float) {
 fn minmax2(out: SliceMut[float], a: Slice[float], b: Slice[float]) {
     for i in 0..out.len() { out[i] = a[i].min(b[i]) + a[i].max(b[i]) }
 }
+fn min2(out: SliceMut[float], a: Slice[float], b: Slice[float]) {
+    for i in 0..out.len() { out[i] = a[i].min(b[i]) }
+}
+fn max2(out: SliceMut[float], a: Slice[float], b: Slice[float]) {
+    for i in 0..out.len() { out[i] = a[i].max(b[i]) }
+}
 fn copy32(out: SliceMut[f32], a: Slice[f32]) { for i in 0..out.len() { out[i] = a[i] } }
 fn copy64(out: SliceMut[float], a: Slice[float]) { for i in 0..out.len() { out[i] = a[i] } }
 fn widen(out: SliceMut[float], a: Slice[f32]) { for i in 0..out.len() { out[i] = a[i] } }
@@ -65,10 +71,10 @@ fn channels(out: SliceMut[float], a: Slice[float], g: float, times: int) {
 
 /// The functions of [`LOOPS`]: each has one loop of the idiom (`channels` has an outer loop too,
 /// which is not).
-const NAMES: [&str; 19] = [
-    "gain64", "gain32", "mix32", "mix64", "arith", "unary", "minmax", "minmax2", "copy32",
-    "copy64", "widen", "narrow", "fill64", "const32", "range", "range32", "count_n", "last",
-    "channels",
+const NAMES: [&str; 21] = [
+    "gain64", "gain32", "mix32", "mix64", "arith", "unary", "minmax", "minmax2", "min2", "max2",
+    "copy32", "copy64", "widen", "narrow", "fill64", "const32", "range", "range32", "count_n",
+    "last", "channels",
 ];
 
 fn names() -> Vec<&'static str> {
@@ -163,7 +169,7 @@ fn the_loops_of_the_idiom_are_vectorized() {
     for name in NAMES {
         assert_eq!(taken(&h, name), 1, "{name}");
     }
-    assert_eq!(h.compiled.vectorized.len(), 19);
+    assert_eq!(h.compiled.vectorized.len(), NAMES.len());
     let (_, off) = both(LOOPS, &names());
     assert!(off.compiled.vectorized.is_empty());
 }
@@ -616,6 +622,60 @@ fn a_frozen_destination_faults_on_the_first_store_and_nothing_is_written() {
     assert!(frozen >= 10, "{frozen}");
 }
 
+/// `min` and `max` on every pair of the values that tell them apart: the zeros, a NaN, a number
+/// and an infinity, in every lane position (the lane of a pair is its position mod 4).
+#[test]
+fn min_and_max_of_zeros_nans_and_infinities_are_the_languages() {
+    let mut h = both(LOOPS, &["minmax2", "minmax", "min2", "max2"]);
+    let vals = [
+        0.0,
+        -0.0,
+        f64::NAN,
+        -f64::NAN,
+        1.0,
+        -1.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(0x7ff4_0000_0000_0007),
+    ];
+    for shift in 0..4usize {
+        let pairs: Vec<(f64, f64)> = vals
+            .iter()
+            .flat_map(|a| vals.iter().map(move |b| (*a, *b)))
+            .collect();
+        let n = pairs.len() + shift;
+        let make = |side: usize| {
+            super::tests_buf::buffer(colibri_core::buf::ElemKind::F64, n, |i| {
+                let (a, b) = pairs[i.saturating_sub(shift).min(pairs.len() - 1)];
+                colibri_core::value::Value::Float(if side == 0 { a } else { b })
+            })
+        };
+        // `min` and `max` return one of their operands, so the payload is the interpreter's.
+        check3(
+            &mut h,
+            "minmax2",
+            &|| vec![Arg::Buf(make(0)), Arg::Buf(make(0)), Arg::Buf(make(1))],
+            false,
+        );
+        for f in ["min2", "max2"] {
+            check3(
+                &mut h,
+                f,
+                &|| vec![Arg::Buf(make(0)), Arg::Buf(make(0)), Arg::Buf(make(1))],
+                false,
+            );
+        }
+        for lo in vals {
+            check3(
+                &mut h,
+                "minmax",
+                &|| vec![Arg::Buf(make(0)), Arg::Buf(make(1)), Arg::Float(lo)],
+                false,
+            );
+        }
+    }
+}
+
 // ---- partial overlap: views of memory that no buffer object owns (compiled code only) ----
 
 /// Runs `name` compiled, vectorized and scalar, on views at element offsets `(oo, ao)` of one
@@ -796,6 +856,7 @@ fn two_indices(out: SliceMut[float], a: Slice[float], j: int) {
     for i in 0..out.len() { out[i] = a[j] }
 }
 fn floors(out: SliceMut[float], a: Slice[float]) { for i in 0..out.len() { out[i] = a[i].floor() } }
+fn no_store(a: Slice[float], k: float) { for i in 0..a.len() { let t = a[i] * k } }
 "#;
     let roots = [
         "sum",
@@ -813,6 +874,7 @@ fn floors(out: SliceMut[float], a: Slice[float]) { for i in 0..out.len() { out[i
         "stepped",
         "two_indices",
         "floors",
+        "no_store",
     ];
     let mut h = both(src, &roots);
     // Only `stepped` is in the idiom, and it is vectorized.

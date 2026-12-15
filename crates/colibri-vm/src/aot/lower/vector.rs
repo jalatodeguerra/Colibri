@@ -605,7 +605,6 @@ impl Em<'_, '_> {
         vals: &mut [Option<Pair>],
     ) {
         let fl = elem_flags();
-        let little = MemFlagsData::new().with_endianness(Endianness::Little);
         let get = |vals: &[Option<Pair>], n: usize| vals[n].expect("a value made before its use");
         match *op {
             VOp::Load { dst, view } => {
@@ -618,13 +617,9 @@ impl Em<'_, '_> {
                         self.b.ins().load(F64X2, fl, addr, 16),
                     )
                 } else {
-                    let mut half = |k: i32| {
-                        let w = self.b.ins().load(I64, fl, addr, 8 * k);
-                        let v = self.b.ins().scalar_to_vector(I64X2, w);
-                        self.b.ins().bitcast(F32X4, little, v)
-                    };
-                    let lo = half(0);
-                    (lo, half(1))
+                    // Four `f32`: one vector, which both halves of the pair name.
+                    let v = self.b.ins().load(F32X4, fl, addr, 0);
+                    (v, v)
                 });
             }
             VOp::Store { view, src } => {
@@ -636,11 +631,7 @@ impl Em<'_, '_> {
                     self.b.ins().store(fl, lo, addr, 0);
                     self.b.ins().store(fl, hi, addr, 16);
                 } else {
-                    for (k, v) in [lo, hi].into_iter().enumerate() {
-                        let w = self.b.ins().bitcast(I64X2, little, v);
-                        let w = self.b.ins().extractlane(w, 0);
-                        self.b.ins().store(fl, w, addr, 8 * k as i32);
-                    }
+                    self.b.ins().store(fl, lo, addr, 0);
                 }
             }
             VOp::Bin { dst, op, a, b } => {
@@ -657,16 +648,62 @@ impl Em<'_, '_> {
             }
             VOp::Un { dst, op, a } => {
                 let (lo, hi) = get(vals, a);
-                let r = |em: &mut Self, x: Value| match op {
-                    Un::Neg => em.b.ins().fneg(x),
-                    Un::Abs => em.b.ins().fabs(x),
-                    Un::Sqrt => em.b.ins().sqrt(x),
-                    Un::Promote => em.b.ins().fvpromote_low(x),
-                    Un::Demote => em.b.ins().fvdemote(x),
-                };
-                vals[dst] = Some((r(self, lo), r(self, hi)));
+                vals[dst] = Some(match op {
+                    // Four `f32` in one `f32x4`: the low two and the high two, each widened.
+                    Un::Promote => {
+                        let high = self.high_to_low(lo);
+                        (
+                            self.b.ins().fvpromote_low(lo),
+                            self.b.ins().fvpromote_low(high),
+                        )
+                    }
+                    // Two `f64x2` narrowed to two `f32x4` (low two lanes) and joined.
+                    Un::Demote => {
+                        let d0 = self.b.ins().fvdemote(lo);
+                        let d1 = self.b.ins().fvdemote(hi);
+                        let v = self.join_low(d0, d1);
+                        (v, v)
+                    }
+                    _ => {
+                        let r = |em: &mut Self, x: Value| match op {
+                            Un::Neg => em.b.ins().fneg(x),
+                            Un::Abs => em.b.ins().fabs(x),
+                            _ => em.b.ins().sqrt(x),
+                        };
+                        (r(self, lo), r(self, hi))
+                    }
+                });
             }
         }
+    }
+
+    fn lanes(&mut self, a: Value, b: Value, mask: [u8; 16]) -> Value {
+        use cranelift_codegen::ir::types::I8X16;
+        let little = MemFlagsData::new().with_endianness(Endianness::Little);
+        let imm = self
+            .b
+            .func
+            .dfg
+            .immediates
+            .push(cranelift_codegen::ir::ConstantData::from(&mask[..]));
+        let (a, b) = (
+            self.b.ins().bitcast(I8X16, little, a),
+            self.b.ins().bitcast(I8X16, little, b),
+        );
+        let r = self.b.ins().shuffle(a, b, imm);
+        self.b.ins().bitcast(F32X4, little, r)
+    }
+
+    /// The high two lanes of `v` moved to the low two.
+    fn high_to_low(&mut self, v: Value) -> Value {
+        let m = [8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15];
+        self.lanes(v, v, m)
+    }
+
+    /// The low two lanes of `a`, then the low two lanes of `b`.
+    fn join_low(&mut self, a: Value, b: Value) -> Value {
+        let m = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23];
+        self.lanes(a, b, m)
     }
 
     /// The language's `x.min(y)` (`rt_fmin`) or `x.max(y)` (`rt_fmax`) on two `f64x2`: a `nan`

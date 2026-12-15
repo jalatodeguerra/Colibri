@@ -44,6 +44,8 @@ mod lower;
 #[allow(unsafe_code)]
 mod tests;
 #[cfg(test)]
+mod tests_bench;
+#[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_buf;
 #[cfg(test)]
