@@ -74,6 +74,10 @@ aot = [
 # code in an in-process JIT module (a test and fuzz configuration only; nothing shipped does).
 # `colibri_vm::aot::diff` is the door: generated programs run in the interpreter and compiled.
 aot-fuzz = ["aot", "dep:cranelift-jit"]
+# `colibri test --realtime` with the `aot` feature of `colibri-lang`: compiles a function into an
+# in-process module and runs it beside the interpreter (`aot::inproc`). A development
+# configuration, like the fuzz target: it makes executable memory, which nothing shipped does.
+aot-run = ["aot", "dep:cranelift-jit"]
 # The native tier: a Cranelift JIT for hot chunks (`Machine::set_native`). `colibri-lang` turns it on
 # by default; a library user of `colibri-runtime` gets it only by asking, and a `Vm` runs it only
 # when asked (`VmBuilder::native`). Nothing of it is compiled in without the feature, or on a

@@ -142,9 +142,14 @@ mod diff;
 pub use diff::fuzz_one;
 #[cfg(any(test, feature = "aot-fuzz"))]
 mod diff_gen;
-#[cfg(any(test, feature = "aot-fuzz"))]
+#[cfg(any(test, feature = "aot-fuzz", feature = "aot-run"))]
+mod fault_aux;
+#[cfg(any(test, feature = "aot-fuzz", feature = "aot-run"))]
 #[allow(unsafe_code)]
 mod harness;
+#[cfg(feature = "aot-run")]
+#[allow(unsafe_code)]
+pub mod inproc;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;
@@ -168,6 +173,8 @@ mod tests_diff;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_hints;
+#[cfg(all(test, feature = "aot-run"))]
+mod tests_inproc;
 #[cfg(test)]
 mod tests_num;
 #[cfg(test)]

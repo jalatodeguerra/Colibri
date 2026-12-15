@@ -122,7 +122,7 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
         return ExitCode::from(1);
     }
     if let (Some(audit), Some(program)) = (&audit, vm.program_shared()) {
-        audit.attach(program);
+        audit.attach(program, vm.sources_shared());
     }
     // After loading: checking the program is not the tests' time.
     if !extra.list
@@ -330,6 +330,12 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
         let _ = writeln!(out, "{summary}");
     }
     let _ = out.flush();
+    if let Some(audit) = &audit {
+        // On stderr, so that stdout (and `--json`) is the same shape as without `--realtime`.
+        for line in audit.report() {
+            eprintln!("{line}");
+        }
+    }
     drop(vm);
     if failed == 0 {
         ExitCode::SUCCESS

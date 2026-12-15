@@ -564,7 +564,7 @@ pub(super) fn view_words(b: &Rc<BufObj>) -> [u64; 3] {
 
 /// A function that loads each argument of `target` from an array and calls it (see
 /// `Harness::trampolines`).
-fn define_trampoline(module: &mut JITModule, target: FuncId, name: &str) -> FuncId {
+pub(super) fn define_trampoline(module: &mut JITModule, target: FuncId, name: &str) -> FuncId {
     use cranelift_codegen::ir::types::I64;
     use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, UserFuncName};
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -615,7 +615,12 @@ fn define_trampoline(module: &mut JITModule, target: FuncId, name: &str) -> Func
 /// `assert(c, "m")` both panic with just `m`: a test names its messages after the fault it stands
 /// for, `"P: ..."` for a `panic` and `"A: ..."` for an `assert`.
 fn fault_code_of(message: &str) -> u32 {
-    if message.starts_with("P: ") {
+    fault_code(message).unwrap_or_else(|| panic!("a panic the tests have no code for: {message}"))
+}
+
+/// The fault code a panic message stands for, if it stands for one (see [`fault_code_of`]).
+pub(super) fn fault_code(message: &str) -> Option<u32> {
+    Some(if message.starts_with("P: ") {
         FAULT_PANIC
     } else if message.starts_with("A: ") {
         FAULT_ASSERT
@@ -637,8 +642,8 @@ fn fault_code_of(message: &str) -> u32 {
     } else if message.contains("while") || message.contains("during iteration") {
         FAULT_HELD_LIST
     } else {
-        panic!("a panic the tests have no code for: {message}")
-    }
+        return None;
+    })
 }
 
 /// Calls `ptr` as `extern "C" fn(io, args..) -> ret` for every shape of up to three arguments

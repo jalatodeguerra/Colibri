@@ -48,22 +48,29 @@ pub struct RtCall<'a> {
 pub enum RtResult<'a> {
     /// It returned this value.
     Returned(&'a Value),
-    /// It panicked with this message (a fault of the function: the test fails with it).
-    Panicked(&'a str),
+    /// It panicked (a fault of the function: the test fails with it): the message and the trace,
+    /// the function that faulted first.
+    Panicked(&'a colibri_core::ctl::PanicInfo),
     /// The coroutine was cancelled.
     Cancelled,
 }
 
-/// What the host does at the two ends of an audited call (`colibri test --realtime`). Both run
-/// with the call's own frames out of the way and may not call into the machine.
+/// What the host does around an audited call (`colibri test --realtime`). None of them may call
+/// into the machine.
 pub trait RtHooks {
-    /// Before the callee runs. The last thing it should do is start whatever it measures with:
-    /// what it does before that is outside the window. The machine has made room for the call
-    /// (stack, frames, argument buffers) so that a measurement does not see the interpreter grow.
-    fn before(&self, call: &RtCall<'_>);
-    /// After the callee ran, however it ended; the first thing it does is stop what `before`
-    /// started. `Some(message)` makes the call a panic of the caller at the call site (unless it
-    /// had panicked itself, in which case its own panic goes on).
+    /// Before anything of the call is made, with the arguments as the caller put them. Whatever
+    /// the host needs to keep of them (a copy for a second run) it takes here. `Err(message)`
+    /// refuses the call: it is not made and the caller panics with `message` at the call site.
+    fn before(&self, call: &RtCall<'_>) -> Result<(), String>;
+    /// The window opens: called when the callee's frame is in place, right before its first
+    /// instruction. The last thing it does is start whatever it measures with. The machine has
+    /// made room for the call (stack, frames, argument buffers), so that a measurement does not
+    /// see the interpreter grow.
+    fn start(&self);
+    /// The window closes: called right after the callee ended, however it ended, with the first
+    /// thing it does being to stop what `start` started. `Some(message)` makes the call a panic
+    /// of the caller at the call site, in place of the callee's own panic if it had one (the
+    /// message should carry it).
     fn after(&self, call: &RtCall<'_>, result: RtResult<'_>) -> Option<String>;
 }
 
@@ -153,26 +160,31 @@ impl Machine {
             return self.push_call(fiber, real, new_base, ret, caller, pc);
         }
         let nparams = usize::from(real.nparams);
-        // The frame, with the checks of any call (depth, budget): a refusal is the caller's.
-        self.push_call_with(fiber, real, new_base, ret, caller, pc, captures)?;
+        let site = caller.spans[pc - 1];
+        let hooks = Rc::clone(&self.rt_guard.as_ref().expect("a guard").hooks);
+        // Room first (the arguments are in their registers already), then the host's say.
         fiber.regs.reserve(ROOM_REGS);
         fiber.frames.reserve(ROOM_FRAMES);
         fiber.temps.reserve(ROOM_FRAMES);
         fiber.holds.reserve(ROOM_FRAMES);
         self.prime();
-        let site = caller.spans[pc - 1];
-        let hooks = Rc::clone(&self.rt_guard.as_ref().expect("a guard").hooks);
+        let args_at = new_base..new_base + nparams;
+        if let Err(message) = hooks.before(&RtCall {
+            function: f,
+            site,
+            args: &fiber.regs[args_at],
+        }) {
+            return Err(self.panic(fiber, site, message));
+        }
+        // The frame, with the checks of any call (depth, budget): a refusal is the caller's.
+        self.push_call_with(fiber, real, new_base, ret, caller, pc, captures)?;
         // What the dispatch loop does at the end of the callee: it returns to Rust.
         if let Some(top) = fiber.frames.last_mut() {
             top.kind = FrameKind::NativeEntry;
         }
         fiber.entries += 1;
         let holds_mark = fiber.holds.len();
-        hooks.before(&RtCall {
-            function: f,
-            site,
-            args: &fiber.regs[new_base..new_base + nparams],
-        });
+        hooks.start();
         let result = self.run(fiber);
         // The first thing after the call: the window ends before anything else is done.
         let call = RtCall {
@@ -182,7 +194,7 @@ impl Machine {
         };
         let verdict = match &result {
             Ok(v) => hooks.after(&call, RtResult::Returned(v)),
-            Err(Ctl::Panic(info)) => hooks.after(&call, RtResult::Panicked(&info.message)),
+            Err(Ctl::Panic(info)) => hooks.after(&call, RtResult::Panicked(info)),
             Err(Ctl::Cancel) => hooks.after(&call, RtResult::Cancelled),
         };
         fiber.holds.truncate(holds_mark);
@@ -197,6 +209,7 @@ impl Machine {
                 self.release(v);
                 Err(self.panic(fiber, site, message))
             }
+            (Err(Ctl::Panic(_)), Some(message)) => Err(self.panic(fiber, site, message)),
             (Err(ctl), _) => Err(ctl),
         }
     }
@@ -217,11 +230,12 @@ mod tests {
     struct Recorder {
         events: RefCell<Vec<String>>,
         verdict: RefCell<Option<String>>,
+        refuse: RefCell<Option<String>>,
         names: RefCell<Vec<String>>,
     }
 
     impl RtHooks for Recorder {
-        fn before(&self, call: &RtCall<'_>) {
+        fn before(&self, call: &RtCall<'_>) -> Result<(), String> {
             let name = self.names.borrow()[call.function.0 as usize].clone();
             let args: Vec<String> = call
                 .args
@@ -234,13 +248,17 @@ mod tests {
             self.events
                 .borrow_mut()
                 .push(format!("before {name}({})", args.join(", ")));
+            self.refuse.borrow().clone().map_or(Ok(()), Err)
+        }
+        fn start(&self) {
+            self.events.borrow_mut().push("start".to_string());
         }
         fn after(&self, call: &RtCall<'_>, result: RtResult<'_>) -> Option<String> {
             let name = self.names.borrow()[call.function.0 as usize].clone();
             let how = match result {
                 RtResult::Returned(Value::Int(i)) => format!("returned {i}"),
                 RtResult::Returned(_) => "returned a value".to_string(),
-                RtResult::Panicked(m) => format!("panicked {m}"),
+                RtResult::Panicked(info) => format!("panicked {}", info.message),
                 RtResult::Cancelled => "cancelled".to_string(),
             };
             self.events.borrow_mut().push(format!("after {name} {how}"));
@@ -322,7 +340,10 @@ fn make() -> Gain => Double {}
         let got = r.call("plain", vec![Value::Int(3)]);
         assert_eq!(int(got), 7);
         // `twice` calls `add`: one window, around `twice`.
-        assert_eq!(r.events(), ["before twice(3)", "after twice returned 6"]);
+        assert_eq!(
+            r.events(),
+            ["before twice(3)", "start", "after twice returned 6"]
+        );
     }
 
     #[test]
@@ -345,13 +366,17 @@ fn make() -> Gain => Double {}
             r.events(),
             [
                 "before Double.apply(.., 5)",
+                "start",
                 "after Double.apply returned 10"
             ]
         );
         r.rec.events.borrow_mut().clear();
         let got = r.call("by_value", vec![Value::Int(6)]);
         assert_eq!(int(got), 12);
-        assert_eq!(r.events(), ["before twice(6)", "after twice returned 12"]);
+        assert_eq!(
+            r.events(),
+            ["before twice(6)", "start", "after twice returned 12"]
+        );
     }
 
     #[test]
@@ -367,9 +392,8 @@ fn make() -> Gain => Double {}
     }
 
     #[test]
-    fn a_fault_of_the_callee_goes_through_whatever_the_verdict_and_the_hooks_see_it() {
+    fn a_fault_of_the_callee_goes_through_and_the_hooks_see_it() {
         let mut r = rig(true);
-        *r.rec.verdict.borrow_mut() = Some("not used".to_string());
         let err = r
             .call("dividing", vec![Value::Int(0)])
             .expect_err("a division by zero");
@@ -379,9 +403,36 @@ fn make() -> Gain => Double {}
             r.events(),
             [
                 "before inverse(0)",
+                "start",
                 "after inverse panicked division by zero"
             ]
         );
+    }
+
+    #[test]
+    fn a_verdict_on_a_fault_replaces_the_callees_panic_at_the_call_site() {
+        let mut r = rig(true);
+        *r.rec.verdict.borrow_mut() = Some("the hook has the last word".to_string());
+        let err = r
+            .call("dividing", vec![Value::Int(0)])
+            .expect_err("a division by zero");
+        assert_eq!(err.message, "the hook has the last word");
+        assert_eq!(err.stack[0].function, "dividing");
+    }
+
+    #[test]
+    fn a_refused_call_is_not_made_and_panics_at_the_call_site() {
+        let mut r = rig(true);
+        *r.rec.refuse.borrow_mut() = Some("not compilable".to_string());
+        let err = r.call("plain", vec![Value::Int(3)]).expect_err("refused");
+        assert_eq!(err.message, "not compilable");
+        assert_eq!(err.stack[0].function, "plain");
+        // Nothing of the callee ran: no window.
+        assert_eq!(r.events(), ["before twice(3)"]);
+        // And the machine goes on.
+        *r.rec.refuse.borrow_mut() = None;
+        r.rec.events.borrow_mut().clear();
+        assert_eq!(int(r.call("plain", vec![Value::Int(1)])), 3);
     }
 
     #[test]
@@ -393,7 +444,7 @@ fn make() -> Gain => Double {}
         assert_eq!(int(got), 26);
         assert_eq!(
             r.events(),
-            ["before inverse(4)", "after inverse returned 25"]
+            ["before inverse(4)", "start", "after inverse returned 25"]
         );
     }
 
