@@ -8,9 +8,8 @@
 //! from the loaded program instead, for tests and for hosts that check a graph without a record.
 
 pub use colibri_vm::activate::{
-    HashMismatch, ProgramId,
-    ActivateError, ActivationStats, ParamPlan, Plan as ActivationPlan, PlanError,
-    Reason as ActivateReason,
+    ActivateError, ActivationStats, HashMismatch, ParamPlan, Plan as ActivationPlan, PlanError,
+    ProgramId, Reason as ActivateReason,
 };
 pub use colibri_vm::{QuiesceError, QuiesceReport};
 

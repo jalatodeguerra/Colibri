@@ -266,6 +266,18 @@ impl Pack {
         Ok(out)
     }
 
+    /// The bytes the program hash of a realtime build is computed from (realtime design 7.2): the
+    /// head of the payload, which holds the program's source files, its configuration and the
+    /// length and check sum of each asset, but not the assets' bytes (so a build never reads
+    /// them twice, and a changed asset still changes the hash through its check sum). The
+    /// runtime that activates compiled code gets the same bytes from the pack it loaded
+    /// ([`Pack::decode_head`] then this, or the head as it was read), so that a stale object is
+    /// refused. The bytes are those of [`Pack::encode_head`], named for what they are used for:
+    /// a change of the head's format changes [`VERSION`], and with it every hash.
+    pub fn program_bytes(&self) -> Result<Vec<u8>, String> {
+        self.encode_head()
+    }
+
     /// Writes the payload and the trailer that follows it, for a runner of `runner_len` bytes.
     /// The bytes of an asset that is [`AssetData::Disk`] are written by `disk` (it must write
     /// exactly the bytes the asset was measured with: the pack's length and check sum are what
@@ -611,6 +623,34 @@ mod tests {
         // The assets stay in the bytes, where the pack says.
         let at = pack.assets_at as usize;
         assert_eq!(&bytes[at..at + 5], b"hello");
+    }
+
+    #[test]
+    fn the_program_bytes_are_the_same_before_writing_and_after_reading() {
+        let built = sample();
+        let bytes = built.append_held(0).unwrap();
+        let read = Pack::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            built.program_bytes().unwrap(),
+            read.program_bytes().unwrap()
+        );
+        // What the build hashed is what a runner that loaded the file hashes.
+        let mut other = sample();
+        other.files[0].data = b"print(2)\n".to_vec();
+        assert_ne!(
+            built.program_bytes().unwrap(),
+            other.program_bytes().unwrap()
+        );
+        // An asset enters by its length and check sum: another content is another hash.
+        let mut asset = sample();
+        asset.assets = vec![PackAsset::held("a.txt", b"hellp".to_vec())];
+        assert_ne!(
+            built.program_bytes().unwrap(),
+            asset.program_bytes().unwrap()
+        );
+        let mut cfg = sample();
+        cfg.cfg.debug = false;
+        assert_ne!(built.program_bytes().unwrap(), cfg.program_bytes().unwrap());
     }
 
     #[test]

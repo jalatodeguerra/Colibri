@@ -11,7 +11,8 @@ use super::harness::host_env;
 use super::tests::{Arg, Harness, Outcome, Setup};
 use super::{BudgetPolicy, Options, Scale};
 
-const BODY: &str = "@realtime fn frames() -> int\n@realtime fn events() -> int\n@realtime fn other() -> int\n";
+const BODY: &str =
+    "@realtime fn frames() -> int\n@realtime fn events() -> int\n@realtime fn other() -> int\n";
 
 /// # Safety
 /// `io` points to a live block (the compiled caller passes its own).
@@ -222,7 +223,14 @@ fn hint(h: &Harness, name: &str) -> BudgetHint {
 }
 
 /// Runs `name` with `frames` and `events` in the block and `budget` for the loops.
-fn run(h: &Harness, name: &str, args: &[Arg], frames: u32, events: u32, budget: i64) -> (Outcome, IoBlock) {
+fn run(
+    h: &Harness,
+    name: &str,
+    args: &[Arg],
+    frames: u32,
+    events: u32,
+    budget: i64,
+) -> (Outcome, IoBlock) {
     let call = h.prepare(name, args);
     let mut io = h.new_io();
     io.frames = frames;
@@ -322,7 +330,15 @@ fn gain(b: SliceMut[float], g: float) {
 #[test]
 fn the_budget_a_hint_gives_is_just_enough_for_the_call() {
     let x = harness(policy());
-    for (frames, events) in [(0u32, 0u32), (1, 0), (64, 0), (4096, 0), (0, 1), (0, 1024), (8, 8)] {
+    for (frames, events) in [
+        (0u32, 0u32),
+        (1, 0),
+        (64, 0),
+        (4096, 0),
+        (0, 1),
+        (0, 1024),
+        (8, 8),
+    ] {
         // (name, the iterations a call makes)
         let cases: [(&str, u64); 4] = [
             ("per_frame", u64::from(frames)),
@@ -347,7 +363,14 @@ fn the_budget_a_hint_gives_is_just_enough_for_the_call() {
             assert!(io.budget >= 0);
             // One step less than the call needs is the fault.
             if steps > 0 {
-                let (_, io) = run(&x, name, &[], frames, events, i64::try_from(steps).unwrap() - 1);
+                let (_, io) = run(
+                    &x,
+                    name,
+                    &[],
+                    frames,
+                    events,
+                    i64::try_from(steps).unwrap() - 1,
+                );
                 assert!(faulted(&io), "{name} {frames}/{events}: one short");
             }
         }
@@ -435,12 +458,17 @@ fn the_object_record_holds_the_hint_of_each_entry_and_the_policy_is_in_the_hash(
     for target in Target::ALL {
         let mut spec = ObjectSpec::new(target, &hash, &entries);
         spec.options = options.clone();
-        let e = emit_object(&x.program, &spec, &|s| super::harness::line_in(&x.sources, s))
-            .expect("emits");
+        let e = emit_object(&x.program, &spec, &|s| {
+            super::harness::line_in(&x.sources, s)
+        })
+        .expect("emits");
         let file = object::File::parse(&*e.bytes).unwrap();
         let blob = blob_of(&file);
         let v = ObjectView::parse(&blob).unwrap();
-        for (i, name) in ["per_frame", "per_event", "channels", "fixed"].iter().enumerate() {
+        for (i, name) in ["per_frame", "per_event", "channels", "fixed"]
+            .iter()
+            .enumerate()
+        {
             let got = v.entry(7, i as u32).expect("entry").budget;
             assert_eq!(got, e.compiled.budget[&x.fn_id(name)], "{name}");
         }

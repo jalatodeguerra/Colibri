@@ -127,6 +127,7 @@ pub mod gate;
 mod host;
 mod kinds;
 mod lower;
+mod roots;
 // The harness of the differential tests, and what runs through it outside the unit tests: the
 // generated programs of the `aot-fuzz` feature (the fuzz target and the seeded test).
 #[cfg(any(test, feature = "aot-fuzz"))]
@@ -151,9 +152,6 @@ mod tests_bench;
 mod tests_budget;
 #[cfg(test)]
 #[allow(unsafe_code)]
-mod tests_hints;
-#[cfg(test)]
-#[allow(unsafe_code)]
 mod tests_buf;
 #[cfg(test)]
 #[allow(unsafe_code)]
@@ -162,10 +160,15 @@ mod tests_const;
 #[allow(unsafe_code)]
 mod tests_diff;
 #[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_hints;
+#[cfg(test)]
 mod tests_num;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_obj;
+#[cfg(test)]
+mod tests_roots;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_sync;
@@ -202,6 +205,7 @@ pub use fold::{Folded, fold};
 pub use host::MATH_HOST_FNS;
 use kinds::FnInfo;
 pub use kinds::Refusal;
+pub use roots::{RootSpec, resolve_roots};
 
 /// The handle kind number (the layout contract's `sync.kind.*`: `colibri_core::sync::KIND_BOOL`,
 /// `KIND_INT`, `KIND_FLOAT`, `KIND_PARAMS`) that a field, parameter or element of type `ty` must

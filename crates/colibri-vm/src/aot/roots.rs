@@ -1,0 +1,155 @@
+//! Choosing the roots of a build without naming a framework (realtime design 9.4.3 a): "these
+//! functions" and "every class that implements this interface, these methods", resolved against
+//! the checked program into the [`EntrySpec`]s [`super::emit_object`] takes. Nothing here knows
+//! `clap`: the `clap` package's build is one set of [`RootSpec`]s, and so is any other host's.
+
+use colibri_check::hir::{FnId, Program, TypeDefKind};
+use colibri_check::types::{Ty, TypeId};
+
+use super::EntrySpec;
+
+/// What to compile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootSpec {
+    /// The function with this name, as the program names it (`process`, or `dsp.process` for a
+    /// function of a module).
+    Function(String),
+    /// For every non-generic class that implements `interface`, the named methods of the
+    /// interface (each implementation's own, or the interface's default).
+    Implementors {
+        interface: String,
+        methods: Vec<String>,
+    },
+}
+
+/// How an entry is told from the others in the object's record.
+///
+/// A `Function` root has key `0` and the role `1 + its position among the Function specs`. An
+/// implementor has the class's `TypeId` as key (never 0: ids 0 and 1 are `Option` and `Result`)
+/// and the role `1 + the position of the method in the spec`. Two roots that name the same
+/// function twice, or two specs that would give the same `(key, role)`, are an error.
+pub fn resolve_roots(prog: &Program, specs: &[RootSpec]) -> Result<Vec<EntrySpec>, String> {
+    let mut out: Vec<EntrySpec> = Vec::new();
+    let mut functions = 0u32;
+    for spec in specs {
+        match spec {
+            RootSpec::Function(name) => {
+                let Some(root) = prog.fn_by_name(name) else {
+                    return Err(format!("no function `{name}` in the program"));
+                };
+                functions += 1;
+                push(
+                    &mut out,
+                    EntrySpec {
+                        key: 0,
+                        role: functions,
+                        root,
+                    },
+                )?;
+            }
+            RootSpec::Implementors { interface, methods } => {
+                implementors(prog, interface, methods, &mut out)?;
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("nothing to compile: no root was given".to_string());
+    }
+    out.sort_by_key(|e| (e.key, e.role));
+    Ok(out)
+}
+
+fn push(out: &mut Vec<EntrySpec>, entry: EntrySpec) -> Result<(), String> {
+    if out
+        .iter()
+        .any(|e| e.key == entry.key && e.role == entry.role)
+    {
+        return Err(format!(
+            "two roots have the same key {} and role {}",
+            entry.key, entry.role
+        ));
+    }
+    out.push(entry);
+    Ok(())
+}
+
+fn implementors(
+    prog: &Program,
+    interface: &str,
+    methods: &[String],
+    out: &mut Vec<EntrySpec>,
+) -> Result<(), String> {
+    if methods.is_empty() {
+        return Err(format!(
+            "the roots of the implementors of `{interface}` name no method"
+        ));
+    }
+    let named: Vec<TypeId> = prog
+        .types
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            matches!(t.kind, TypeDefKind::Interface { .. })
+                && (t.name == interface || t.display_name() == interface)
+        })
+        .map(|(i, _)| TypeId(i as u32))
+        .collect();
+    let iface = match named.as_slice() {
+        [one] => *one,
+        [] => return Err(format!("no interface `{interface}` in the program")),
+        _ => {
+            return Err(format!(
+                "`{interface}` names more than one interface: write the module's name before it"
+            ));
+        }
+    };
+    let TypeDefKind::Interface { methods: declared } = &prog.types[iface.0 as usize].kind else {
+        unreachable!("chosen above");
+    };
+    let mut index = Vec::new();
+    for m in methods {
+        let Some(i) = declared.iter().position(|d| d.name == *m) else {
+            return Err(format!("the interface `{interface}` has no method `{m}`"));
+        };
+        index.push(i);
+    }
+    let mut found = 0usize;
+    for imp in prog.impls.iter().filter(|i| i.iface == iface && !i.derived) {
+        let Ty::Adt(class, args) = &imp.target else {
+            continue;
+        };
+        let def = &prog.types[class.0 as usize];
+        if !matches!(def.kind, TypeDefKind::Class { .. }) {
+            continue;
+        }
+        if !args.is_empty() || !def.params.is_empty() {
+            return Err(format!(
+                "the class `{}` implements `{interface}` and is generic: a generic class has no \
+                 compiled form of its own, so it cannot be a root",
+                def.display_name()
+            ));
+        }
+        found += 1;
+        for (role, &i) in index.iter().enumerate() {
+            let Some(Some(root)) = imp.methods.get(i).copied() else {
+                return Err(format!(
+                    "the class `{}` has no code for `{interface}.{}`",
+                    def.display_name(),
+                    methods[role]
+                ));
+            };
+            push(
+                out,
+                EntrySpec {
+                    key: u64::from(class.0),
+                    role: 1 + role as u32,
+                    root: FnId(root.0),
+                },
+            )?;
+        }
+    }
+    if found == 0 {
+        return Err(format!("no class implements `{interface}`"));
+    }
+    Ok(())
+}

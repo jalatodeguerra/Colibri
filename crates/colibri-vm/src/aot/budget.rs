@@ -181,8 +181,7 @@ impl Trip {
             Trip::Scaled(Scale::Frames, m) => Cost {
                 c: 0,
                 f: m.saturating_mul(
-                    body
-                        .c
+                    body.c
                         .saturating_add(body.f.saturating_mul(p.max_frames))
                         .saturating_add(body.e.saturating_mul(p.max_events)),
                 ),
@@ -192,8 +191,7 @@ impl Trip {
                 c: 0,
                 f: 0,
                 e: m.saturating_mul(
-                    body
-                        .c
+                    body.c
                         .saturating_add(body.e.saturating_mul(p.max_events))
                         .saturating_add(body.f.saturating_mul(p.max_frames)),
                 ),
@@ -511,28 +509,40 @@ impl Ctx<'_, '_> {
                 v => v,
             },
             Op::MulIK { a, i, .. } => k(self.trace(a, at, depth + 1), i64::from(i)),
-            Op::AddI { a, b, .. } => match (self.trace(a, at, depth + 1), self.trace(b, at, depth + 1)) {
-                (Val::Const(x), Val::Const(y)) => x.checked_add(y).map_or(Val::Unknown, Val::Const),
-                (Val::Scaled(s, m), Val::Const(_)) | (Val::Const(_), Val::Scaled(s, m)) => {
-                    Val::Scaled(s, m)
+            Op::AddI { a, b, .. } => {
+                match (self.trace(a, at, depth + 1), self.trace(b, at, depth + 1)) {
+                    (Val::Const(x), Val::Const(y)) => {
+                        x.checked_add(y).map_or(Val::Unknown, Val::Const)
+                    }
+                    (Val::Scaled(s, m), Val::Const(_)) | (Val::Const(_), Val::Scaled(s, m)) => {
+                        Val::Scaled(s, m)
+                    }
+                    (Val::Scaled(s, m), Val::Scaled(t, n)) if s == t => {
+                        Val::Scaled(s, m.saturating_add(n))
+                    }
+                    _ => Val::Unknown,
                 }
-                (Val::Scaled(s, m), Val::Scaled(t, n)) if s == t => {
-                    Val::Scaled(s, m.saturating_add(n))
+            }
+            Op::SubI { a, b, .. } => {
+                match (self.trace(a, at, depth + 1), self.trace(b, at, depth + 1)) {
+                    (Val::Const(x), Val::Const(y)) => {
+                        x.checked_sub(y).map_or(Val::Unknown, Val::Const)
+                    }
+                    (Val::Scaled(s, m), Val::Const(_)) => Val::Scaled(s, m),
+                    _ => Val::Unknown,
                 }
-                _ => Val::Unknown,
-            },
-            Op::SubI { a, b, .. } => match (self.trace(a, at, depth + 1), self.trace(b, at, depth + 1)) {
-                (Val::Const(x), Val::Const(y)) => x.checked_sub(y).map_or(Val::Unknown, Val::Const),
-                (Val::Scaled(s, m), Val::Const(_)) => Val::Scaled(s, m),
-                _ => Val::Unknown,
-            },
-            Op::MulI { a, b, .. } => match (self.trace(a, at, depth + 1), self.trace(b, at, depth + 1)) {
-                (Val::Const(x), Val::Const(y)) => x.checked_mul(y).map_or(Val::Unknown, Val::Const),
-                (v @ Val::Scaled(..), Val::Const(c)) | (Val::Const(c), v @ Val::Scaled(..)) => {
-                    k(v, c)
+            }
+            Op::MulI { a, b, .. } => {
+                match (self.trace(a, at, depth + 1), self.trace(b, at, depth + 1)) {
+                    (Val::Const(x), Val::Const(y)) => {
+                        x.checked_mul(y).map_or(Val::Unknown, Val::Const)
+                    }
+                    (v @ Val::Scaled(..), Val::Const(c)) | (Val::Const(c), v @ Val::Scaled(..)) => {
+                        k(v, c)
+                    }
+                    _ => Val::Unknown,
                 }
-                _ => Val::Unknown,
-            },
+            }
             Op::CallHost { site, .. } => match self.host_name(site) {
                 Some(name) if self.policy.frames_fns.contains(&name) => {
                     Val::Scaled(Scale::Frames, 1)
@@ -556,11 +566,7 @@ impl Ctx<'_, '_> {
     /// Whether `op` writes register `r`.
     fn writes(&self, op: &Op, r: u16) -> Writes {
         let one = |d: u16| {
-            if d == r {
-                Writes::Yes
-            } else {
-                Writes::No
-            }
+            if d == r { Writes::Yes } else { Writes::No }
         };
         match *op {
             Op::LoadUnit { d }

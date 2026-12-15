@@ -210,7 +210,9 @@ mod activation {
         let (mut vm, slot) = vm();
         let object = record(&vm, &["RATE", "TABLE"]);
         let root = grabbed(&mut vm, &slot, "grab_make");
-        let act = vm.activate_object(root, &object, &id()).expect("the record fits");
+        let act = vm
+            .activate_object(root, &object, &id())
+            .expect("the record fits");
         assert!(act.root_addr().is_some());
         let entries = act.const_entries();
         assert_eq!(entries.len(), 2);
@@ -245,7 +247,9 @@ mod activation {
         let (mut a, slot_a) = vm();
         let object = record(&a, &names);
         let root = grabbed(&mut a, &slot_a, "grab_make");
-        let by_record = a.activate_object(root, &object, &id()).expect("the record fits");
+        let by_record = a
+            .activate_object(root, &object, &id())
+            .expect("the record fits");
         let (mut b, slot_b) = vm();
         let consts = ids(&b, &names);
         let root = grabbed(&mut b, &slot_b, "grab_make");

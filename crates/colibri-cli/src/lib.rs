@@ -22,6 +22,7 @@ pub mod pack;
 pub mod platform;
 pub mod profilecmd;
 pub mod repl;
+pub mod rtbuild;
 pub mod runcmd;
 mod runner;
 pub mod supervise;

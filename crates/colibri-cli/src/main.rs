@@ -77,6 +77,23 @@ enum Command {
         #[command(flatten)]
         deps: DepFlags,
     },
+    /// Compile the `@realtime` code of a program to an object file for a plugin to link, with the
+    /// pack that goes with it: `colibri build-rt app --fn process --object app.o --pack app.pack`.
+    /// The program is checked first (nothing of it runs). The roots are functions (`--fn`) and the
+    /// methods of every class that implements an interface (`--implements Iface:method`); the
+    /// object holds their call graph, the program hash (of the pack, this version and every option
+    /// that changes the code), a budget per entry, and passes the checks of the build: no
+    /// undefined symbol, a static stack bound under the limit. A form that cannot be compiled is
+    /// an error that names the function, line, pc and instruction. The same inputs give the same
+    /// two files. Needs a `colibri` built with `--features aot`
+    BuildRt {
+        #[command(flatten)]
+        args: colibri_lang::rtbuild::RtArgs,
+        #[command(flatten)]
+        build: BuildFlags,
+        #[command(flatten)]
+        deps: DepFlags,
+    },
     /// Type-check a Colibri script or package without running it
     Check {
         file: Option<PathBuf>,
@@ -315,6 +332,24 @@ fn main() -> ExitCode {
                 target,
                 runner: runner.as_deref(),
             })
+        }
+        Command::BuildRt { args, build, deps } => {
+            let mut cfg = build.cfg();
+            // The files a program reads are chosen by `@when(os == ..)` for the target.
+            match colibri_lang::rtbuild::chosen_triple(&args) {
+                Ok(triple) => {
+                    if let Some((os, arch)) = colibri_lang::rtbuild::platform_of(triple) {
+                        cfg.os = os.to_string();
+                        cfg.arch = arch.to_string();
+                    }
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    return ExitCode::from(1);
+                }
+            }
+            colibri_lang::set_build_cfg(cfg);
+            colibri_lang::rtbuild::build(&colibri_lang::rtbuild::Options { args: &args, deps })
         }
         Command::Run {
             args:

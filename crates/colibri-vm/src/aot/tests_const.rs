@@ -476,8 +476,8 @@ fn the_record_of_every_target_carries_the_plan_with_the_const_table() {
     let entry_roots: Vec<_> = ROOTS.iter().map(|n| h.fn_id(n)).collect();
     // The record's plan also lists the parameters of the entries (what a runner checks an
     // argument against without the program).
-    let want = Plan::from_program(&h.program, &h.compiled.consts)
-        .with_entries(&h.program, &entry_roots);
+    let want =
+        Plan::from_program(&h.program, &h.compiled.consts).with_entries(&h.program, &entry_roots);
     assert_eq!(want.entries.len(), ROOTS.len());
     let names: Vec<&str> = want.consts.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(

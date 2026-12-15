@@ -1,0 +1,535 @@
+//! `colibri build-rt`: the build step of `@realtime` code that needs no cargo project and no
+//! framework (realtime design 9.4.3 a-c).
+//!
+//! It checks the program, takes the `@realtime` call graph of the roots it is told (functions by
+//! name, and the methods of every class that implements an interface: see
+//! [`colibri_vm::aot::RootSpec`]), assembles the pack in memory, computes the program hash from
+//! the pack's bytes, this `colibri`'s version and every option that changes the code, compiles an
+//! object for a target with the hash recorded in it, checks the object (the zero undefined
+//! symbols of 7.4.5, the static stack bound of 7.4.8) and writes the object and the pack.
+//!
+//! **Why a subcommand of its own and not `colibri build`.** `build` writes an executable: a copy
+//! of a runner with the pack after it, for the platform of that runner, and it is the command a
+//! user runs on a program. This writes two files for a *host that is not `colibri`* to link and
+//! load (a plugin written in Rust, or in C): the object is for a target triple, which the runner
+//! need not be, there is no runner, `-o` has no one meaning, and the options (roots, budget, the
+//! hash's inputs) belong to nothing else. The code is one function, [`build`], that a later
+//! `build --lib` (row 15, part 3) calls too.
+//!
+//! The command is behind the `aot` feature of this crate, which is off in the shipped binary: the
+//! compiler (Cranelift) is a large dependency that a program runner does not need. Without it
+//! the command says so and exits with 2.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::depscmd::DepFlags;
+
+/// The flags of `colibri build-rt`.
+#[derive(clap::Args, Clone, Debug)]
+pub struct RtArgs {
+    /// The script, or the package folder (the current folder by default)
+    pub file: Option<PathBuf>,
+    /// Where to write the object file (ELF or COFF for the target)
+    #[arg(long, value_name = "FILE")]
+    pub object: PathBuf,
+    /// Where to write the pack: the program's sources and settings, which the host reads to
+    /// load the program and to compute the same program hash. An object is only ever activated
+    /// against the program it was built from
+    #[arg(long, value_name = "FILE")]
+    pub pack: PathBuf,
+    /// The target triple of the object: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
+    /// or `x86_64-pc-windows-msvc`. By default the system this `colibri` runs on, when that is
+    /// one of them. `@when(os == ..)` and `@when(arch == ..)` are decided for the target
+    #[arg(long, value_name = "TRIPLE")]
+    pub target: Option<String>,
+    /// A function to compile with everything it calls, by the name the program gives it. May be
+    /// given more than once; each is an entry with key 0 and the role 1, 2, .. in the order given
+    #[arg(long = "fn", value_name = "NAME")]
+    pub functions: Vec<String>,
+    /// For every class that implements the interface, these methods of it, as
+    /// `INTERFACE:method,method` (a method is the class's own or the interface's default). An
+    /// entry's key is the class's type number and its role the position of the method in the list
+    /// (1, 2, ..). May be given more than once
+    #[arg(long, value_name = "INTERFACE:METHODS")]
+    pub implements: Vec<String>,
+    /// An interface file (`.cbi`) describing the host's functions the program calls; may be given
+    /// more than once
+    #[arg(long = "interface", value_name = "FILE")]
+    pub interfaces: Vec<PathBuf>,
+    /// Do not charge loops against the call's budget (design 7.4.4). The object records that
+    /// it has no budget, and its program hash differs from one with
+    #[arg(long)]
+    pub no_budget: bool,
+    /// Do not vectorize loops (the scalar code is the reference). The hash differs
+    #[arg(long)]
+    pub no_vectorize: bool,
+    /// ThreadSanitizer hook mode: a test configuration, never for a production runner, which
+    /// refuses the object (the hash differs)
+    #[arg(long)]
+    pub tsan: bool,
+    /// The object is for a plugin built with the debug audit of the allocator (design 6.4): the
+    /// code is the same and the hash differs, so the two builds are never mistaken
+    #[arg(long)]
+    pub rt_audit: bool,
+    /// The most stack bytes an entry may use (design 7.4.8); the build fails over it
+    #[arg(long, value_name = "BYTES")]
+    pub stack_limit: Option<u64>,
+    /// Put the object's four symbols in the dynamic symbol table of a shared library (for
+    /// `dlsym`: a test or a C host) and not only for the linker
+    #[arg(long)]
+    pub dynamic_exports: bool,
+    /// Host functions (`module.name`) whose result is the number of frames of a call: the budget
+    /// of a loop up to it grows with the frames. May be given more than once
+    #[arg(long = "budget-frames-fn", value_name = "NAME")]
+    pub frames_fns: Vec<String>,
+    /// Host functions whose result is the number of events of a call
+    #[arg(long = "budget-events-fn", value_name = "NAME")]
+    pub events_fns: Vec<String>,
+    /// What the length of a `Buffer` is proportional to: `frames` or `events`
+    #[arg(long = "budget-buffer-len", value_name = "SCALE")]
+    pub buffer_len: Option<String>,
+    /// The multiple applied to the estimate of the budget (default 4)
+    #[arg(long = "budget-safety", value_name = "N")]
+    pub budget_safety: Option<u64>,
+    /// How many iterations a loop whose count is not known is taken to run (default 1048576)
+    #[arg(long = "budget-unknown-trip", value_name = "N")]
+    pub budget_unknown_trip: Option<u64>,
+    /// The most frames a call has, for a loop over the frames inside a loop over the events
+    /// (default 8192)
+    #[arg(long = "budget-max-frames", value_name = "N")]
+    pub budget_max_frames: Option<u64>,
+    /// The most events a call has (default 1024)
+    #[arg(long = "budget-max-events", value_name = "N")]
+    pub budget_max_events: Option<u64>,
+    /// Replace the derived base of the budget of every entry
+    #[arg(long = "budget-base", value_name = "N")]
+    pub budget_base: Option<u64>,
+    /// Replace the derived per-frame part of the budget of every entry
+    #[arg(long = "budget-per-frame", value_name = "N")]
+    pub budget_per_frame: Option<u64>,
+    /// Replace the derived per-event part of the budget of every entry
+    #[arg(long = "budget-per-event", value_name = "N")]
+    pub budget_per_event: Option<u64>,
+}
+
+/// The options of the command, with the paths borrowed.
+pub struct Options<'a> {
+    pub args: &'a RtArgs,
+    pub deps: DepFlags,
+}
+
+/// Runs the command.
+pub fn build(options: &Options<'_>) -> ExitCode {
+    match imp::try_build(options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(code) => code,
+    }
+}
+
+/// The `@when` platform of an object for `triple`, or `None` for a triple that is not a target.
+pub fn platform_of(triple: &str) -> Option<(&'static str, &'static str)> {
+    match triple {
+        "x86_64-unknown-linux-gnu" => Some(("linux", "x86_64")),
+        "aarch64-unknown-linux-gnu" => Some(("linux", "aarch64")),
+        "x86_64-pc-windows-msvc" => Some(("windows", "x86_64")),
+        _ => None,
+    }
+}
+
+/// The triple of the system this `colibri` runs on, when it is a target of an object.
+pub fn host_triple() -> Option<&'static str> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("x86_64-unknown-linux-gnu")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("aarch64-unknown-linux-gnu")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("x86_64-pc-windows-msvc")
+    } else {
+        None
+    }
+}
+
+/// The triple the command builds for: the flag, or the host's.
+pub fn chosen_triple(args: &RtArgs) -> Result<&'static str, String> {
+    const LIST: &str =
+        "x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-pc-windows-msvc";
+    match &args.target {
+        Some(t) => [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+        ]
+        .into_iter()
+        .find(|k| k == t)
+        .ok_or_else(|| format!("`{t}` is not a target of an object; they are {LIST}")),
+        None => host_triple().ok_or_else(|| {
+            format!("this system is not a target of an object: choose one with `--target` ({LIST})")
+        }),
+    }
+}
+
+#[cfg(not(feature = "aot"))]
+mod imp {
+    use super::*;
+
+    pub(super) fn try_build(_: &Options<'_>) -> Result<(), ExitCode> {
+        eprintln!(
+            "error: this `colibri` was built without the `aot` feature, which `build-rt` needs \
+             (build it with `cargo build --features aot`)"
+        );
+        Err(ExitCode::from(2))
+    }
+}
+
+#[cfg(feature = "aot")]
+mod imp {
+    use std::fs;
+    use std::io::{IsTerminal, Write};
+
+    use colibri_runtime::{self as colibri, RecordingFs};
+    use colibri_vm::aot::{
+        self, BudgetPolicy, EntrySpec, Exports, ObjectSpec, RootSpec, Scale, Target,
+    };
+
+    use super::*;
+    use crate::buildcmd::{self, fail};
+    use crate::pack::PackDisk;
+
+    pub(super) fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
+        let args = options.args;
+        let triple = chosen_triple(args).map_err(fail)?;
+        let target = Target::from_triple(triple).expect("a target of an object");
+        let roots = roots_of(args).map_err(fail)?;
+        let policy = policy_of(args).map_err(fail)?;
+        let path = args.file.clone().unwrap_or_else(|| PathBuf::from("."));
+        crate::depscmd::prepare(&path, options.deps)?;
+        for (what, out) in [("object", &args.object), ("pack", &args.pack)] {
+            if out.is_dir() {
+                return Err(fail(format!(
+                    "the {what} output `{}` is a folder: give a file",
+                    out.display()
+                )));
+            }
+        }
+        if same_file(&args.object, &args.pack) {
+            return Err(fail("`--object` and `--pack` are the same file"));
+        }
+
+        // Check the program (nothing of it runs), and keep the files it read.
+        let color = std::io::stderr().is_terminal();
+        let mut interfaces = Vec::new();
+        for file in &args.interfaces {
+            match colibri::Interface::read(file) {
+                Ok(i) => interfaces.push(i),
+                Err(e) => {
+                    eprint!("{}", e.render(color));
+                    return Err(ExitCode::from(1));
+                }
+            }
+        }
+        let config = colibri::CheckConfig {
+            stack_budget: crate::NATIVE_STACK_BUDGET,
+            interfaces,
+            caps: crate::checkcmd::granted(),
+            cfg: crate::build_cfg(),
+            sources: colibri_std::sources(),
+        };
+        let names: Vec<String> = colibri_std::MODULES
+            .iter()
+            .map(|m| format!("std.{m}"))
+            .collect();
+        let recorder = RecordingFs::new(&colibri::DiskFs);
+        let (report, program) = match colibri::check_program_lazy_on(
+            &recorder,
+            &path,
+            &config,
+            &names,
+            &mut colibri_std::interface,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprint!("{}", e.render(color));
+                return Err(ExitCode::from(1));
+            }
+        };
+        eprint!("{}", report.render(color));
+        let warnings = report.diagnostics.iter().filter(|d| !d.is_error()).count();
+        let Some(program) = program.filter(|_| !report.has_errors()) else {
+            return Err(ExitCode::from(1));
+        };
+        if crate::deny_warnings() && warnings > 0 {
+            crate::say_warnings_denied(warnings);
+            return Err(ExitCode::from(1));
+        }
+
+        // The pack, in memory, and the hash of it.
+        let reads = recorder.into_files();
+        let pack = buildcmd::make_pack(&path, reads, &args.pack)?;
+        if let Some(name) = buildcmd::clobbers(&args.object, &pack, &path)
+            .or_else(|| buildcmd::clobbers(&args.pack, &pack, &path))
+        {
+            return Err(fail(format!("an output is the source file `{name}`")));
+        }
+        let head = pack
+            .program_bytes()
+            .map_err(|e| fail(format!("cannot make the pack: {e}")))?;
+        let mut compiler = aot::Options {
+            budget: !args.no_budget,
+            vectorize: !args.no_vectorize,
+            tsan: args.tsan,
+            rt_audit: args.rt_audit,
+            budget_policy: policy,
+            ..aot::Options::default()
+        };
+        if let Some(limit) = args.stack_limit {
+            compiler.stack_limit = limit;
+        }
+        let hash = compiler
+            .program_hash(&head, colibri_vm::activate::VERSION)
+            .map_err(|e| fail(format!("cannot compute the program hash: {e}")))?;
+
+        // The roots, then the object.
+        let entries: Vec<EntrySpec> = aot::resolve_roots(&program, &roots).map_err(fail)?;
+        let mut spec = ObjectSpec::new(target, &hash, &entries);
+        spec.options = compiler;
+        spec.exports = if args.dynamic_exports {
+            Exports::Dynamic
+        } else {
+            Exports::Hidden
+        };
+        let sources = report.sources;
+        let line_of = |span: colibri_syntax::Span| {
+            if sources.contains(span.file) {
+                sources.line_col(span.file, span.start).0
+            } else {
+                0
+            }
+        };
+        let emitted = aot::emit_object(&program, &spec, &line_of).map_err(|e| {
+            // A form with no compiled form is a build error that says where; the others say
+            // what the compiler found.
+            fail(match e {
+                aot::Error::Refused(r) => format!("not compilable: {r}"),
+                other => other.to_string(),
+            })
+        })?;
+
+        write_file(&args.object, |f| f.write_all(&emitted.bytes))?;
+        write_file(&args.pack, |f| {
+            let mut out = std::io::BufWriter::new(f);
+            pack.write_to(&mut out, 0).map_err(std::io::Error::other)?;
+            out.flush()
+        })?;
+
+        let c = &emitted.compiled;
+        eprintln!(
+            "built {} ({} bytes, {triple}) and {}",
+            args.object.display(),
+            emitted.bytes.len(),
+            args.pack.display()
+        );
+        eprintln!("  program hash {}", hex(&hash));
+        eprintln!(
+            "  {} entr{}, {} function{} compiled; stack bound {} bytes (limit {})",
+            entries.len(),
+            if entries.len() == 1 { "y" } else { "ies" },
+            c.functions.len(),
+            if c.functions.len() == 1 { "" } else { "s" },
+            c.stack.bound,
+            spec.options.stack_limit,
+        );
+        for e in &entries {
+            let name = &program.fns[e.root.0 as usize].name;
+            let hint = c.budget.get(&e.root).copied().unwrap_or_default();
+            if args.no_budget {
+                eprintln!("  entry {name} (key {}, role {}): no budget", e.key, e.role);
+            } else {
+                eprintln!(
+                    "  entry {name} (key {}, role {}): budget {} + {}/frame + {}/event",
+                    e.key, e.role, hint.base, hint.per_frame, hint.per_event
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The roots the flags name.
+    pub(super) fn roots_of(args: &RtArgs) -> Result<Vec<RootSpec>, String> {
+        let mut roots: Vec<RootSpec> = args
+            .functions
+            .iter()
+            .map(|f| RootSpec::Function(f.clone()))
+            .collect();
+        for text in &args.implements {
+            let Some((interface, methods)) = text.split_once(':') else {
+                return Err(format!(
+                    "`--implements {text}`: write it as `INTERFACE:method,method`"
+                ));
+            };
+            let methods: Vec<String> = methods
+                .split(',')
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if interface.is_empty() || methods.is_empty() {
+                return Err(format!(
+                    "`--implements {text}`: write it as `INTERFACE:method,method`"
+                ));
+            }
+            roots.push(RootSpec::Implementors {
+                interface: interface.to_string(),
+                methods,
+            });
+        }
+        if roots.is_empty() {
+            return Err("no root: name what to compile with `--fn` or `--implements`".to_string());
+        }
+        Ok(roots)
+    }
+
+    /// The budget policy the flags make.
+    pub(super) fn policy_of(args: &RtArgs) -> Result<BudgetPolicy, String> {
+        let mut p = BudgetPolicy::default();
+        if let Some(n) = args.budget_safety {
+            if n == 0 {
+                return Err("`--budget-safety` must be at least 1".to_string());
+            }
+            p.safety = n;
+        }
+        p.unknown_trip = args.budget_unknown_trip.unwrap_or(p.unknown_trip);
+        p.max_frames = args.budget_max_frames.unwrap_or(p.max_frames);
+        p.max_events = args.budget_max_events.unwrap_or(p.max_events);
+        p.frames_fns = args.frames_fns.clone();
+        p.events_fns = args.events_fns.clone();
+        p.buffer_len = match args.buffer_len.as_deref() {
+            None => None,
+            Some("frames") => Some(Scale::Frames),
+            Some("events") => Some(Scale::Events),
+            Some(other) => {
+                return Err(format!(
+                    "`--budget-buffer-len {other}`: it is `frames` or `events`"
+                ));
+            }
+        };
+        p.overrides = [
+            args.budget_base,
+            args.budget_per_frame,
+            args.budget_per_event,
+        ];
+        Ok(p)
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn same_file(a: &Path, b: &Path) -> bool {
+        a == b
+            || fs::canonicalize(a)
+                .ok()
+                .zip(fs::canonicalize(b).ok())
+                .is_some_and(|(a, b)| a == b)
+    }
+
+    /// Writes `out` through a file made new beside it and moved into place, so that a failure
+    /// leaves nothing half-written and a file that is being read is not written into.
+    fn write_file(
+        out: &Path,
+        write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+    ) -> Result<(), ExitCode> {
+        let cannot = |e: std::io::Error| fail(format!("cannot write `{}`: {e}", out.display()));
+        let (mut file, tmp) = buildcmd::create_temp(out).map_err(cannot)?;
+        let result = write(&mut file)
+            .and_then(|()| file.sync_all())
+            .map_err(cannot);
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&tmp, out).map_err(cannot));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
+#[cfg(all(test, feature = "aot"))]
+mod tests {
+    use super::*;
+
+    fn args() -> RtArgs {
+        RtArgs {
+            file: None,
+            object: PathBuf::from("o"),
+            pack: PathBuf::from("p"),
+            target: None,
+            functions: Vec::new(),
+            implements: Vec::new(),
+            interfaces: Vec::new(),
+            no_budget: false,
+            no_vectorize: false,
+            tsan: false,
+            rt_audit: false,
+            stack_limit: None,
+            dynamic_exports: false,
+            frames_fns: Vec::new(),
+            events_fns: Vec::new(),
+            buffer_len: None,
+            budget_safety: None,
+            budget_unknown_trip: None,
+            budget_max_frames: None,
+            budget_max_events: None,
+            budget_base: None,
+            budget_per_frame: None,
+            budget_per_event: None,
+        }
+    }
+
+    #[test]
+    fn the_roots_are_read_from_the_flags_and_a_bad_one_says_how_to_write_it() {
+        let mut a = args();
+        assert!(imp::roots_of(&a).unwrap_err().contains("no root"));
+        a.functions = vec!["f".into()];
+        a.implements = vec!["Block:process, reset".into()];
+        let roots = imp::roots_of(&a).unwrap();
+        assert_eq!(roots.len(), 2);
+        for bad in ["Block", "Block:", ":m", ""] {
+            a.implements = vec![bad.into()];
+            assert!(
+                imp::roots_of(&a).unwrap_err().contains("INTERFACE:method"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_policy_flags_reach_the_policy() {
+        let mut a = args();
+        a.budget_safety = Some(0);
+        assert!(imp::policy_of(&a).is_err());
+        a.budget_safety = Some(8);
+        a.budget_base = Some(5);
+        a.frames_fns = vec!["host.frames".into()];
+        a.buffer_len = Some("frames".into());
+        let p = imp::policy_of(&a).unwrap();
+        assert_eq!(p.safety, 8);
+        assert_eq!(p.overrides, [Some(5), None, None]);
+        assert_eq!(p.frames_fns, ["host.frames"]);
+        assert_eq!(p.buffer_len, Some(colibri_vm::aot::Scale::Frames));
+        a.buffer_len = Some("bytes".into());
+        assert!(imp::policy_of(&a).unwrap_err().contains("frames"));
+    }
+
+    #[test]
+    fn the_target_is_the_flag_or_the_host_and_nothing_else() {
+        let mut a = args();
+        a.target = Some("riscv64-unknown-linux-gnu".into());
+        assert!(chosen_triple(&a).unwrap_err().contains("not a target"));
+        a.target = Some("aarch64-unknown-linux-gnu".into());
+        assert_eq!(chosen_triple(&a).unwrap(), "aarch64-unknown-linux-gnu");
+        assert_eq!(
+            platform_of("x86_64-pc-windows-msvc"),
+            Some(("windows", "x86_64"))
+        );
+        assert_eq!(platform_of("aarch64-apple-darwin"), None);
+    }
+}

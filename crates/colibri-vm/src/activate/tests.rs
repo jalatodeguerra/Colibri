@@ -513,8 +513,15 @@ fn a_script_value_that_has_not_been_initialised_is_not_copied_into_the_table() {
     let object = record(&Plan::from_program(&program, &[g]));
     let make = program.fn_by_name("make").expect("make");
     let root = machine.call(&mut fiber, make, Vec::new()).expect("make");
-    let e = activate_record(&mut machine, &mut fiber, &object, &id(), root, Default::default())
-        .expect_err("not initialised");
+    let e = activate_record(
+        &mut machine,
+        &mut fiber,
+        &object,
+        &id(),
+        root,
+        Default::default(),
+    )
+    .expect_err("not initialised");
     assert_eq!(e.path, "const.SCALE");
     assert!(
         matches!(&e.reason, Reason::Object(m) if m.contains("not initialised")),
@@ -523,8 +530,15 @@ fn a_script_value_that_has_not_been_initialised_is_not_copied_into_the_table() {
     // After the load the same record activates, with the value in the table.
     machine.run_module(&mut fiber).expect("the module runs");
     let root = machine.call(&mut fiber, make, Vec::new()).expect("make");
-    let act = activate_record(&mut machine, &mut fiber, &object, &id(), root, Default::default())
-        .expect("initialised");
+    let act = activate_record(
+        &mut machine,
+        &mut fiber,
+        &object,
+        &id(),
+        root,
+        Default::default(),
+    )
+    .expect("initialised");
     assert_eq!(act.const_entries().len(), 1);
     assert_eq!(f64::from_bits(act.const_entries()[0].payload), 0.25);
     act.deactivate(&mut machine);
@@ -845,9 +859,10 @@ fn the_plan_of_a_record_carries_the_parameters_of_its_entries() {
     let back = Plan::decode(&plan.encode()).expect("decodes");
     assert_eq!(back, plan);
     // A function the program lacks is left out; a repeated entry is one.
-    let plan = r
-        .plan(&[])
-        .with_entries(&r.program, &[FnId(99_999), r.fn_id("make"), r.fn_id("make")]);
+    let plan = r.plan(&[]).with_entries(
+        &r.program,
+        &[FnId(99_999), r.fn_id("make"), r.fn_id("make")],
+    );
     assert_eq!(plan.entries.len(), 1);
     // The decoder refuses a count that the bytes cannot hold.
     let mut bytes = Plan::default().encode();

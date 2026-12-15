@@ -755,8 +755,7 @@ fn the_handle_check_for_a_parameter_reads_the_plan_and_not_the_program() {
     let h = proc_harness();
     let tick = h.fn_id("tick").0;
     // What the build records for the entry `tick(a: Atomic[int], p: ParamValues, n: int)`.
-    let mut plan =
-        Plan::from_program(&h.program, &[]).with_entries(&h.program, &[h.fn_id("tick")]);
+    let mut plan = Plan::from_program(&h.program, &[]).with_entries(&h.program, &[h.fn_id("tick")]);
     // The runner has the record and nothing else: the plan goes through its encoding.
     plan = Plan::decode(&plan.encode()).expect("the plan decodes");
     let good = syn_handle(KIND_INT);

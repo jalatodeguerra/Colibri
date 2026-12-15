@@ -15,6 +15,8 @@ colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
 colibri-std = { version = "0.1.0", path = "../colibri-std", features = ["http"] }
 colibri-lsp = { version = "0.1.0", path = "../colibri-lsp", features = ["http"] }
 colibri-dap = { version = "0.1.0", path = "../colibri-dap" }
+# `colibri build-rt` (the `aot` feature): the compiler of `@realtime` code.
+colibri-vm = { version = "0.1.0", path = "../colibri-vm", optional = true }
 serde_json = { workspace = true }
 toml = { workspace = true, features = ["parse", "preserve_order"] }
 clap = { workspace = true }
@@ -44,6 +46,10 @@ ffi = ["colibri-runtime/ffi"]
 # Embedders (`colibri-runtime`) are not affected: their `Vm` runs native code only when asked.
 native = ["colibri-runtime/native"]
 native-test-env = ["colibri-runtime/native-test-env"]
+# `colibri build-rt`: compiles the `@realtime` code of a program to an object file (realtime design 7
+# and 9.4.3). Off by default: the compiler (Cranelift) is a large dependency that the shipped binary,
+# which only runs programs, does not need; without it the command says so.
+aot = ["dep:colibri-vm", "colibri-vm/aot", "colibri-runtime/aot"]
 
 [[bin]]
 name = "colibri"
@@ -60,6 +66,9 @@ harness = false
 
 [dev-dependencies]
 libtest-mimic = "0.8.2"
+# The record of an object and the table of the runtime, for the end-to-end test of `build-rt`
+# (a linked object activated and run).
+colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", features = ["rt"] }
 
 [lints]
 workspace = true

@@ -469,15 +469,7 @@ mod tests {
             ("layout", h(b"pack", "0.1.0", 6, &o)),
             (
                 "budget",
-                h(
-                    b"pack",
-                    "0.1.0",
-                    5,
-                    &BuildOptions {
-                        budget: false,
-                        ..o
-                    },
-                ),
+                h(b"pack", "0.1.0", 5, &BuildOptions { budget: false, ..o }),
             ),
             (
                 "vectorize",
@@ -497,7 +489,15 @@ mod tests {
             ),
             (
                 "rt_audit",
-                h(b"pack", "0.1.0", 5, &BuildOptions { rt_audit: true, ..o }),
+                h(
+                    b"pack",
+                    "0.1.0",
+                    5,
+                    &BuildOptions {
+                        rt_audit: true,
+                        ..o
+                    },
+                ),
             ),
             (
                 "runtime_stack",

@@ -279,6 +279,12 @@ impl<'a> ObjectView<'a> {
         ObjectView::parse(unsafe { core::slice::from_raw_parts(ptr, total) })
     }
 
+    /// The blob this view reads (what [`ObjectView::parse`] was given), for the calls that take
+    /// the record as bytes (`Vm::activate_object`).
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
     fn slice(&self, off: usize, len: usize, what: &'static str) -> Result<&'a [u8], ObjectError> {
         off.checked_add(len)
             .and_then(|end| self.bytes.get(off..end))
