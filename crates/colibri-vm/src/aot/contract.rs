@@ -52,6 +52,31 @@ pub struct Contract {
     pub io_fault_fn_id: i32,
     pub io_fault_line: i32,
     pub io_fault_aux: i32,
+    /// `io.rt`: the word of the block that points at the [`RtTable`](colibri_rt_abi::RtTable).
+    pub io_rt: i32,
+    /// `io.rt.fns`: the word of the table that points at its entries.
+    pub rt_fns: i32,
+    /// The slot numbers (`io.rt.slot.*`).
+    pub slots: Slots,
+}
+
+/// The `RtTable` slot numbers compiled code uses, read from the layout like every other number:
+/// the table is the only way compiled code reaches the runtime (7.4.5), and an object compiled
+/// against other numbers is refused at `activate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slots {
+    /// The slots of `Op::Math`'s functions, in the order of `MathFn::ALL`.
+    pub math: [u32; 19],
+    pub floor: u32,
+    pub ceil: u32,
+    pub nearest: u32,
+    pub round: u32,
+    pub fmin: u32,
+    pub fmax: u32,
+    pub log: u32,
+    pub gcd: u32,
+    /// The first slot of the host shims of a program.
+    pub host: u32,
 }
 
 impl Contract {
@@ -82,6 +107,27 @@ impl Contract {
                  as one word, iterations first"
             ));
         }
+        let slot_of = |name: &str| -> Result<u32, String> {
+            let full = format!("rt.slot.{name}");
+            let n = get(&format!("io.{full}"))?;
+            u32::try_from(n).map_err(|_| format!("`io.{full}` does not fit a slot number"))
+        };
+        let mut math = [0u32; 19];
+        for (i, f) in colibri_check::hir::MathFn::ALL.into_iter().enumerate() {
+            math[i] = slot_of(f.name())?;
+        }
+        let slots = Slots {
+            math,
+            floor: slot_of("floor")?,
+            ceil: slot_of("ceil")?,
+            nearest: slot_of("nearest")?,
+            round: slot_of("round")?,
+            fmin: slot_of("fmin")?,
+            fmax: slot_of("fmax")?,
+            log: slot_of("log")?,
+            gcd: slot_of("gcd")?,
+            host: slot_of("host")?,
+        };
         Ok(Contract {
             value_size: off("value.size")?,
             value_word: off("value.word")?,
@@ -102,6 +148,9 @@ impl Contract {
             io_fault_fn_id: off("io.fault.fn_id")?,
             io_fault_line: off("io.fault.line")?,
             io_fault_aux: off("io.fault.aux")?,
+            io_rt: off("io.rt")?,
+            rt_fns: off("io.rt.fns")?,
+            slots,
         })
     }
 

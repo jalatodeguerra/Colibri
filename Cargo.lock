@@ -332,6 +332,9 @@ dependencies = [
 [[package]]
 name = "colibri-rt-abi"
 version = "0.1.0"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "colibri-runner-fixture"
@@ -364,8 +367,13 @@ name = "colibri-std"
 version = "0.1.0"
 dependencies = [
  "colibri-pack",
+ "colibri-rt-abi",
  "colibri-runtime",
  "colibri-syntax",
+ "colibri-vm",
+ "cranelift-codegen",
+ "cranelift-jit",
+ "cranelift-module",
  "libc",
  "libm",
  "memchr",

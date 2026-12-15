@@ -2,9 +2,11 @@
 //!
 //! Everything that is not an exact IEEE 754 operation (`sin`, `exp`, `ln`, `pow`, ...) is
 //! computed by the `libm` crate, a pure Rust port of musl's C library, so a program prints the
-//! same digits on every platform. `sqrt`, `floor`, `ceil`, `round` and the arithmetic are exact
-//! by definition and use Rust's `f64` operations; `trunc`, exact too, is a VM operation and so
-//! the `libm` function like the others.
+//! same digits on every platform. The rounding functions (`floor`, `ceil`, `round`, `trunc` and
+//! the `trunc` of `fract`) are exact, and are the `libm` crate's too: compiled `@realtime` code
+//! calls the same functions, and Rust's own are the platform's, which differ from them on the bits
+//! of a signaling NaN. `sqrt` and the arithmetic are IEEE 754 operations, the same instruction in
+//! both.
 
 use colibri_runtime::{Ctx, Error, Vm};
 
@@ -48,9 +50,9 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         )*};
     }
     unary! {
-        "sqrt" => f64::sqrt, "floor" => f64::floor, "ceil" => f64::ceil,
-        "round" => f64::round,
-        "fract" => |x: f64| x - x.trunc(),
+        "sqrt" => f64::sqrt, "floor" => libm::floor, "ceil" => libm::ceil,
+        "round" => libm::round,
+        "fract" => |x: f64| x - libm::trunc(x),
         "radians" => |degrees: f64| degrees * (std::f64::consts::PI / 180.0),
         "degrees" => |radians: f64| radians * (180.0 / std::f64::consts::PI),
         "signf" => |x: f64| if x.is_nan() || x == 0.0 { x } else { x.signum() },

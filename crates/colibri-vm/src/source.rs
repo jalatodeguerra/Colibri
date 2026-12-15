@@ -133,6 +133,24 @@ pub(crate) fn check_source_with_stack_budget(
     src: &str,
     stack_budget: usize,
 ) -> Result<(Program, SourceMap), String> {
+    check_source_against(src, stack_budget, &HostEnv::new())
+}
+
+/// [`check_source_with_stack_budget`] against the interfaces of a host (the tests of the
+/// ahead-of-time compiler, whose host functions are written in the test).
+#[cfg(all(test, aot_tier))]
+pub(crate) fn check_source_with_host(
+    src: &str,
+    host: &HostEnv,
+) -> Result<(Program, SourceMap), String> {
+    check_source_against(src, DEFAULT_STACK_BUDGET, host)
+}
+
+fn check_source_against(
+    src: &str,
+    stack_budget: usize,
+    host: &HostEnv,
+) -> Result<(Program, SourceMap), String> {
     let mut fs = MemoryFs::new();
     fs.insert("main.colibri", src);
     let mut sources = SourceMap::new();
@@ -140,7 +158,7 @@ pub(crate) fn check_source_with_stack_budget(
         &fs,
         &mut sources,
         Entry::File(Path::new("main.colibri")),
-        &[],
+        &host.named_modules(),
         LoadOptions::default(),
     )
     .map_err(|e| format!("{}: {}", e.path, e.message))?;
@@ -150,7 +168,7 @@ pub(crate) fn check_source_with_stack_budget(
         let checked = colibri_check::check_modules_with(
             &loaded.inputs(),
             &loaded.packages,
-            &HostEnv::new(),
+            host,
             stack_budget,
             CheckOptions::default(),
         );

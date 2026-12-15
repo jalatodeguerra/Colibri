@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::Rc;
 
-use colibri_check::hir::{BinOp, CmpOp, FnId, Lit, Operand, Program, TypeDefKind};
+use colibri_check::hir::{BinOp, CmpOp, FnId, HostFnId, Lit, Operand, Program, TypeDefKind};
 use colibri_check::types::{IntTy, Ty, TypeId};
 use colibri_core::value::Value as CoValue;
 
@@ -59,8 +59,33 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
         Ty::Float => Kind::Float,
         Ty::Bool => Kind::Bool,
         Ty::Unit => Kind::Unit,
+        Ty::Adt(id, _) if colibri_check::types::is_buffer_family(*id) => {
+            return Err(format!(
+                "`{}` has no compiled form yet: buffers, and the `(ptr, len)` pair of a view, \
+                 are row 8 of the plan",
+                ty.render(&p.types)
+            ));
+        }
         Ty::Adt(id, args) if args.is_empty() => match &p.types[id.0 as usize].kind {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
+            TypeDefKind::HostClass => {
+                let name = &p.types[id.0 as usize].name;
+                return Err(
+                    if matches!(name.as_str(), "AudioIO" | "Events" | "Transport") {
+                        format!(
+                            "`{name}` has no compiled form yet: its accessors lower to loads from \
+                         the `IoBlock` (design 3.6), which come with the compiled buffers (row \
+                         8) and the `clap` package that declares the class; not yet built"
+                        )
+                    } else {
+                        format!(
+                            "`{name}` is a host class: a `Value::Host` is never an argument, a \
+                         receiver or a node of the graph of compiled code (design 8.3); take the \
+                         numbers it needs"
+                        )
+                    },
+                );
+            }
             _ => {
                 return Err(format!(
                     "no compiled form for the type {}",
@@ -185,6 +210,12 @@ pub(super) struct FnInfo<'a> {
     pub effs: Vec<Option<Eff>>,
     /// The functions it calls.
     pub calls: BTreeSet<FnId>,
+    /// The host functions it calls through a shim (a slot of the table numbered from
+    /// `slot::HOST`).
+    pub shims: BTreeSet<HostFnId>,
+    /// Whether it calls anything through the `RtTable` (a wrapper or a shim): the stack bound
+    /// adds the run-time functions' documented maximum below such a function.
+    pub uses_table: bool,
     /// The line of each instruction (0: none).
     pub lines: Vec<u32>,
 }
@@ -268,6 +299,8 @@ impl<'a> FnInfo<'a> {
             states: Vec::new(),
             effs: Vec::new(),
             calls: BTreeSet::new(),
+            shims: BTreeSet::new(),
+            uses_table: false,
             lines,
         })
     }
@@ -327,7 +360,7 @@ impl<'a> FnInfo<'a> {
     pub fn call_site(&self, site: u16) -> Result<FnId, String> {
         match self.chunk.sites.get(usize::from(site)) {
             Some(Site::Call(f)) => Ok(*f),
-            Some(Site::Host(..)) => Err("a call of a host function (no realtime shim yet)".into()),
+            Some(Site::Host(..)) => Err("a host function is called through `CallHost`".into()),
             Some(other) => Err(format!(
                 "a call that is not a direct call of a function: {other:?}"
             )),
@@ -548,6 +581,32 @@ impl<'a> FnInfo<'a> {
                 }
                 defs.push((d, kind_of(self.prog, &callee.sig.ret)?));
             }
+            Op::Math { f, d, a, b } => {
+                need(st, a, &Float)?;
+                if f.arity() == 2 {
+                    need(st, b, &Float)?;
+                }
+                defs.push((d, Float));
+            }
+            Op::CallHost { d, base, site } => {
+                let call = super::host::host_call(self.prog, &self.chunk, site)?;
+                for (k, want) in call.params.iter().enumerate() {
+                    need(st, base + k as u16, want)
+                        .map_err(|e| format!("argument {k} of {}: {e}", call.name))?;
+                }
+                defs.push((d, call.ret));
+            }
+            Op::Intrinsic { d, base, site } => {
+                let call = super::host::num_call(&self.chunk, site)?;
+                for (k, want) in call.params.iter().enumerate() {
+                    need(st, base + k as u16, want)?;
+                }
+                // The intrinsic consumes its arguments (scalars: nothing to release).
+                for k in 0..call.params.len() as u16 {
+                    defs.push((base + k, Unit));
+                }
+                defs.push((d, call.ret));
+            }
             Op::Return { s } | Op::ReturnCopy { s } => {
                 let got = rd(st, s)?;
                 if *got != self.ret {
@@ -671,11 +730,34 @@ impl<'a> FnInfo<'a> {
             self.effs[pc] = Some(eff);
         }
         for pc in 0..self.code.len() {
-            if self.states[pc].is_some()
-                && let Op::Call { site, .. } = self.code[pc]
-            {
-                let f = self.call_site(site).map_err(|e| self.refusal(pc, e))?;
-                self.calls.insert(f);
+            if self.states[pc].is_none() {
+                continue;
+            }
+            match self.code[pc] {
+                Op::Call { site, .. } => {
+                    let f = self.call_site(site).map_err(|e| self.refusal(pc, e))?;
+                    self.calls.insert(f);
+                }
+                Op::CallHost { site, .. } => {
+                    let call = super::host::host_call(self.prog, &self.chunk, site)
+                        .map_err(|e| self.refusal(pc, e))?;
+                    match call.lowering {
+                        super::host::Lowering::Shim => {
+                            self.shims.insert(call.id);
+                            self.uses_table = true;
+                        }
+                        super::host::Lowering::Math(m) => {
+                            self.uses_table |= super::lower::math_host_uses_table(m);
+                        }
+                    }
+                }
+                Op::Math { .. } => self.uses_table = true,
+                Op::Intrinsic { site, .. } => {
+                    let call = super::host::num_call(&self.chunk, site)
+                        .map_err(|e| self.refusal(pc, e))?;
+                    self.uses_table |= super::lower::num_method_uses_table(call.m, call.num);
+                }
+                _ => {}
             }
         }
         Ok(())

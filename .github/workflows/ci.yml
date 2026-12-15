@@ -459,6 +459,8 @@ jobs:
       - run: cargo clippy -p colibri-vm --features aot --all-targets -- -D warnings
       - name: The ahead-of-time compiler
         run: 'bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features aot --lib aot::'
+      - name: The run-time functions of compiled code (the table's wrappers, `rt_shim!`)
+        run: bash .github/scripts/ci-test.sh cargo test -p colibri-rt-abi --features rt
       - name: VM tests with the native tier built in (and the differential tests)
         run: bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env --no-fail-fast
       - name: VM tests with every chunk compiled

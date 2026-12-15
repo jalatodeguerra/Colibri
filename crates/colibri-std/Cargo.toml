@@ -75,6 +75,16 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Network
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
+# The differential test of the `math` functions in compiled `@realtime` code (`tests/math_compiled.rs`)
+# compiles a program with `colibri_vm::aot` into an in-process JIT module, on the targets that have
+# the compiler (the same list as `colibri-vm`'s).
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_pointer_width = "64", not(target_family = "wasm"), not(all(windows, target_arch = "aarch64")), not(all(target_os = "macos", target_arch = "x86_64"))))'.dev-dependencies]
+colibri-vm = { version = "0.1.0", path = "../colibri-vm", features = ["aot"] }
+colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", features = ["rt"] }
+cranelift-codegen = { version = "=0.138.0", default-features = false, features = ["std", "unwind", "host-arch"] }
+cranelift-jit = { version = "=0.138.0", default-features = false }
+cranelift-module = { version = "=0.138.0", default-features = false }
+
 [dev-dependencies]
 colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
 # A WebSocket peer that is not Colibri, for the tests of `websocket` (it has its own handshake and

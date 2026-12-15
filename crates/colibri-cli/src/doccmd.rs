@@ -79,7 +79,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "math",
-        "Math functions and constants. Every function can be called from `@realtime` code.",
+        "Math functions and constants. Every function can be called from `@realtime` code, where it gives the same bits as in the interpreter. The `float` methods `min` and `max` ignore a `nan` operand and take `-0.0` and `0.0` for equal zeros.",
     ),
     (
         "net",
