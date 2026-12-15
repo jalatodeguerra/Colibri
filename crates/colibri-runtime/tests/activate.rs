@@ -176,6 +176,11 @@ mod activation {
     /// (`consts` are module values by name), no code. What `colibri build --clap` links into a
     /// plugin, minus the functions.
     fn record(vm: &colibri::Vm, consts: &[&str]) -> Vec<u8> {
+        record_with_shims(vm, consts, &[0; 4])
+    }
+
+    /// [`record`] whose code calls the host functions of the shim table `shims`.
+    fn record_with_shims(vm: &colibri::Vm, consts: &[&str], shims: &[u8]) -> Vec<u8> {
         use colibri_vm::activate::{Plan, contract_layout};
         let options = options().encode();
         let program = vm.program().expect("a program is loaded");
@@ -190,7 +195,7 @@ mod activation {
         colibri_rt_abi::object::build_blob(&colibri_rt_abi::object::BlobParts {
             layout_hash: layout.hash(),
             layout: &layout.to_bytes(),
-            program_hash: &id().hash(&options),
+            program_hash: &id().hash(&options, shims),
             entries: &[],
             fns: &[],
             stack_bound: 0,
@@ -198,6 +203,7 @@ mod activation {
             options: &options,
             literals: &[],
             plan: &Plan::from_program(program, &ids).encode(),
+            shims,
         })
         .expect("a record")
         .0
@@ -364,6 +370,58 @@ mod activation {
         vm.deactivate(act);
     }
 
+    /// A host that is not `colibri` gives its shims by name; the record says which the code calls
+    /// and with what signature, and a host without them, or with another signature, never runs
+    /// the code.
+    #[test]
+    fn a_record_whose_code_calls_a_host_function_needs_the_hosts_shim() {
+        use colibri::{RtShim, ShimTy};
+        extern "C" fn gain() {}
+        let shims =
+            colibri_rt_abi::object::encode_shim_table(&[colibri_rt_abi::object::ShimSpec {
+                name: "host.gain",
+                params: &[ShimTy::Float],
+                ret: ShimTy::Float,
+            }])
+            .unwrap();
+        let (mut vm, slot) = vm();
+        let object = record_with_shims(&vm, &[], &shims);
+        // `activate_object` is a host with no shims.
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let err = vm
+            .activate_object(root, &object, &id())
+            .err()
+            .expect("no shim for host.gain");
+        assert_eq!(err.path, "object");
+        assert!(
+            matches!(&err.reason, colibri::ActivateReason::Shim(m) if m.contains("`host.gain`")),
+            "{err}"
+        );
+        assert_eq!(drops(&mut vm), 1, "the graph was released");
+        let shim = |ret| RtShim {
+            ptr: gain as *const (),
+            params: &[ShimTy::Float],
+            ret,
+        };
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let err = vm
+            .activate_object_with_shims(root, &object, &id(), &|_| Some(shim(ShimTy::Int)))
+            .err()
+            .expect("another signature");
+        assert!(
+            matches!(&err.reason, colibri::ActivateReason::Shim(m) if m.contains("another interface")),
+            "{err}"
+        );
+        assert_eq!(drops(&mut vm), 2);
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let act = vm
+            .activate_object_with_shims(root, &object, &id(), &|name| {
+                (name == "host.gain").then(|| shim(ShimTy::Float))
+            })
+            .expect("the host the code was built for");
+        vm.deactivate(act);
+    }
+
     #[test]
     fn the_handle_check_of_an_argument_needs_the_record_and_not_the_program() {
         use colibri_vm::activate::Plan;
@@ -377,7 +435,7 @@ mod activation {
         let object = colibri_rt_abi::object::build_blob(&colibri_rt_abi::object::BlobParts {
             layout_hash: layout.hash(),
             layout: &layout.to_bytes(),
-            program_hash: &id().hash(&options),
+            program_hash: &id().hash(&options, &[0; 4]),
             entries: &[],
             fns: &[],
             stack_bound: 0,
@@ -385,6 +443,7 @@ mod activation {
             options: &options,
             literals: &[],
             plan: &plan.encode(),
+            shims: &[0; 4],
         })
         .unwrap()
         .0;

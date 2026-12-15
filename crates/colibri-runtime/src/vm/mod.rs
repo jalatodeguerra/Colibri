@@ -62,7 +62,7 @@ mod worker;
 
 pub use activate::{
     ActivateError, ActivateReason, Activation, ActivationPlan, ActivationStats, HashMismatch,
-    ParamPlan, PlanError, ProgramId, check_handle_param, plan_of, program_id,
+    ParamPlan, PlanError, ProgramId, RtShim, ShimTy, check_handle_param, plan_of, program_id,
 };
 pub use activate::{QuiesceError, QuiesceReport};
 pub use builder::VmBuilder;

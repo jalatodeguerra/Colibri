@@ -789,6 +789,24 @@ impl RtTableBuilder {
         Ok(self)
     }
 
+    /// Sets every host shim an object calls, from its shim table (format 5,
+    /// [`crate::object`]): `shim_of` is asked for each by its `module.name` and must give one
+    /// with the signature the code was compiled against. This is how a host that is not
+    /// `colibri` fills the host slots, which it cannot number itself; `activate` checks the same
+    /// table ([`ObjectView::check_shims`](crate::object::ObjectView::check_shims)).
+    pub fn with_object_shims(
+        &mut self,
+        object: &crate::object::ObjectView<'_>,
+        shim_of: &dyn Fn(&str) -> Option<RtShim>,
+    ) -> Result<&mut Self, TableError> {
+        for s in object.shims() {
+            let shim = shim_of(s.name).ok_or_else(|| TableError::Missing(s.name.into()))?;
+            let params: Vec<ShimTy> = s.params().collect();
+            self.host(s.index, s.name, &shim, &params, s.ret)?;
+        }
+        Ok(self)
+    }
+
     /// The table, with a stable address.
     pub fn finish(self) -> RtTableBuf {
         let fns = self.fns.into_boxed_slice();

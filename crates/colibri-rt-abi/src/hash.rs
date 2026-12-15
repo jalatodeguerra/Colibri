@@ -1,7 +1,7 @@
 //! The program hash (real-time design 7.2): the identity of a compiled object and of the pack it
 //! was compiled from, computable by anyone who has the pack bytes, **without the compiler**.
 //!
-//! `H(pack bytes, colibri version, compiler options, layout numbers)`. The build computes it from
+//! `H(pack bytes, colibri version, compiler options, layout numbers, host shim table)`. The build computes it from
 //! the pack it is about to write and records it in the object; the runner recomputes it from the
 //! pack it reads and from its own version and layout numbers, and `activate` refuses an object
 //! whose recorded hash differs ([`ProgramId`]). A stale object, an object of another `colibri` build and an object
@@ -24,14 +24,18 @@
 //! u32  object abi (colibri_rt_abi::object::OBJECT_ABI)
 //! u32  IoBlock abi (IOBLOCK_ABI)
 //! u64  layout hash (the hash of the layout numbers, colibri_core::layout)
-//! then, each as u64 length and the bytes: the colibri version, the options, the pack bytes
+//! then, each as u64 length and the bytes: the colibri version, the options, the shim table,
+//! the pack bytes
 //! ```
 //!
 //! every integer little-endian. The options are [`BuildOptions::encode`], 48 bytes whose layout
-//! is fixed (below), so the same options always make the same bytes. The object record holds the
-//! options bytes it was built with, so a runner recomputes the hash from them without knowing
-//! what each option means; it decodes them ([`BuildOptions::decode`]) only to apply its own
-//! policy (a production runner refuses a hook-mode object, for example).
+//! is fixed (below), so the same options always make the same bytes. The shim table is the
+//! record's (format 5, [`crate::object`]): which host function each host slot of the table holds
+//! and its signature, which the interface files of the build decided and the pack does not hold.
+//! The object record holds the options and the shim table it was built with, so a runner
+//! recomputes the hash from them without knowing what each option means; it decodes the options
+//! ([`BuildOptions::decode`]) only to apply its own policy (a production runner refuses a
+//! hook-mode object, for example), and checks its own shims against the table at `activate`.
 //!
 //! The hash is **not** a security feature (nothing here is keyed or signed): it detects a pairing
 //! of an object with a program it was not made from, by accident.
@@ -39,7 +43,9 @@
 use core::fmt;
 
 /// The version of the encoding above. A change of it changes every hash.
-pub const HASH_FORMAT: u32 = 1;
+///
+/// 2: the shim table is hashed, after the options.
+pub const HASH_FORMAT: u32 = 2;
 /// The size of the options as [`BuildOptions::encode`] writes them.
 pub const OPTIONS_LEN: usize = 48;
 pub use crate::object::PROGRAM_HASH_LEN;
@@ -114,7 +120,7 @@ impl BuildOptions {
 }
 
 /// What a runner knows without the compiler, to compare with an object's recorded hash: the
-/// inputs of [`program_hash`] but the options (the object holds those).
+/// inputs of [`program_hash`] but the options and the shim table (the object holds those).
 #[derive(Clone, Copy, Debug)]
 pub struct ProgramId<'a> {
     /// The bytes of the pack that name the program (see the module documentation).
@@ -127,21 +133,23 @@ pub struct ProgramId<'a> {
 }
 
 impl ProgramId<'_> {
-    /// The hash with `options` (the 48 bytes of [`BuildOptions::encode`], as a record holds them).
-    pub fn hash(&self, options: &[u8]) -> [u8; PROGRAM_HASH_LEN] {
-        program_hash_with(self.pack, self.version, self.layout_hash, options)
+    /// The hash with `options` (the 48 bytes of [`BuildOptions::encode`]) and `shims` (the shim
+    /// table), as a record holds them.
+    pub fn hash(&self, options: &[u8], shims: &[u8]) -> [u8; PROGRAM_HASH_LEN] {
+        program_hash_with(self.pack, self.version, self.layout_hash, options, shims)
     }
 }
 
 /// The program hash for `pack` (the bytes the module documentation names), the `version` of
-/// `colibri`, the layout hash and the options of the build.
+/// `colibri`, the layout hash, the options of the build and the shim table of the code.
 pub fn program_hash(
     pack: &[u8],
     version: &str,
     layout_hash: u64,
     options: &BuildOptions,
+    shims: &[u8],
 ) -> [u8; PROGRAM_HASH_LEN] {
-    program_hash_with(pack, version, layout_hash, &options.encode())
+    program_hash_with(pack, version, layout_hash, &options.encode(), shims)
 }
 
 /// [`program_hash`] with the options as bytes (what a record holds).
@@ -150,6 +158,7 @@ pub fn program_hash_with(
     version: &str,
     layout_hash: u64,
     options: &[u8],
+    shims: &[u8],
 ) -> [u8; PROGRAM_HASH_LEN] {
     let mut h = Sha256::new();
     h.update(DOMAIN);
@@ -157,7 +166,7 @@ pub fn program_hash_with(
     h.update(&crate::object::OBJECT_ABI.to_le_bytes());
     h.update(&crate::IOBLOCK_ABI.to_le_bytes());
     h.update(&layout_hash.to_le_bytes());
-    for part in [version.as_bytes(), options, pack] {
+    for part in [version.as_bytes(), options, shims, pack] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
@@ -173,7 +182,8 @@ pub enum HashMismatch {
     /// sanitizer hooks).
     HookMode,
     /// The hash recomputed from the pack, this build's version and layout and the record's
-    /// options is not the record's: another program, another `colibri`, or a layout that moved.
+    /// options and shim table is not the record's: another program, another `colibri`, or a
+    /// layout that moved.
     Differs,
 }
 
@@ -188,18 +198,19 @@ impl fmt::Display for HashMismatch {
             HashMismatch::Differs => f.write_str(
                 "the object was not made from this program by this colibri: the program hash it \
                  recorded is not the one computed from the pack, this colibri's version and \
-                 layout, and the options it records (a stale object, another colibri build, or \
-                 other build options)",
+                 layout, and the options and host shims it records (a stale object, another \
+                 colibri build, or other build options)",
             ),
         }
     }
 }
 
 /// Compares the hash an object recorded with the one computed from `id` and the object's own
-/// options bytes (`allow_hook_mode` is for the sanitizer's test host).
+/// options bytes and shim table (`allow_hook_mode` is for the sanitizer's test host).
 pub fn check_program_hash(
     recorded: &[u8; PROGRAM_HASH_LEN],
     options: &[u8],
+    shims: &[u8],
     id: &ProgramId<'_>,
     allow_hook_mode: bool,
 ) -> Result<(), HashMismatch> {
@@ -210,7 +221,7 @@ pub fn check_program_hash(
         return Err(HashMismatch::HookMode);
     }
     // Constant time is not needed: nothing here is secret.
-    if &id.hash(options) == recorded {
+    if &id.hash(options, shims) == recorded {
         Ok(())
     } else {
         Err(HashMismatch::Differs)
@@ -467,6 +478,10 @@ mod tests {
         }
     }
 
+    /// A shim table of one shim, `host.gain`, `fn(Float) -> Float` (the format of
+    /// `crate::object`, written out here so that the hash's test needs no `rt` feature).
+    const SHIMS: &[u8] = b"\x01\0\0\0\x09\0\0\0host.gain\x02\x01\x02";
+
     fn base_options() -> BuildOptions {
         BuildOptions {
             budget: true,
@@ -511,10 +526,11 @@ mod tests {
             "0.1.0",
             0x0123_4567_89ab_cdef,
             &base_options(),
+            SHIMS,
         );
         assert_eq!(
             hex(&h),
-            "ce05ef7683ba79f40b7171265814c65100791601bfb62629d4a3a685561bd543",
+            "8d9b8053d814d4896fca3bf7639cbf6f7960225100ce2b01ff213c748799e956",
             "golden (also computed with Python's hashlib over the encoding of the module docs)"
         );
     }
@@ -523,12 +539,23 @@ mod tests {
     fn every_input_and_every_option_changes_the_hash() {
         let o = base_options();
         let h = |pack: &[u8], version: &str, layout: u64, o: &BuildOptions| {
-            program_hash(pack, version, layout, o)
+            program_hash(pack, version, layout, o, SHIMS)
         };
         let base = h(b"pack", "0.1.0", 5, &o);
         assert_eq!(base, h(b"pack", "0.1.0", 5, &o), "deterministic");
+        // The same shim with an `Int` parameter, and no shim at all.
+        let mut int_param = SHIMS.to_vec();
+        *int_param.last_mut().unwrap() = 1;
         let others = [
             ("pack bytes", h(b"pack2", "0.1.0", 5, &o)),
+            (
+                "a shim's signature",
+                program_hash(b"pack", "0.1.0", 5, &o, &int_param),
+            ),
+            (
+                "no shims",
+                program_hash(b"pack", "0.1.0", 5, &o, &[0, 0, 0, 0]),
+            ),
             ("version", h(b"pack", "0.1.1", 5, &o)),
             ("layout", h(b"pack", "0.1.0", 6, &o)),
             (
@@ -597,8 +624,13 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
-        // The parts are length-prefixed: moving a byte from the version to the pack changes it.
+        // The parts are length-prefixed: moving a byte from the version to the pack changes it,
+        // and so does moving one from the shim table to the pack.
         assert_ne!(h(b"pack", "0.1.0", 5, &o), h(b"0pack", "0.1.", 5, &o));
+        assert_ne!(
+            program_hash(b"\x02pack", "0.1.0", 5, &o, &SHIMS[..SHIMS.len() - 1]),
+            base
+        );
     }
 
     #[test]
@@ -609,14 +641,22 @@ mod tests {
             version: "0.1.0",
             layout_hash: 5,
         };
-        let good = program_hash(b"pack", "0.1.0", 5, &o);
-        assert_eq!(check_program_hash(&good, &o.encode(), &id, false), Ok(()));
+        let good = program_hash(b"pack", "0.1.0", 5, &o, SHIMS);
+        assert_eq!(
+            check_program_hash(&good, &o.encode(), SHIMS, &id, false),
+            Ok(())
+        );
+        // A record whose shim table is not the one the hash was made with.
+        assert_eq!(
+            check_program_hash(&good, &o.encode(), &[0, 0, 0, 0], &id, false),
+            Err(HashMismatch::Differs)
+        );
         let stale = ProgramId {
             pack: b"pack, edited",
             ..id
         };
         assert_eq!(
-            check_program_hash(&good, &o.encode(), &stale, false),
+            check_program_hash(&good, &o.encode(), SHIMS, &stale, false),
             Err(HashMismatch::Differs)
         );
         let other_version = ProgramId {
@@ -624,28 +664,28 @@ mod tests {
             ..id
         };
         assert_eq!(
-            check_program_hash(&good, &o.encode(), &other_version, false),
+            check_program_hash(&good, &o.encode(), SHIMS, &other_version, false),
             Err(HashMismatch::Differs)
         );
         // Options bytes that are not options.
         assert_eq!(
-            check_program_hash(&good, &[0; 47], &id, false),
+            check_program_hash(&good, &[0; 47], SHIMS, &id, false),
             Err(HashMismatch::Options)
         );
         // Hook mode: refused unless the host says it is the sanitizer's.
         let hook = BuildOptions { tsan: true, ..o };
-        let hooked = program_hash(b"pack", "0.1.0", 5, &hook);
+        let hooked = program_hash(b"pack", "0.1.0", 5, &hook, SHIMS);
         assert_eq!(
-            check_program_hash(&hooked, &hook.encode(), &id, false),
+            check_program_hash(&hooked, &hook.encode(), SHIMS, &id, false),
             Err(HashMismatch::HookMode)
         );
         assert_eq!(
-            check_program_hash(&hooked, &hook.encode(), &id, true),
+            check_program_hash(&hooked, &hook.encode(), SHIMS, &id, true),
             Ok(())
         );
         // A record that claims other options than the hash was made with is refused.
         assert_eq!(
-            check_program_hash(&good, &hook.encode(), &id, true),
+            check_program_hash(&good, &hook.encode(), SHIMS, &id, true),
             Err(HashMismatch::Differs)
         );
     }

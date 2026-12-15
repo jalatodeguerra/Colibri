@@ -244,11 +244,13 @@ fn faulted(io: &IoBlock) -> bool {
     io.fault.code == FAULT_BUDGET
 }
 
+/// A hint with the default cap.
 fn h(base: u64, per_frame: u64, per_event: u64) -> BudgetHint {
     BudgetHint {
         base,
         per_frame,
         per_event,
+        max: super::BUDGET_MAX,
     }
 }
 
@@ -454,9 +456,9 @@ fn the_object_record_holds_the_hint_of_each_entry_and_the_policy_is_in_the_hash(
         },
         ..Options::default()
     };
-    let hash = options.program_hash(b"pack", "1.0.0").unwrap();
     for target in Target::ALL {
-        let mut spec = ObjectSpec::new(target, &hash, &entries);
+        let mut spec = ObjectSpec::new(target, b"pack", &entries);
+        spec.version = "1.0.0";
         spec.options = options.clone();
         let e = emit_object(&x.program, &spec, &|s| {
             super::harness::line_in(&x.sources, s)
@@ -476,11 +478,11 @@ fn the_object_record_holds_the_hint_of_each_entry_and_the_policy_is_in_the_hash(
         assert_eq!(v.options(), Some(options.build_options()));
     }
     // Every number of the policy changes the options and so the hash of the program.
-    let base = options.program_hash(b"pack", "1.0.0").unwrap();
+    let base = options.program_hash(b"pack", "1.0.0", &[0; 4]).unwrap();
     let with = |f: &dyn Fn(&mut BudgetPolicy)| {
         let mut o = options.clone();
         f(&mut o.budget_policy);
-        o.program_hash(b"pack", "1.0.0").unwrap()
+        o.program_hash(b"pack", "1.0.0", &[0; 4]).unwrap()
     };
     let changed = [
         with(&|p| p.safety += 1),
@@ -492,6 +494,7 @@ fn the_object_record_holds_the_hint_of_each_entry_and_the_policy_is_in_the_hash(
         with(&|p| p.buffer_len = Some(Scale::Events)),
         with(&|p| p.overrides[1] = Some(0)),
         with(&|p| p.overrides[1] = Some(1)),
+        with(&|p| p.max_budget -= 1),
     ];
     for (i, c) in changed.iter().enumerate() {
         assert_ne!(*c, base, "policy change {i}");
@@ -653,4 +656,160 @@ fn a_loop_whose_bound_is_not_its_count_is_never_given_too_little() {
     ] {
         assert_eq!(hint(&x, name), h(unknown, 0, 0), "{name}");
     }
+}
+
+/// Four loops whose counts the build cannot read, one in the other, the innermost a runaway; and
+/// the same nest whose innermost loop ends.
+const NEST: &str = r#"
+@realtime
+fn nest4(n: int) -> int {
+    let mut s = 0
+    for a in 0..n {
+        for b in 0..n {
+            for c in 0..n {
+                let mut i = 0
+                while i >= 0 {
+                    i += 1
+                    s += 1
+                }
+            }
+        }
+    }
+    return s
+}
+@realtime
+fn nest4_ends(n: int) -> int {
+    let mut s = 0
+    for a in 0..n {
+        for b in 0..n {
+            for c in 0..n {
+                for d in 0..n {
+                    s += 1
+                }
+            }
+        }
+    }
+    return s
+}
+@realtime
+fn tight() -> int {
+    let mut i = 0
+    while i >= 0 {
+        i += 1
+    }
+    return i
+}
+"#;
+
+fn nest_harness(policy: BudgetPolicy) -> Harness {
+    Harness::build(
+        &setup(policy, true),
+        NEST,
+        &["nest4", "nest4_ends", "tight"],
+    )
+    .expect("compiles")
+}
+
+/// The 1-based line of `NEST` that holds `text`.
+fn line_of(text: &str) -> u32 {
+    1 + NEST
+        .lines()
+        .position(|l| l.contains(text))
+        .expect("in NEST") as u32
+}
+
+/// Four nested loops of unknown count ask for `unknown_trip^4` steps, which saturates: without
+/// a cap the hint would be "no limit" and a runaway would never fault. The cap bounds every
+/// number of the hint and every call's budget, the build is told which loop is to blame, and a
+/// runaway still faults while a nest that ends runs.
+#[test]
+fn a_nest_of_unknown_loops_is_capped_and_a_runaway_in_it_still_faults() {
+    use super::{BUDGET_MAX, CapNote, LoopNote};
+    let x = nest_harness(policy());
+    let nest = x.fn_id("nest4");
+    let hint = x.compiled.budget[&nest];
+    assert_eq!(hint, h(BUDGET_MAX, 0, 0), "the default cap");
+    assert_eq!(hint.for_call(u32::MAX, u32::MAX), BUDGET_MAX as i64);
+    let outer = LoopNote {
+        function: "nest4".to_string(),
+        line: line_of("for a in 0..n"),
+        unknown: true,
+    };
+    assert_eq!(
+        x.compiled.budget_capped.get(&nest),
+        Some(&CapNote {
+            wanted: u64::MAX,
+            cap: BUDGET_MAX,
+            largest: Some(outer.clone()),
+        })
+    );
+    // A function whose estimate is under the cap is not noted.
+    assert!(!x.compiled.budget_capped.contains_key(&x.fn_id("tight")));
+    assert_eq!(hint_of(&x, "tight"), h(policy().unknown_trip, 0, 0));
+
+    // A cap small enough to run into: the runaway faults with it, the nest that ends does not.
+    let cap = 1 << 16;
+    let x = nest_harness(BudgetPolicy {
+        max_budget: cap,
+        ..policy()
+    });
+    let hint = x.compiled.budget[&x.fn_id("nest4")];
+    assert_eq!(
+        hint,
+        BudgetHint {
+            base: cap,
+            per_frame: 0,
+            per_event: 0,
+            max: cap,
+        }
+    );
+    let (_, io) = run(&x, "nest4", &[Arg::Int(3)], 0, 0, hint.for_call(0, 0));
+    assert!(faulted(&io), "the runaway faults: {:?}", io.fault);
+    let ends = x.compiled.budget[&x.fn_id("nest4_ends")];
+    let (out, io) = run(&x, "nest4_ends", &[Arg::Int(3)], 0, 0, ends.for_call(0, 0));
+    assert_eq!(io.fault.code, FAULT_NONE);
+    assert!(matches!(out, Outcome::Int(81)), "{out:?}");
+
+    // An override over the cap is cut to it too, and said.
+    let x = nest_harness(BudgetPolicy {
+        overrides: [Some(u64::MAX), Some(u64::MAX), None],
+        ..policy()
+    });
+    let tight = x.fn_id("tight");
+    assert_eq!(x.compiled.budget[&tight], h(BUDGET_MAX, BUDGET_MAX, 0));
+    assert_eq!(
+        x.compiled.budget_capped[&tight].largest,
+        Some(LoopNote {
+            function: "tight".to_string(),
+            // `fn tight`, `let mut i = 0`, then the loop.
+            line: line_of("fn tight") + 2,
+            unknown: true,
+        })
+    );
+}
+
+fn hint_of(x: &Harness, name: &str) -> BudgetHint {
+    x.compiled.budget[&x.fn_id(name)]
+}
+
+/// The rate the default cap is reasoned from ([`super::BUDGET_MAX`]): the tightest loop there is
+/// (a counter and the charge) run until a budget of `2^28` steps is spent, timed. Not run by
+/// default (a timing): `cargo test -p colibri-vm --features aot --lib -- --ignored
+/// the_default_cap_is_seconds_of_the_tightest_loop --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn the_default_cap_is_seconds_of_the_tightest_loop() {
+    let x = nest_harness(policy());
+    let steps: i64 = 1 << 28;
+    let start = std::time::Instant::now();
+    let (_, io) = run(&x, "tight", &[], 0, 0, steps);
+    let took = start.elapsed();
+    assert!(faulted(&io));
+    let per_step = took.as_secs_f64() / steps as f64;
+    println!(
+        "{:.3} ns a step; the default cap of {} steps is {:.2} s of it",
+        per_step * 1e9,
+        super::BUDGET_MAX,
+        per_step * super::BUDGET_MAX as f64
+    );
 }

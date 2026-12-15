@@ -4,8 +4,8 @@
 //! It checks the program, takes the `@realtime` call graph of the roots it is told (functions by
 //! name, and the methods of every class that implements an interface: see
 //! [`colibri_vm::aot::RootSpec`]), assembles the pack in memory, computes the program hash from
-//! the pack's bytes, this `colibri`'s version and every option that changes the code, compiles an
-//! object for a target with the hash recorded in it, checks the object (the zero undefined
+//! the pack's bytes, this `colibri`'s version, every option that changes the code and the host
+//! shims the code calls, compiles an object for a target with the hash recorded in it, checks the object (the zero undefined
 //! symbols of 7.4.5, the static stack bound of 7.4.8) and writes the object and the pack.
 //!
 //! **Why a subcommand of its own and not `colibri build`.** `build` writes an executable: a copy
@@ -111,6 +111,11 @@ pub struct RtArgs {
     /// Replace the derived per-event part of the budget of every entry
     #[arg(long = "budget-per-event", value_name = "N")]
     pub budget_per_event: Option<u64>,
+    /// The most steps any call of an entry is given, whatever its estimate (default 4294967296,
+    /// about two seconds of the tightest loop): a runaway loop faults within it. The build warns
+    /// about an entry whose estimate for its largest call is over it
+    #[arg(long = "budget-max", value_name = "N")]
+    pub budget_max: Option<u64>,
 }
 
 /// The command line of `colibri build-rt`. Without the `aot` feature its flags are not parsed at
@@ -352,13 +357,11 @@ mod imp {
         if let Some(limit) = args.stack_limit {
             compiler.stack_limit = limit;
         }
-        let hash = compiler
-            .program_hash(&head, colibri_vm::activate::VERSION)
-            .map_err(|e| fail(format!("cannot compute the program hash: {e}")))?;
 
-        // The roots, then the object.
+        // The roots, then the object, whose program hash covers the pack, this version, the
+        // options and the host shims the code calls.
         let entries: Vec<EntrySpec> = aot::resolve_roots(&program, &roots).map_err(fail)?;
-        let mut spec = ObjectSpec::new(target, &hash, &entries);
+        let mut spec = ObjectSpec::new(target, &head, &entries);
         spec.options = compiler;
         spec.exports = if args.dynamic_exports {
             Exports::Dynamic
@@ -382,6 +385,20 @@ mod imp {
             })
         })?;
 
+        // An entry whose budget the cap cut: say which loop asks for so much.
+        let mut capped = 0;
+        for e in &entries {
+            if let Some(note) = emitted.compiled.budget_capped.get(&e.root) {
+                let name = &program.fns[e.root.0 as usize].name;
+                eprintln!("warning: {}", cap_warning(name, e, note, &spec.options));
+                capped += 1;
+            }
+        }
+        if crate::deny_warnings() && capped > 0 {
+            crate::say_warnings_denied(capped);
+            return Err(ExitCode::from(1));
+        }
+
         // Both files are written in full under other names before either is moved into place,
         // so that a failure does not leave a new object beside an old pack.
         let object_tmp = stage(&args.object, |f| f.write_all(&emitted.bytes))?;
@@ -402,7 +419,7 @@ mod imp {
             emitted.bytes.len(),
             args.pack.display()
         );
-        eprintln!("  program hash {}", hex(&hash));
+        eprintln!("  program hash {}", hex(&emitted.program_hash));
         eprintln!(
             "  {} entr{}, {} function{} compiled; stack bound {} bytes (limit {})",
             entries.len(),
@@ -412,6 +429,18 @@ mod imp {
             c.stack.bound,
             spec.options.stack_limit,
         );
+        // The host slots of the table, which a host that is not `colibri` fills by name (the
+        // record holds the same table).
+        for (i, s) in c.shims.iter().enumerate() {
+            let params: Vec<String> = s.params.iter().map(|p| format!("{p:?}")).collect();
+            eprintln!(
+                "  host shim {i} (slot {}): {} fn({}) -> {:?}",
+                s.slot,
+                s.name,
+                params.join(", "),
+                s.ret
+            );
+        }
         for e in &entries {
             let name = &program.fns[e.root.0 as usize].name;
             let hint = c.budget.get(&e.root).copied().unwrap_or_default();
@@ -419,8 +448,8 @@ mod imp {
                 eprintln!("  entry {name} (key {}, role {}): no budget", e.key, e.role);
             } else {
                 eprintln!(
-                    "  entry {name} (key {}, role {}): budget {} + {}/frame + {}/event",
-                    e.key, e.role, hint.base, hint.per_frame, hint.per_event
+                    "  entry {name} (key {}, role {}): budget {} + {}/frame + {}/event, at most {}",
+                    e.key, e.role, hint.base, hint.per_frame, hint.per_event, hint.max
                 );
             }
         }
@@ -490,7 +519,51 @@ mod imp {
             args.budget_per_frame,
             args.budget_per_event,
         ];
+        if let Some(n) = args.budget_max {
+            if n == 0 || n >= i64::MAX as u64 {
+                return Err(format!(
+                    "`--budget-max` must be at least 1 and below {}: the cap is never \"no \
+                     limit\" (`--no-budget` builds without the budget)",
+                    i64::MAX
+                ));
+            }
+            p.max_budget = n;
+        }
         Ok(p)
+    }
+
+    /// The warning for an entry whose budget is at the cap.
+    pub(super) fn cap_warning(
+        name: &str,
+        e: &EntrySpec,
+        note: &aot::CapNote,
+        options: &aot::Options,
+    ) -> String {
+        let p = &options.budget_policy;
+        let wanted = if note.wanted == u64::MAX {
+            "too large to count".to_string()
+        } else {
+            format!("{} steps", note.wanted)
+        };
+        let mut w = format!(
+            "the budget of entry {name} (key {}, role {}) is capped at {} steps \
+             (`--budget-max`): its estimate for a call of {} frames and {} events is {wanted}",
+            e.key, e.role, note.cap, p.max_frames, p.max_events
+        );
+        match &note.largest {
+            Some(l) if l.unknown => w.push_str(&format!(
+                "; the most of it is the loop at line {} of `{}`, whose count the build cannot \
+                 read (it is taken to run {} times, inside the loops around it); the cap still \
+                 faults a runaway loop, `--budget-base` and the other overrides set the numbers",
+                l.line, l.function, p.unknown_trip
+            )),
+            Some(l) => w.push_str(&format!(
+                "; the most of it is the loop at line {} of `{}`",
+                l.line, l.function
+            )),
+            None => {}
+        }
+        w
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -566,6 +639,7 @@ mod tests {
             budget_base: None,
             budget_per_frame: None,
             budget_per_event: None,
+            budget_max: None,
         }
     }
 
@@ -602,6 +676,20 @@ mod tests {
         assert_eq!(p.buffer_len, Some(colibri_vm::aot::Scale::Frames));
         a.buffer_len = Some("bytes".into());
         assert!(imp::policy_of(&a).unwrap_err().contains("frames"));
+        a.buffer_len = None;
+        assert_eq!(
+            imp::policy_of(&a).unwrap().max_budget,
+            colibri_vm::aot::BUDGET_MAX
+        );
+        a.budget_max = Some(1000);
+        assert_eq!(imp::policy_of(&a).unwrap().max_budget, 1000);
+        for bad in [0, i64::MAX as u64, u64::MAX] {
+            a.budget_max = Some(bad);
+            assert!(
+                imp::policy_of(&a).unwrap_err().contains("--budget-max"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

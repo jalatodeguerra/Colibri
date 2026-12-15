@@ -69,7 +69,8 @@ fn without_the_aot_feature_the_command_says_so() {
 mod aot {
     use super::*;
 
-    /// A block processor with a counted loop, a runaway, an interface and a plain function.
+    /// A block processor with a counted loop, a runaway, an interface, a call of a realtime host
+    /// function and a plain function.
     pub(super) const PROG: &str = "\
 interface Block {
     @realtime fn process(self, x: float) -> float
@@ -101,6 +102,11 @@ fn spin(n: int) -> int {
     return i
 }
 
+@realtime
+fn doubled(x: float) -> float {
+    return twice(x) + 1.0
+}
+
 fn make() -> Gain {
     return Gain { k: 2.0 }
 }
@@ -110,11 +116,13 @@ fn grab_make() {
 }
 ";
 
-    pub(super) const ROOTS: [&str; 6] = [
+    pub(super) const ROOTS: [&str; 8] = [
         "--fn",
         "total",
         "--fn",
         "spin",
+        "--fn",
+        "doubled",
         "--implements",
         "Block:process",
     ];
@@ -127,13 +135,24 @@ fn grab_make() {
         a
     }
 
-    /// The interface file of the host function `grab` that `PROG` calls: the host of a test hands
-    /// the program's objects to itself through it.
+    /// The interface file of the host functions `grab` and `twice` that `PROG` calls: the host of
+    /// a test hands the program's objects to itself through `grab`; `twice` is a realtime host
+    /// function, which compiled code calls through a shim.
     pub(super) fn write_host_interface(dir: &Dir) {
         let mut vm = colibri_runtime::Vm::builder().build();
-        vm.register_fn("grab", |_: colibri_runtime::Value| {})
-            .unwrap();
+        register_host(&mut vm, |_| {});
         vm.write_interface(dir.0.join("host.cbi")).unwrap();
+    }
+
+    /// The host functions of `PROG`, with `grab` doing what `on_grab` does.
+    pub(super) fn register_host(
+        vm: &mut colibri_runtime::Vm,
+        on_grab: impl Fn(colibri_runtime::Value) + 'static,
+    ) {
+        vm.register_fn("grab", on_grab).unwrap();
+        vm.register_fn_named("twice", ["x"], |x: f64| 2.0 * x)
+            .unwrap()
+            .realtime();
     }
 
     pub(super) fn built(dir: &Dir, extra: &[&str]) -> Output {
@@ -176,7 +195,12 @@ fn grab_make() {
         assert_eq!(one.read("o"), two.read("o"));
         // What it said: the entries with their budgets, the stack bound.
         let said = text(&a.stderr);
-        assert!(said.contains("3 entries"), "{said}");
+        assert!(said.contains("4 entries"), "{said}");
+        // The host slot of the table that `twice` is in, by name and signature.
+        assert!(
+            said.contains("host shim 0 (slot 256): host.twice fn(Float) -> Float"),
+            "{said}"
+        );
         assert!(
             said.contains("entry total (key 0, role 1): budget"),
             "{said}"
@@ -203,6 +227,7 @@ fn grab_make() {
             &["--budget-frames-fn", "host.frames"],
             &["--budget-buffer-len", "frames"],
             &["--budget-unknown-trip", "1000"],
+            &["--budget-max", "1000000"],
         ] {
             seen.push((flags.join(" "), hash_of(&built(&dir, flags))));
         }
@@ -398,11 +423,98 @@ fn grab_make() {
             .stderr,
         );
         assert!(
-            line(&fixed, "total").ends_with("budget 123 + 4/frame + 5/event"),
+            line(&fixed, "total").ends_with("budget 123 + 4/frame + 5/event, at most 4294967296"),
             "{fixed}"
         );
         let none = text(&built(&dir, &["--no-budget"]).stderr);
         assert!(line(&none, "total").ends_with("no budget"), "{none}");
+    }
+
+    /// Four loops whose counts the build cannot read, one in the other: the estimate saturates,
+    /// and the cap is what the call gets. The build says which entry and which loop.
+    const NEST: &str = "\
+@realtime
+fn nest(n: int) -> int {
+    let mut s = 0
+    for a in 0..n {
+        for b in 0..n {
+            for c in 0..n {
+                for d in 0..n {
+                    s += 1
+                }
+            }
+        }
+    }
+    return s
+}
+";
+
+    #[test]
+    fn a_budget_over_the_cap_is_capped_and_the_build_names_the_loop() {
+        let dir = Dir::new("cap", &[("nest.colibri", NEST)]);
+        let build = |extra: &[&str]| {
+            let mut a = vec![
+                "nest.colibri",
+                "--object",
+                "o",
+                "--pack",
+                "p",
+                "--fn",
+                "nest",
+            ];
+            a.extend(extra);
+            dir.colibri(&a)
+        };
+        let out = build(&[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let said = text(&out.stderr);
+        let warning = said
+            .lines()
+            .find(|l| l.starts_with("warning: "))
+            .unwrap_or_else(|| panic!("no warning in:\n{said}"));
+        assert!(
+            warning
+                .contains("the budget of entry nest (key 0, role 1) is capped at 4294967296 steps"),
+            "{warning}"
+        );
+        assert!(warning.contains("too large to count"), "{warning}");
+        // The outermost loop of the nest: line 4, `for a in 0..n`.
+        assert!(
+            warning.contains("the loop at line 4 of `nest`, whose count the build cannot read"),
+            "{warning}"
+        );
+        assert!(
+            said.contains("entry nest (key 0, role 1): budget 4294967296 + 0/frame + 0/event, at most 4294967296"),
+            "{said}"
+        );
+        // Another cap: the record holds it, and the hash says it is another build.
+        let first = hash_of(&out);
+        let out = build(&["--budget-max", "100000"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let said = text(&out.stderr);
+        assert!(said.contains("is capped at 100000 steps"), "{said}");
+        assert!(
+            said.contains("budget 100000 + 0/frame + 0/event, at most 100000"),
+            "{said}"
+        );
+        assert_ne!(hash_of(&out), first);
+        // A cap that is no cap, or nothing, is refused before anything is written.
+        std::fs::remove_file(dir.0.join("o")).unwrap();
+        std::fs::remove_file(dir.0.join("p")).unwrap();
+        for bad in ["0", "9223372036854775807"] {
+            let out = build(&["--budget-max", bad]);
+            assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+            assert!(
+                text(&out.stderr).contains("`--budget-max` must be"),
+                "{}",
+                text(&out.stderr)
+            );
+            assert!(!dir.exists("o") && !dir.exists("p"));
+        }
+        // An entry whose estimate is under the cap is not warned about.
+        let quiet = Dir::new("cap-quiet", &[("prog.colibri", PROG)]);
+        let said = text(&built(&quiet, &[]).stderr);
+        assert!(!said.contains("warning: "), "{said}");
     }
 
     #[test]
@@ -528,7 +640,7 @@ fn grab_make() {
 
         use colibri_rt_abi::object::{ObjectView, SYM_OBJECT};
         use colibri_rt_abi::rt::RtTableBuilder;
-        use colibri_rt_abi::{BudgetHint, FAULT_BUDGET, FAULT_NONE, IoBlock};
+        use colibri_rt_abi::{BudgetHint, FAULT_BUDGET, FAULT_NONE, IoBlock, RtShim, ShimTy};
         use colibri_runtime as colibri;
 
         use super::*;
@@ -626,10 +738,9 @@ fn grab_make() {
             let mut vm = colibri::Vm::builder().build();
             let slot: Slot = Rc::default();
             let into = Rc::clone(&slot);
-            vm.register_fn("grab", move |v: colibri::Value| {
+            register_host(&mut vm, move |v: colibri::Value| {
                 *into.borrow_mut() = Some(v);
-            })
-            .unwrap();
+            });
             vm.load_from(&fs, colibri::Entry::File(Path::new(&path)))
                 .expect("the program of the pack loads");
             vm.get_fn::<(), ()>("grab_make")
@@ -640,6 +751,21 @@ fn grab_make() {
             vm.quiesce().expect("idle");
             let root = slot.borrow_mut().take().expect("grab ran");
             (vm, root)
+        }
+
+        /// The C-ABI shim of `twice` that the host gives compiled code.
+        extern "C" fn twice_shim(_io: *mut IoBlock, x: f64) -> f64 {
+            2.0 * x
+        }
+
+        /// The host's shims by name: what it fills the host slots of its table with, and what
+        /// `activate` checks against the record's shim table.
+        fn shim_of(name: &str) -> Option<RtShim> {
+            (name == "host.twice").then_some(RtShim {
+                ptr: twice_shim as *const (),
+                params: &[ShimTy::Float],
+                ret: ShimTy::Float,
+            })
         }
 
         fn call(code: u64, io: &mut IoBlock, root: usize, x: f64) -> f64 {
@@ -677,18 +803,32 @@ fn grab_make() {
             view.check_program(&id, false)
                 .expect("the pack the command wrote is the one the object was built from");
 
+            // A host with no shims never runs code that calls one.
+            let (mut bare, root) = vm_of(&pack);
+            let Err(err) = bare.activate_object(root, object, &id) else {
+                panic!("the code calls `host.twice`, and this host has no shim for it");
+            };
+            assert!(
+                matches!(&err.reason, colibri::ActivateReason::Shim(m) if m.contains("`host.twice`")),
+                "{err}"
+            );
+
             // Activate a `Gain` of the program, and call `process` of the object.
             let (mut vm, root) = vm_of(&pack);
             let act = vm
-                .activate_object(root, object, &id)
+                .activate_object_with_shims(root, object, &id, &shim_of)
                 .expect("the object is the program's");
             let addr = act.root_addr().expect("a live graph");
             let entry = view
                 .entries()
                 .find(|e| view.function(e.fn_id).unwrap().name == "Gain.process")
                 .expect("the entry of the implementors");
+            // The table: the math wrappers, and the host slots filled by name from the record.
             let mut builder = RtTableBuilder::new();
             builder.with_math();
+            builder
+                .with_object_shims(&view, &shim_of)
+                .expect("the host has the shims the record names");
             let table = builder.finish();
             let mut io = IoBlock::empty();
             io.rt = table.as_ptr();
@@ -721,6 +861,18 @@ fn grab_make() {
                 (r, io.fault.code)
             };
             assert_eq!(run("total", 1000, None), (499_500, FAULT_NONE));
+            // The host function, through the slot the record named.
+            let doubled = find("doubled");
+            let mut io = IoBlock::empty();
+            io.rt = table.as_ptr();
+            io.budget = doubled.budget.for_call(0, 0);
+            // SAFETY: the linked code of `doubled`, `(float) -> float`: the block and a double.
+            let r = unsafe {
+                std::mem::transmute::<u64, extern "C" fn(*mut IoBlock, f64) -> f64>(
+                    view.function(doubled.fn_id).unwrap().code,
+                )(&mut io, 1.5)
+            };
+            assert_eq!((r, io.fault.code), (4.0, FAULT_NONE));
             assert_eq!(run("spin", 1, None).1, FAULT_BUDGET);
             // And a budget of the hint's own `for_call` is what the call got: the recorded one.
             let hint: BudgetHint = find("total").budget;

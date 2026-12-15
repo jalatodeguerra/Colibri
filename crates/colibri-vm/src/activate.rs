@@ -112,6 +112,7 @@ pub use plan::{
 };
 
 pub use colibri_rt_abi::hash::{HashMismatch, ProgramId};
+pub use colibri_rt_abi::{RtShim, ShimTy};
 
 /// The version of `colibri` that the program hash covers: this crate's, which every crate of the
 /// workspace shares. The build ([`crate::aot`]) and a runner (`colibri-runtime`) both take it from
@@ -149,12 +150,22 @@ pub fn program_id_for<'a>(pack: &'a [u8], version: &'a str) -> Result<ProgramId<
     }
 }
 
+/// The host's C-ABI shims by `module.name`, for the check of an object's shim table
+/// ([`ActivateOptions::host_shims`]).
+pub type ShimLookup<'a> = &'a dyn Fn(&str) -> Option<RtShim>;
+
 /// What `activate` can be given besides the root.
 #[derive(Default)]
 pub struct ActivateOptions<'a> {
     /// `activate_record` only: accept an object built in ThreadSanitizer hook mode (a test
     /// configuration whose table needs the sanitizer's hooks). Off for every production runner.
     pub allow_hook_mode: bool,
+    /// `activate_record` only: the shims the host fills the host slots of its table with, by
+    /// `module.name` (the same lookup as `RtTableBuilder::with_object_shims`). Every shim in the
+    /// record's shim table must be there, with the signature the code was compiled against and
+    /// a function pointer; `None` is a host with no shims, which a record that calls a host
+    /// function is refused by.
+    pub host_shims: Option<ShimLookup<'a>>,
     /// Further values for the const table, after the plan's own (which `activate` reads from the
     /// machine's globals): each value with its declared type, for the program path only (the
     /// record path has no types to compute an expectation from). Each must be a frozen aggregate
@@ -200,6 +211,9 @@ pub enum Reason {
     /// `activate_record` only). A stale object, an object of another `colibri` build and an
     /// object built with other options are all this.
     Program(HashMismatch),
+    /// The host's shims are not the ones the object's shim table names: one is missing, has
+    /// another signature or a null function pointer (design 7.4.5; `activate_record` only).
+    Shim(String),
     /// The machine is not idle (see [`Machine::quiesce`]).
     Quiesce(QuiesceError),
     /// The debug leak tracker keeps weak references to every class object.
@@ -269,6 +283,7 @@ impl fmt::Display for Reason {
             Reason::Object(why) => write!(f, "{why}"),
             Reason::Layout(why) => write!(f, "{why}"),
             Reason::Program(why) => write!(f, "{why}"),
+            Reason::Shim(why) => write!(f, "{why}"),
             Reason::Quiesce(e) => write!(f, "{e}"),
             Reason::LeakTracker => write!(
                 f,
@@ -1593,7 +1608,7 @@ pub fn activate_record(
         reason,
     };
     let plan = if opts.const_roots.is_empty() {
-        read_record(object, program, opts.allow_hook_mode).map_err(refuse)
+        read_record(object, program, opts.allow_hook_mode, opts.host_shims).map_err(refuse)
     } else {
         Err(refuse(Reason::Object(
             "extra const roots have a declared type, which only the program path can compute an \
@@ -1618,16 +1633,20 @@ pub fn plan_of_record(object: &[u8]) -> Result<Plan, Reason> {
 }
 
 /// Checks the record (the layout first, which names the number that differs, then the program
-/// hash) and decodes its plan.
+/// hash, which covers the shim table, then the host's shims against that table) and decodes its
+/// plan.
 fn read_record(
     object: &[u8],
     program: &ProgramId<'_>,
     allow_hook_mode: bool,
+    host_shims: Option<ShimLookup<'_>>,
 ) -> Result<Plan, Reason> {
     let view = ObjectView::parse(object).map_err(|e| Reason::Object(e.to_string()))?;
     check_layout(view.io_abi(), view.layout_bytes(), view.layout_hash())?;
     view.check_program(program, allow_hook_mode)
         .map_err(Reason::Program)?;
+    view.check_shims(host_shims.unwrap_or(&|_| None))
+        .map_err(|e| Reason::Shim(e.to_string()))?;
     Plan::decode(view.plan()).map_err(|e| Reason::Object(e.to_string()))
 }
 

@@ -204,7 +204,7 @@ use colibri_rt_abi::hash::BuildOptions;
 use colibri_rt_abi::{BudgetHint, ShimTy, slot};
 use colibri_syntax::Span;
 
-pub use budget::{BudgetPolicy, Scale};
+pub use budget::{BUDGET_MAX, BudgetPolicy, CapNote, LoopNote, Scale};
 pub use contract::{Contract, contract_layout};
 pub use emit::{Emitted, EntrySpec, Exports, ObjectSpec, Target, emit_object};
 pub use fold::{Folded, fold};
@@ -324,6 +324,35 @@ pub struct Compiled {
     /// `io.budget` for a call that enters the graph at that function. [`BudgetHint::UNLIMITED`]
     /// for all of them when [`Options::budget`] is off.
     pub budget: BTreeMap<FnId, BudgetHint>,
+    /// The functions whose hint is at the cap ([`BudgetPolicy::max_budget`]) and why: the build
+    /// warns about each entry among them.
+    pub budget_capped: BTreeMap<FnId, CapNote>,
+}
+
+impl Compiled {
+    /// The shim table of the object record (format 5, [`colibri_rt_abi::object`]): every host
+    /// function the code calls through a shim, by shim number, with the signature it was
+    /// compiled against. The program hash covers it.
+    pub fn shim_table(&self) -> Result<Vec<u8>, Error> {
+        use colibri_rt_abi::object::{ShimSpec, encode_shim_table};
+        let mut specs = Vec::new();
+        for (i, s) in self.shims.iter().enumerate() {
+            if Some(s.slot) != slot::HOST.checked_add(i as u32) {
+                return Err(Error::Backend(format!(
+                    "the shim of `{}` is at slot {}, not {}",
+                    s.name,
+                    s.slot,
+                    u64::from(slot::HOST) + i as u64
+                )));
+            }
+            specs.push(ShimSpec {
+                name: &s.name,
+                params: &s.params,
+                ret: s.ret,
+            });
+        }
+        encode_shim_table(&specs).map_err(|m| Error::Backend(format!("the shim table: {m}")))
+    }
 }
 
 /// The size and the unwind info of one compiled function.
@@ -465,15 +494,22 @@ impl Options {
     }
 
     /// The program hash for the `pack` bytes ([`colibri_rt_abi::hash`]) and this `colibri`
-    /// `version`, with these options and this binary's layout numbers. The runner computes the
-    /// same without the compiler ([`crate::activate::program_id`]).
-    pub fn program_hash(&self, pack: &[u8], version: &str) -> Result<[u8; 32], Error> {
+    /// `version`, with these options, the `shims` table of the code ([`Compiled::shim_table`])
+    /// and this binary's layout numbers. The runner computes the same without the compiler
+    /// ([`crate::activate::program_id`], with the options and the shim table its record holds).
+    pub fn program_hash(
+        &self,
+        pack: &[u8],
+        version: &str,
+        shims: &[u8],
+    ) -> Result<[u8; 32], Error> {
         let layout = contract_layout().map_err(|e| Error::Layout(e.to_string()))?;
         Ok(colibri_rt_abi::hash::program_hash(
             pack,
             version,
             layout.hash(),
             &self.build_options(),
+            shims,
         ))
     }
 }
@@ -757,10 +793,14 @@ pub fn compile_with<M: Module>(
         ans.insert(f, an);
     }
     refuse_recursion(&ans)?;
-    let budget = if options.budget {
-        budget::estimate(&ans, prog, &options.budget_policy)
+    let (budget, budget_capped) = if options.budget {
+        let e = budget::estimate(&ans, prog, &options.budget_policy);
+        (e.hints, e.capped)
     } else {
-        ans.keys().map(|f| (*f, BudgetHint::UNLIMITED)).collect()
+        (
+            ans.keys().map(|f| (*f, BudgetHint::UNLIMITED)).collect(),
+            BTreeMap::new(),
+        )
     };
     // The module values the call graph reads: a literal `const` is folded into the code, every
     // other one is an entry of the const table, numbered by ascending id.
@@ -935,5 +975,6 @@ pub fn compile_with<M: Module>(
         vectorized,
         code,
         budget,
+        budget_capped,
     })
 }

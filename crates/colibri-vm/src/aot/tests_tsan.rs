@@ -598,13 +598,14 @@ fn the_hook_mode_object_has_no_undefined_symbol_and_a_hash_of_its_own() {
     use colibri_rt_abi::object::ObjectView;
     let h = Harness::new(SRC, &["big_xs_get", "top"]);
     // The hash is of the pack, the version and the options (hook mode among them): no masking.
+    // The program calls no host function, so its shim table is empty.
     let pack = b"the pack bytes";
     let hash_for = |tsan: bool| {
         Options {
             tsan,
             ..Options::default()
         }
-        .program_hash(pack, "9.9.9")
+        .program_hash(pack, "9.9.9", &[0; 4])
         .expect("the layout")
     };
     assert_ne!(hash_for(true), hash_for(false));
@@ -626,8 +627,8 @@ fn the_hook_mode_object_has_no_undefined_symbol_and_a_hash_of_its_own() {
     let mut seen = Vec::new();
     for target in Target::ALL {
         let make = |tsan: bool| {
-            let hash = hash_for(tsan);
-            let mut spec = ObjectSpec::new(target, &hash, &entries);
+            let mut spec = ObjectSpec::new(target, pack, &entries);
+            spec.version = "9.9.9";
             spec.options = Options {
                 tsan,
                 ..Options::default()

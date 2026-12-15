@@ -8,11 +8,14 @@ use colibri_check::hir::{FnId, GlobalId, Program};
 use colibri_core::layout::Layout;
 use colibri_core::value::Value;
 use colibri_rt_abi::hash::{BuildOptions, HashMismatch, ProgramId};
-use colibri_rt_abi::object::{BlobParts, PROGRAM_HASH_LEN, build_blob};
+use colibri_rt_abi::object::{
+    BlobParts, PROGRAM_HASH_LEN, ShimSpec, build_blob, encode_shim_table,
+};
+use colibri_rt_abi::{RtShim, ShimTy};
 
 use super::{
-    ActivateError, ActivateOptions, Activation, Expect, ImplTarget, Plan, Reason, activate,
-    activate_record, contract_layout, program_id, program_id_for,
+    ActivateError, ActivateOptions, Activation, Expect, ImplTarget, Plan, Reason, ShimLookup,
+    activate, activate_record, contract_layout, program_id, program_id_for,
 };
 use crate::fiber::VmFiber;
 use crate::machine::{Machine, NativeMode};
@@ -152,6 +155,9 @@ fn record_with(layout: &[u8], hash: u64, plan: &[u8]) -> Vec<u8> {
     record_with_hash(layout, hash, plan, &options(), None)
 }
 
+/// The shim table of a record whose code calls no host function.
+const NO_SHIMS: [u8; 4] = [0; 4];
+
 /// A record whose program hash is the one of `PACK` and `options` unless `hash` says another.
 fn record_with_hash(
     layout: &[u8],
@@ -160,7 +166,19 @@ fn record_with_hash(
     opts: &BuildOptions,
     hash: Option<[u8; PROGRAM_HASH_LEN]>,
 ) -> Vec<u8> {
-    let hash = hash.unwrap_or_else(|| id().hash(&opts.encode()));
+    record_with_shims(layout, layout_hash, plan, opts, hash, &NO_SHIMS)
+}
+
+/// [`record_with_hash`] with a shim table.
+fn record_with_shims(
+    layout: &[u8],
+    layout_hash: u64,
+    plan: &[u8],
+    opts: &BuildOptions,
+    hash: Option<[u8; PROGRAM_HASH_LEN]>,
+    shims: &[u8],
+) -> Vec<u8> {
+    let hash = hash.unwrap_or_else(|| id().hash(&opts.encode(), shims));
     build_blob(&BlobParts {
         layout_hash,
         layout,
@@ -172,6 +190,7 @@ fn record_with_hash(
         options: &opts.encode(),
         literals: &[],
         plan,
+        shims,
     })
     .expect("a record")
     .0
@@ -765,7 +784,7 @@ fn a_stale_object_another_colibri_and_other_options_are_refused_with_their_own_r
         vectorize: false,
         ..options()
     };
-    let mixed = record_for(&off, Some(id().hash(&options().encode())));
+    let mixed = record_for(&off, Some(id().hash(&options().encode(), &NO_SHIMS)));
     let e = program_refusal(&mixed, &id(), false);
     assert_eq!(e.reason, Reason::Program(HashMismatch::Differs));
     // A hash that is simply not the pack's.
@@ -778,7 +797,7 @@ fn a_stale_object_another_colibri_and_other_options_are_refused_with_their_own_r
         let own = program_id_for(PACK, version).unwrap();
         let mut r = rig(SRC);
         let root = r.call("make");
-        let object = record_for(opts, Some(own.hash(&opts.encode())));
+        let object = record_for(opts, Some(own.hash(&opts.encode(), &NO_SHIMS)));
         let act = activate_record(
             &mut r.machine,
             &mut r.fiber,
@@ -814,6 +833,95 @@ fn a_hook_mode_object_is_refused_unless_the_host_is_the_sanitizers() {
     act.deactivate(&mut r.machine);
 }
 
+/// A record whose code calls `host.gain` (`fn(Float) -> Float`) through shim 0.
+fn record_calling_a_host_function(hash_of: Option<&[u8]>) -> Vec<u8> {
+    let shims = encode_shim_table(&[ShimSpec {
+        name: "host.gain",
+        params: &[ShimTy::Float],
+        ret: ShimTy::Float,
+    }])
+    .unwrap();
+    let layout = contract_layout().expect("the running layout");
+    let plan = rig(SRC).plan(&[]).encode();
+    let hash = hash_of.map(|other| id().hash(&options().encode(), other));
+    record_with_shims(
+        &layout.to_bytes(),
+        layout.hash(),
+        &plan,
+        &options(),
+        hash,
+        &shims,
+    )
+}
+
+#[test]
+fn the_host_shims_must_be_the_ones_the_record_names() {
+    extern "C" fn gain() {}
+    let object = record_calling_a_host_function(None);
+    let activate_with = |shims: Option<ShimLookup>| {
+        let mut r = rig(SRC);
+        let root = r.call("make");
+        let opts = ActivateOptions {
+            host_shims: shims,
+            ..Default::default()
+        };
+        let got = activate_record(&mut r.machine, &mut r.fiber, &object, &id(), root, opts);
+        match got {
+            Ok(act) => {
+                act.deactivate(&mut r.machine);
+                None
+            }
+            Err(e) => {
+                assert_eq!(e.path, "object");
+                assert_eq!(r.drops(), 1, "the graph was released");
+                Some(e)
+            }
+        }
+    };
+    let shim = |params: &'static [ShimTy], ret| RtShim {
+        ptr: gain as *const (),
+        params,
+        ret,
+    };
+    // A host with no shims: the record's code calls one, so it never runs.
+    let e = activate_with(None).expect("refused");
+    assert!(
+        matches!(&e.reason, Reason::Shim(m) if m.contains("`host.gain`") && m.contains("no shim")),
+        "{e}"
+    );
+    // A shim of another signature: the program was built against another interface.
+    let wrong = |name: &str| (name == "host.gain").then(|| shim(&[ShimTy::Int], ShimTy::Float));
+    let e = activate_with(Some(&wrong)).expect("refused");
+    assert!(
+        matches!(&e.reason, Reason::Shim(m) if m.contains("another interface")),
+        "{e}"
+    );
+    // A null function pointer.
+    let null = |name: &str| {
+        (name == "host.gain").then(|| RtShim {
+            ptr: std::ptr::null(),
+            ..shim(&[ShimTy::Float], ShimTy::Float)
+        })
+    };
+    let e = activate_with(Some(&null)).expect("refused");
+    assert!(
+        matches!(&e.reason, Reason::Shim(m) if m.contains("null")),
+        "{e}"
+    );
+    // The host the code was compiled for.
+    let right = |name: &str| (name == "host.gain").then(|| shim(&[ShimTy::Float], ShimTy::Float));
+    assert!(activate_with(Some(&right)).is_none(), "activates");
+}
+
+#[test]
+fn the_program_hash_covers_the_shim_table() {
+    // The record names `host.gain`, but its hash was made with no shims: the table was not the
+    // build's, and the hash says so before any shim is looked at.
+    let object = record_calling_a_host_function(Some(&NO_SHIMS));
+    let e = program_refusal(&object, &id(), false);
+    assert_eq!(e.reason, Reason::Program(HashMismatch::Differs));
+}
+
 #[test]
 fn options_that_are_not_options_are_refused() {
     // 48 bytes of the right length that no `BuildOptions` encodes (a reserved bit set).
@@ -824,7 +932,7 @@ fn options_that_are_not_options_are_refused() {
     let object = build_blob(&BlobParts {
         layout_hash: layout.hash(),
         layout: &layout.to_bytes(),
-        program_hash: &id().hash(&bad),
+        program_hash: &id().hash(&bad, &NO_SHIMS),
         entries: &[],
         fns: &[],
         stack_bound: 0,
@@ -832,6 +940,7 @@ fn options_that_are_not_options_are_refused() {
         options: &bad,
         literals: &[],
         plan: &plan,
+        shims: &NO_SHIMS,
     })
     .expect("a record")
     .0;

@@ -9,8 +9,9 @@
 //!   exported, the code is reached through the record below.
 //! * The record `colibri_object` ([`colibri_rt_abi::object`] has its format and the reader): the
 //!   layout numbers, the program hash, the entry table, and for every function its name, the
-//!   source lines of its fault sites, its frame size and the address of its code; and the table of
-//!   the messages of `panic` and `assert` (the `aux` of those faults indexes it).
+//!   source lines of its fault sites, its frame size and the address of its code; the table of
+//!   the messages of `panic` and `assert` (the `aux` of those faults indexes it); and the shim
+//!   table, the host function of each host slot of the table with its signature.
 //! * Three symbols for tools that read the object without parsing the record: `colibri_layout`
 //!   (the layout numbers the code was compiled against, as `Layout::to_bytes` encodes them),
 //!   `colibri_layout_hash` (a little-endian `u64`) and `colibri_program_hash`.
@@ -136,11 +137,12 @@ pub struct EntrySpec {
 #[derive(Clone, Debug)]
 pub struct ObjectSpec<'a> {
     pub target: Target,
-    /// The program hash the build computed (design 7.2), recorded as it is: 32 bytes (the
-    /// format has room for no other width, [`PROGRAM_HASH_LEN`]). It must have been computed with
-    /// `options` ([`Options::program_hash`]): the record holds the options too, and `activate`
-    /// recomputes the hash from them.
-    pub program_hash: &'a [u8; PROGRAM_HASH_LEN],
+    /// The bytes of the pack the program hash covers (design 7.2; `Pack::program_bytes` of
+    /// `colibri-pack`): [`emit_object`] computes the hash from them, `version`, the options and
+    /// the shim table of the code it compiled ([`Options::program_hash`]), and records it.
+    pub pack: &'a [u8],
+    /// The `colibri` version the hash covers: [`crate::activate::VERSION`] by default.
+    pub version: &'a str,
     pub entries: &'a [EntrySpec],
     /// Functions to compile besides the entries' roots (and what they call).
     pub extra_roots: &'a [FnId],
@@ -151,15 +153,12 @@ pub struct ObjectSpec<'a> {
 }
 
 impl<'a> ObjectSpec<'a> {
-    /// A spec with the default options, hidden exports, no extra roots.
-    pub fn new(
-        target: Target,
-        program_hash: &'a [u8; PROGRAM_HASH_LEN],
-        entries: &'a [EntrySpec],
-    ) -> Self {
+    /// A spec with the default options, this `colibri`'s version, hidden exports, no extra roots.
+    pub fn new(target: Target, pack: &'a [u8], entries: &'a [EntrySpec]) -> Self {
         ObjectSpec {
             target,
-            program_hash,
+            pack,
+            version: crate::activate::VERSION,
             entries,
             extra_roots: &[],
             exports: Exports::Hidden,
@@ -177,6 +176,8 @@ pub struct Emitted {
     pub compiled: Compiled,
     /// The hash of the layout numbers the object records.
     pub layout_hash: u64,
+    /// The program hash the object records (and exports as `colibri_program_hash`).
+    pub program_hash: [u8; PROGRAM_HASH_LEN],
     /// What the gate found.
     pub report: ObjectReport,
 }
@@ -305,7 +306,8 @@ pub fn emit_object(
     let plan = Plan::from_program(prog, &compiled.consts)
         .with_entries(prog, &entry_roots)
         .encode();
-    let recorded_hash = *spec.program_hash;
+    let shims = compiled.shim_table()?;
+    let recorded_hash = options.program_hash(spec.pack, spec.version, &shims)?;
     let build_options = options.build_options().encode();
     let (blob, slots) = build_blob(&BlobParts {
         layout_hash,
@@ -318,6 +320,7 @@ pub fn emit_object(
         options: &build_options,
         literals: &compiled.literals,
         plan: &plan,
+        shims: &shims,
     })
     .map_err(|m| Error::Backend(format!("object record: {m}")))?;
     let code_slots: Vec<(usize, cranelift_module::FuncId)> = slots
@@ -374,6 +377,7 @@ pub fn emit_object(
         bytes,
         compiled,
         layout_hash,
+        program_hash: recorded_hash,
         report,
     })
 }

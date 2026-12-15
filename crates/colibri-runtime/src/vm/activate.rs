@@ -9,7 +9,7 @@
 
 pub use colibri_vm::activate::{
     ActivateError, ActivationStats, HashMismatch, ParamPlan, Plan as ActivationPlan, PlanError,
-    ProgramId, Reason as ActivateReason,
+    ProgramId, Reason as ActivateReason, RtShim, ShimTy,
 };
 pub use colibri_vm::{QuiesceError, QuiesceReport};
 
@@ -185,7 +185,8 @@ impl Vm {
     /// values, [`Activation::const_entries`]). A record for another layout, or one that is
     /// damaged, or one that was not made from this program is [`ActivateReason::Layout`],
     /// [`ActivateReason::Object`] or [`ActivateReason::Program`], with the path `object`: it
-    /// never runs.
+    /// never runs. This is for a host with no shims: a record whose code calls a host function
+    /// is [`ActivateReason::Shim`] (use [`Vm::activate_object_with_shims`]).
     ///
     /// # Errors
     ///
@@ -196,12 +197,32 @@ impl Vm {
         object: &[u8],
         program: &ProgramId<'_>,
     ) -> Result<Activation, ActivateError> {
+        self.activate_object_with_shims(root, object, program, &|_| None)
+    }
+
+    /// [`Vm::activate_object`] for a host whose table holds shims of host functions: `shims`
+    /// gives each by its `module.name` (the lookup `RtTableBuilder::with_object_shims` of
+    /// `colibri-rt-abi` fills the table with). After the program hash, which covers the record's
+    /// shim table, every shim of that table is looked up and must have the signature the code
+    /// was compiled against and a function pointer: otherwise [`ActivateReason::Shim`], which
+    /// names the function, with the path `object`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::activate_object`].
+    pub fn activate_object_with_shims(
+        &mut self,
+        root: Value,
+        object: &[u8],
+        program: &ProgramId<'_>,
+        shims: &dyn Fn(&str) -> Option<RtShim>,
+    ) -> Result<Activation, ActivateError> {
         if let Some(e) = self.entry_running_error(&root) {
             self.engine.release_in_entry(root.0);
             return Err(e);
         }
         self.engine
-            .activate_record(object, program, root.0)
+            .activate_record(object, program, shims, root.0)
             .map(Activation)
     }
 

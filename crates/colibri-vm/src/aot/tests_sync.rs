@@ -653,7 +653,7 @@ fn emit(h: &Harness, target: Target, roots: &[&str]) -> Vec<u8> {
             root: h.fn_id(n),
         })
         .collect();
-    let spec = ObjectSpec::new(target, &[0xA5; 32], &entries);
+    let spec = ObjectSpec::new(target, b"the pack of the sync tests", &entries);
     emit_object(&h.program, &spec, &|s| super::tests::line_in(&h.sources, s))
         .unwrap_or_else(|e| panic!("{}: {e}", target.triple()))
         .bytes

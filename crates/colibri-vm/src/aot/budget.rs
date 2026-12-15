@@ -63,11 +63,15 @@
 //!
 //! The guarantee of 7.4.4 does not change: the charge does not depend on the hints, and a finite
 //! budget is spent by a runaway loop, which then faults. What the hints add is that the limit
-//! follows the work the call is entitled to instead of one limit for all. Their size is the
-//! estimate's, though: every unknown loop multiplies by `unknown_trip` (times the safety
-//! multiple), so two unknown loops one inside the other give some `2^42` steps, a fault only after
-//! a very long time, and four saturate at `i64::MAX`, which is no limit at all. The build prints
-//! every entry's numbers (`colibri build-rt`); such a plugin needs the overrides.
+//! follows the work the call is entitled to instead of one limit for all. The estimate alone can
+//! be huge, though: every unknown loop multiplies by `unknown_trip` (times the safety multiple),
+//! so two unknown loops one inside the other give some `2^42` steps, and four saturate. Every
+//! hint is therefore **capped** ([`BudgetPolicy::max_budget`], [`BUDGET_MAX`] by default): no
+//! number of it is above the cap, and no call is given more (`BudgetHint::max`), so a runaway
+//! faults within the cap's time however the loops are nested. An entry whose estimate for its
+//! largest call is over the cap is reported ([`CapNote`]: `colibri build-rt` warns, naming the
+//! entry and the outermost loop of unknown count on its costliest path); such a plugin wants the
+//! overrides.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,7 +111,24 @@ pub struct BudgetPolicy {
     pub buffer_len: Option<Scale>,
     /// Numbers that replace the derived `base`, `per_frame` and `per_event`.
     pub overrides: [Option<u64>; 3],
+    /// The most steps any call of an entry is given ([`BUDGET_MAX`] by default): the hint's
+    /// `max`, and the bound of its other numbers. Below `i64::MAX` (a larger one counts as
+    /// `i64::MAX - 1`), so a build with the budget never records "no limit".
+    pub max_budget: u64,
 }
+
+/// The default cap of a call's budget, `2^32` steps.
+///
+/// A step is one iteration of a compiled loop. The cheapest iteration there is (a counter and the
+/// charge) takes 0.4 ns on a 2.3 GHz x86-64 server core (measured with
+/// `tests_hints::the_default_cap_is_seconds_of_the_tightest_loop`), so `2^32` (4.3e9) steps take
+/// at least 1.7 s, and a loop with a body takes longer per step. The longest call a host makes in
+/// real time is its largest block at its lowest rate, and even 8192 frames at 8 kHz is about one
+/// second: a call that does more steps than the cap misses any deadline it has, at any rate, so
+/// the cap never refuses a call that could have been on time. A runaway loop meets it in about
+/// two seconds at the fastest, and in a time proportional to its body otherwise, where an
+/// uncapped hint of nested unknown loops (`2^44` steps and up, or `i64::MAX`) is hours, or never.
+pub const BUDGET_MAX: u64 = 1 << 32;
 
 impl Default for BudgetPolicy {
     fn default() -> BudgetPolicy {
@@ -120,6 +141,7 @@ impl Default for BudgetPolicy {
             events_fns: Vec::new(),
             buffer_len: None,
             overrides: [None; 3],
+            max_budget: BUDGET_MAX,
         }
     }
 }
@@ -155,6 +177,7 @@ impl BudgetPolicy {
             h.update(&[u8::from(o.is_some())]);
             h.update(&o.unwrap_or(0).to_le_bytes());
         }
+        h.update(&self.max_budget.to_le_bytes());
         h.finish()
     }
 }
@@ -175,6 +198,46 @@ impl Cost {
             e: self.e.saturating_add(o.e),
         }
     }
+
+    /// The iterations of a call with the policy's largest counts: what the loops are compared by.
+    fn at_max(self, p: &BudgetPolicy) -> u64 {
+        self.c
+            .saturating_add(self.f.saturating_mul(p.max_frames))
+            .saturating_add(self.e.saturating_mul(p.max_events))
+    }
+}
+
+/// A loop that the build names in a warning: where it is, and whether its count was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopNote {
+    /// The function it is in.
+    pub function: String,
+    /// Its source line (0: none known).
+    pub line: u32,
+    /// The build could not read its count, so it is taken to run
+    /// [`BudgetPolicy::unknown_trip`] times.
+    pub unknown: bool,
+}
+
+/// Why the budget of a function is at the cap ([`BudgetPolicy::max_budget`]): what the build
+/// warns about for an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapNote {
+    /// What the hint would give a call of the policy's largest counts (`max_frames` frames and
+    /// `max_events` events) without the cap, saturated.
+    pub wanted: u64,
+    /// The cap.
+    pub cap: u64,
+    /// The loop of the call graph that makes most of it: the outermost loop whose count is not
+    /// known on the costliest path, or the outermost loop of that path if every count is known.
+    /// `None` when there is no loop (the numbers are overrides).
+    pub largest: Option<LoopNote>,
+}
+
+/// What [`estimate`] finds: the hint of every function and why some are at the cap.
+pub(super) struct Estimate {
+    pub hints: BTreeMap<FnId, BudgetHint>,
+    pub capped: BTreeMap<FnId, CapNote>,
 }
 
 /// How many times a loop runs at most: `c`, plus `m` times a scale.
@@ -257,13 +320,13 @@ enum Val {
 }
 
 /// The hints of every function of the call graph (`ans` is acyclic: the compiler refused
-/// recursion).
+/// recursion), each capped at [`BudgetPolicy::max_budget`].
 pub(super) fn estimate(
     ans: &BTreeMap<FnId, FnInfo<'_>>,
     prog: &Program,
     policy: &BudgetPolicy,
-) -> BTreeMap<FnId, BudgetHint> {
-    let mut costs: BTreeMap<FnId, Cost> = BTreeMap::new();
+) -> Estimate {
+    let mut costs: BTreeMap<FnId, (Cost, Option<LoopNote>)> = BTreeMap::new();
     // Callees first.
     fn post_order(
         ans: &BTreeMap<FnId, FnInfo<'_>>,
@@ -289,19 +352,45 @@ pub(super) fn estimate(
         let cost = function_cost(&ans[&f], prog, policy, &costs);
         costs.insert(f, cost);
     }
-    ans.keys()
-        .map(|f| {
-            let c = costs[f];
-            let k = policy.safety.max(1);
-            let derive = |n: u64| n.saturating_mul(k);
-            let hint = BudgetHint {
-                base: policy.overrides[0].unwrap_or(derive(c.c)),
-                per_frame: policy.overrides[1].unwrap_or(derive(c.f)),
-                per_event: policy.overrides[2].unwrap_or(derive(c.e)),
-            };
-            (*f, hint)
-        })
-        .collect()
+    let cap = policy.max_budget.min(i64::MAX as u64 - 1);
+    let mut out = Estimate {
+        hints: BTreeMap::new(),
+        capped: BTreeMap::new(),
+    };
+    for f in ans.keys() {
+        let (c, largest) = &costs[f];
+        let k = policy.safety.max(1);
+        let derive = |n: u64| n.saturating_mul(k);
+        let wanted = Cost {
+            c: policy.overrides[0].unwrap_or(derive(c.c)),
+            f: policy.overrides[1].unwrap_or(derive(c.f)),
+            e: policy.overrides[2].unwrap_or(derive(c.e)),
+        };
+        // No number above the cap reaches the record, and no call is given more than it
+        // (`BudgetHint::for_call`): a runaway loop faults in bounded time, however many loops
+        // whose counts are unknown are nested in the call graph.
+        out.hints.insert(
+            *f,
+            BudgetHint {
+                base: wanted.c.min(cap),
+                per_frame: wanted.f.min(cap),
+                per_event: wanted.e.min(cap),
+                max: cap,
+            },
+        );
+        let at_max = wanted.at_max(policy);
+        if at_max > cap {
+            out.capped.insert(
+                *f,
+                CapNote {
+                    wanted: at_max,
+                    cap,
+                    largest: largest.clone(),
+                },
+            );
+        }
+    }
+    out
 }
 
 /// One loop of a function.
@@ -309,15 +398,17 @@ struct Loop {
     /// The first pc of the loop (the target of its back edge) and the pc of the back edge.
     head: usize,
     back: usize,
-    trip: Trip,
+    /// `None`: the count is not known, and the loop runs `unknown_trip` times.
+    trip: Option<Trip>,
 }
 
+/// The cost of a function, and the loop that makes most of it.
 fn function_cost(
     an: &FnInfo<'_>,
     prog: &Program,
     policy: &BudgetPolicy,
-    callee_costs: &BTreeMap<FnId, Cost>,
-) -> Cost {
+    callee_costs: &BTreeMap<FnId, (Cost, Option<LoopNote>)>,
+) -> (Cost, Option<LoopNote>) {
     let n = an.code.len();
     let live = |pc: usize| an.states[pc].is_some();
     // Every jump: from where to where.
@@ -357,14 +448,41 @@ fn function_cost(
     // Outer loops first: the larger interval.
     loops.sort_by_key(|l| (l.head, std::cmp::Reverse(l.back)));
     let mut loop_cost: Vec<Option<Cost>> = vec![None; loops.len()];
+    let mut notes: Vec<Option<LoopNote>> = vec![None; loops.len()];
     // Innermost first, so the children have a cost.
     for i in (0..loops.len()).rev() {
         let (head, back) = (loops[i].head, loops[i].back);
-        let body = ctx.region_cost(head, back + 1, &loops, &loop_cost, Some(i), callee_costs);
+        let (body, inner) = ctx.region_cost(
+            head,
+            back + 1,
+            &loops,
+            &loop_cost,
+            &notes,
+            Some(i),
+            callee_costs,
+        );
         let own = Cost { c: 1, f: 0, e: 0 };
-        loop_cost[i] = Some(loops[i].trip.times(own.add(body), policy));
+        let trip = loops[i].trip.unwrap_or(Trip::constant(policy.unknown_trip));
+        loop_cost[i] = Some(trip.times(own.add(body), policy));
+        // The outermost loop whose count is unknown on the costliest path names the nest; a
+        // loop whose count is known names itself unless such a loop is inside it.
+        let this = LoopNote {
+            function: an.name.clone(),
+            line: an
+                .lines
+                .get(back)
+                .copied()
+                .filter(|l| *l != 0)
+                .or_else(|| an.lines.get(head).copied())
+                .unwrap_or(0),
+            unknown: loops[i].trip.is_none(),
+        };
+        notes[i] = Some(match inner {
+            Some(n) if n.unknown && !this.unknown => n,
+            _ => this,
+        });
     }
-    ctx.region_cost(0, n, &loops, &loop_cost, None, callee_costs)
+    ctx.region_cost(0, n, &loops, &loop_cost, &notes, None, callee_costs)
 }
 
 struct Ctx<'a, 'b> {
@@ -377,17 +495,28 @@ struct Ctx<'a, 'b> {
 impl Ctx<'_, '_> {
     /// The cost of the pcs `lo..hi`, outside every loop but those that are not inside `parent`
     /// (the loops directly in it are added by their own cost; the calls directly in it by their
-    /// callee's).
+    /// callee's), and the note of the costliest of those loops and calls.
+    #[allow(clippy::too_many_arguments)]
     fn region_cost(
         &self,
         lo: usize,
         hi: usize,
         loops: &[Loop],
         loop_cost: &[Option<Cost>],
+        notes: &[Option<LoopNote>],
         parent: Option<usize>,
-        callee_costs: &BTreeMap<FnId, Cost>,
-    ) -> Cost {
+        callee_costs: &BTreeMap<FnId, (Cost, Option<LoopNote>)>,
+    ) -> (Cost, Option<LoopNote>) {
         let mut total = Cost::default();
+        let mut largest: Option<(u64, LoopNote)> = None;
+        let mut consider = |cost: Cost, note: &Option<LoopNote>| {
+            let w = cost.at_max(self.policy);
+            if let Some(note) = note
+                && largest.as_ref().is_none_or(|(best, _)| w > *best)
+            {
+                largest = Some((w, note.clone()));
+            }
+        };
         // The loops directly in the region: inside it, and not inside another loop that is
         // inside it (and is not the parent itself).
         let inside = |k: usize| loops[k].head >= lo && loops[k].back < hi && Some(k) != parent;
@@ -405,7 +534,9 @@ impl Ctx<'_, '_> {
             })
             .collect();
         for &k in &direct {
-            total = total.add(loop_cost[k].unwrap_or_default());
+            let cost = loop_cost[k].unwrap_or_default();
+            total = total.add(cost);
+            consider(cost, &notes[k]);
         }
         for pc in lo..hi.min(self.an.code.len()) {
             if self.an.states[pc].is_none() {
@@ -420,11 +551,13 @@ impl Ctx<'_, '_> {
             }
             if let Op::Call { site, .. } = self.an.code[pc]
                 && let Ok(g) = self.an.call_site(site)
+                && let Some((cost, note)) = callee_costs.get(&g)
             {
-                total = total.add(callee_costs.get(&g).copied().unwrap_or_default());
+                total = total.add(*cost);
+                consider(*cost, note);
             }
         }
-        total
+        (total, largest.map(|(_, n)| n))
     }
 
     /// The trip count of the loop whose back edge at `back` goes to `head`: what the loop is
@@ -432,23 +565,19 @@ impl Ctx<'_, '_> {
     /// `while` is charged one per back edge, so it needs a counter that only counts up, by at
     /// least one on every trip, from a start that is known, to a bound the body does not move,
     /// and a test of the two that every trip makes.
-    fn loop_trip(&self, head: usize, back: usize) -> Trip {
-        let unknown = Trip::constant(self.policy.unknown_trip);
+    fn loop_trip(&self, head: usize, back: usize) -> Option<Trip> {
         match self.an.code[back] {
             Op::ForRangeNext { .. } | Op::ForRangeNextIncl { .. } => {
                 // The guard is the one or two instructions before the head.
-                let Some(h) = [head.wrapping_sub(1), head.wrapping_sub(2)]
+                let h = [head.wrapping_sub(1), head.wrapping_sub(2)]
                     .into_iter()
-                    .find(|&h| h < self.an.code.len() && self.an.counted_for(h).is_some())
-                else {
-                    return unknown;
-                };
+                    .find(|&h| h < self.an.code.len() && self.an.counted_for(h).is_some())?;
                 let (i, end, incl) = match self.an.code[h] {
                     Op::JmpNotLtI { a, b, .. } => (a, b, false),
                     Op::JmpNotLeI { a, b, .. } => (a, b, true),
-                    _ => return unknown,
+                    _ => return None,
                 };
-                Trip::between(self.trace(i, h, 0), self.trace(end, h, 0), incl).unwrap_or(unknown)
+                Trip::between(self.trace(i, h, 0), self.trace(end, h, 0), incl)
             }
             Op::Loop { .. } => {
                 // A `while`: a fused compare in the loop that leaves it.
@@ -493,12 +622,12 @@ impl Ctx<'_, '_> {
                     }
                     let start = self.trace_entry(a, head, back);
                     if let Some(trip) = Trip::between(start, bound, incl) {
-                        return trip;
+                        return Some(trip);
                     }
                 }
-                unknown
+                None
             }
-            _ => unknown,
+            _ => None,
         }
     }
 
