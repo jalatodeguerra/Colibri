@@ -444,6 +444,18 @@ fn a_plan_that_names_a_module_value_the_program_lacks_is_refused() {
     assert_eq!(e.path, "const.RATE");
     assert!(matches!(e.reason, Reason::Object(_)), "{e}");
     assert_eq!(r.drops(), 1);
+    // The program path, given an id the program does not have (an embedder's list): refused, not
+    // an index out of range, and the root is released.
+    let root = r.call("make");
+    let opts = ActivateOptions {
+        const_globals: vec![r.global("RATE"), GlobalId(9999)],
+        ..Default::default()
+    };
+    let e = activate(&mut r.machine, &mut r.fiber, &r.program, root, opts)
+        .expect_err("no such module value");
+    assert_eq!(e.path, "const#9999");
+    assert!(matches!(e.reason, Reason::Object(_)), "{e}");
+    assert_eq!(r.drops(), 2);
 }
 
 #[test]

@@ -180,13 +180,17 @@ impl RuntimeEngine for VmEngine {
         &mut self,
         program: &Program,
         root: CoreValue,
+        consts: &[GlobalId],
     ) -> Result<colibri_vm::activate::Activation, colibri_vm::activate::ActivateError> {
         colibri_vm::activate::activate(
             &mut self.machine,
             &mut self.fiber,
             program,
             root,
-            Default::default(),
+            colibri_vm::activate::ActivateOptions {
+                const_globals: consts.to_vec(),
+                ..Default::default()
+            },
         )
     }
 

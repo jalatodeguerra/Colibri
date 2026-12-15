@@ -33,6 +33,9 @@ fn drops_seen() -> int { return drops }
 fn answer() -> int { return 42 }
 const RATE = 0.5
 const TABLE = [1.0, 2.0]
+fn seven() -> int { return 7 }
+const COUNT = -seven()
+let ON = true
 "#;
 
 type Slot = Rc<RefCell<Option<colibri::Value>>>;
@@ -196,6 +199,79 @@ mod activation {
         assert_eq!(drops(&mut vm), 0);
         vm.deactivate(act);
         assert_eq!(drops(&mut vm), 1);
+    }
+
+    /// The ids of module values by name, as the compiler's `Compiled::consts` gives them.
+    fn ids(vm: &colibri::Vm, names: &[&str]) -> Vec<colibri::reflect::GlobalId> {
+        let program = vm.program().expect("a program is loaded");
+        names
+            .iter()
+            .map(|n| {
+                let i = program.globals.iter().position(|g| g.name == *n).expect(n);
+                colibri::reflect::GlobalId(i as u32)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_program_path_fills_the_const_table_as_the_record_path_does() {
+        // An embedder that compiled the program in this process (no record) gives the module
+        // values its code reads; the table must be the one a runner gets from the record.
+        let names = ["TABLE", "RATE", "COUNT", "ON"];
+        let (mut a, slot_a) = vm();
+        let object = record(&a, &names);
+        let root = grabbed(&mut a, &slot_a, "grab_make");
+        let by_record = a.activate_object(root, &object).expect("the record fits");
+        let (mut b, slot_b) = vm();
+        let consts = ids(&b, &names);
+        let root = grabbed(&mut b, &slot_b, "grab_make");
+        let by_program = b
+            .activate_with_consts(root, &consts)
+            .expect("the program path fits");
+        let (x, y) = (by_record.const_entries(), by_program.const_entries());
+        assert_eq!(x.len(), names.len());
+        assert_eq!(y.len(), names.len());
+        for (i, (x, y)) in x.iter().zip(y).enumerate() {
+            assert_eq!(x.kind, y.kind, "{}", names[i]);
+            if x.kind == colibri_rt_abi::CONST_OBJ {
+                // Each instance's own private copy.
+                assert!(x.payload != 0 && y.payload != 0, "{}", names[i]);
+            } else {
+                assert_eq!(x.payload, y.payload, "{}: bit for bit", names[i]);
+            }
+        }
+        assert_eq!(
+            [y[1].kind, y[2].kind, y[3].kind],
+            [
+                colibri_rt_abi::CONST_FLOAT,
+                colibri_rt_abi::CONST_INT,
+                colibri_rt_abi::CONST_BOOL
+            ]
+        );
+        assert_eq!(
+            (y[1].payload, y[2].payload, y[3].payload),
+            (0.5f64.to_bits(), (-7i64) as u64, 1)
+        );
+        assert_eq!(by_record.stats(), by_program.stats());
+        a.deactivate(by_record);
+        b.deactivate(by_program);
+        assert_eq!((drops(&mut a), drops(&mut b)), (1, 1));
+        // Without the list, the program path checks the graph and has no table.
+        let root = grabbed(&mut b, &slot_b, "grab_make");
+        let plain = b.activate(root).expect("the graph is clean");
+        assert!(plain.const_entries().is_empty());
+        b.deactivate(plain);
+        // A list that names a module value the program does not have is refused, not a panic.
+        let root = grabbed(&mut b, &slot_b, "grab_make");
+        let err = b
+            .activate_with_consts(root, &[colibri::reflect::GlobalId(u32::MAX)])
+            .err()
+            .expect("no such module value");
+        assert!(
+            matches!(err.reason, colibri::ActivateReason::Object(_)),
+            "{err}"
+        );
+        assert_eq!(drops(&mut b), 3, "the refused graph was released");
     }
 
     #[test]

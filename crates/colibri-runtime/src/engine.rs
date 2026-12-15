@@ -156,11 +156,13 @@ pub(crate) trait RuntimeEngine: HostCx {
     /// Drops what the finished calls left in the main fiber's registers (`Machine::quiesce`).
     fn quiesce(&mut self) -> Result<colibri_vm::QuiesceReport, colibri_vm::QuiesceError>;
 
-    /// Hands `root` to compiled code (`colibri_vm::activate`), the expectations from `program`.
+    /// Hands `root` to compiled code (`colibri_vm::activate`), the expectations from `program`;
+    /// `consts` are the module values compiled code reads through the const table, in its order.
     fn activate(
         &mut self,
         program: &Program,
         root: CoreValue,
+        consts: &[GlobalId],
     ) -> Result<colibri_vm::activate::Activation, colibri_vm::activate::ActivateError>;
 
     /// [`RuntimeEngine::activate`] with the expectations from an object record

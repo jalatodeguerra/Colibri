@@ -33,7 +33,11 @@ use core::mem::{offset_of, size_of};
 
 /// The version of the [`IoBlock`] layout. Bumped on any change to a type of this crate that
 /// compiled code reads or writes. The object carries the number it was compiled against.
-pub const IOBLOCK_ABI: u32 = 3;
+///
+/// 4: compiled code reads `consts` (the [`ConstEntry`] table of module values, row 12 part 2),
+/// and its offset and the entry's size and offsets (`io.consts`, `io.const.*`) joined the layout
+/// numbers.
+pub const IOBLOCK_ABI: u32 = 4;
 
 /// `Fault::code` of a call that did not fault.
 pub const FAULT_NONE: u32 = 0;
@@ -558,7 +562,7 @@ mod tests {
             ],
             [64, 65, 66, 67, 68, 69]
         );
-        assert_eq!(IOBLOCK_ABI, 3);
+        assert_eq!(IOBLOCK_ABI, 4);
         assert_eq!(slot::name(slot::POW), Some("pow"));
         assert_eq!(slot::name(slot::HOST), None);
     }

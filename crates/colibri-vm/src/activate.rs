@@ -1441,6 +1441,27 @@ pub fn activate(
     root: Value,
     mut opts: ActivateOptions<'_>,
 ) -> Result<Activation, ActivateError> {
+    // The embedder's list of module values (`Compiled::consts`): an id the program does not have
+    // is refused like a record's plan that names one, never an index out of range.
+    if let Some(g) = opts
+        .const_globals
+        .iter()
+        .find(|g| g.0 as usize >= program.globals.len())
+    {
+        let err = ActivateError {
+            path: format!("const#{}", g.0),
+            reason: Reason::Object(format!(
+                "module value #{} is not one of the program's {} module values",
+                g.0,
+                program.globals.len()
+            )),
+        };
+        machine.release_in_entry(root);
+        for (v, _) in std::mem::take(&mut opts.const_roots) {
+            machine.release_in_entry(v);
+        }
+        return Err(err);
+    }
     let plan = Plan::from_program(program, &opts.const_globals);
     // Test builds run every program path activation on the plan as the record carries it, so the
     // two paths are compared on every program the tests use (and the whole suite exercises the

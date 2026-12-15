@@ -14,6 +14,7 @@ use colibri_vm::activate as vm;
 
 use super::Vm;
 use crate::Value;
+use crate::reflect::GlobalId;
 
 impl Vm {
     /// Drops what finished calls left in the main fiber's registers, so that nothing but the
@@ -66,8 +67,9 @@ impl Activation {
     }
 
     /// The table that `IoBlock.consts` points at (module values compiled code reads through the
-    /// const table, design 7.3): one entry per value the object's plan names, in order. Valid
-    /// until [`Vm::deactivate`]; empty for a graph activated without a record.
+    /// const table, design 7.3): one entry per value the object's plan names
+    /// ([`Vm::activate_object`]) or the caller listed ([`Vm::activate_with_consts`]), in order.
+    /// Valid until [`Vm::deactivate`]; empty for [`Vm::activate`].
     pub fn const_entries(&self) -> &[vm::ConstEntry] {
         self.0.const_entries()
     }
@@ -77,8 +79,8 @@ impl Vm {
     /// Checks that `root` (an object, or an interface value over one) and everything it
     /// reaches is what compiled code expects, and makes the private frozen copies, with the
     /// expectations taken from the loaded program. `root` is consumed; on `Err` the graph is
-    /// unchanged and released. This checks the graph and fills no const table: the table is the
-    /// object's ([`Vm::activate_object`]).
+    /// unchanged and released. The const table is empty: for compiled code that reads module
+    /// values, use [`Vm::activate_with_consts`] (or [`Vm::activate_object`]).
     ///
     /// # Errors
     ///
@@ -90,12 +92,36 @@ impl Vm {
     ///
     /// If no program is loaded.
     pub fn activate(&mut self, root: Value) -> Result<Activation, ActivateError> {
+        self.activate_with_consts(root, &[])
+    }
+
+    /// [`Vm::activate`] for compiled code built in this process from the loaded program: `consts`
+    /// are the module values that code reads through the const table, in the table's order (the
+    /// compiler's `Compiled::consts`). Each is read from the program's module values, checked
+    /// against its declared type and copied as [`Vm::activate_object`] does from a record, and
+    /// [`Activation::const_entries`] is the table to point `IoBlock.consts` at.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::activate`]; a module value that the program does not have, or a script-level
+    /// `let` whose initialiser has not run, is [`ActivateReason::Object`].
+    ///
+    /// # Panics
+    ///
+    /// If no program is loaded.
+    pub fn activate_with_consts(
+        &mut self,
+        root: Value,
+        consts: &[GlobalId],
+    ) -> Result<Activation, ActivateError> {
         let program = self.program.clone().expect("activate: no program loaded");
         if let Some(e) = self.entry_running_error(&root) {
             self.engine.release_in_entry(root.0);
             return Err(e);
         }
-        self.engine.activate(&program, root.0).map(Activation)
+        self.engine
+            .activate(&program, root.0, consts)
+            .map(Activation)
     }
 
     /// [`Vm::activate`] for a runner that has the object record and needs nothing else of the
