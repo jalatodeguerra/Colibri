@@ -1,5 +1,31 @@
 //! `activate`: the hand-over of a processor graph to compiled code (real-time design 8.3; plan
-//! row 12, part 1).
+//! row 12, parts 1 and 2).
+//!
+//! It is built in every configuration: the walk needs no compiler. A runner (a plugin's host
+//! without the `aot` feature) has no `Program`, and activates from **the object record** the
+//! build linked into the plugin ([`activate_record`]): the record carries an activation plan
+//! ([`Plan`]: the class names and field names, each field's [`Expect`] or the reason its declared
+//! type is refused, the implementation table, the const table) and the layout numbers the
+//! compiled code was built against, which the runner compares with its own binary's before
+//! anything is walked ([`check_layout`]: the `IoBlock` abi and size, then every number and the
+//! hash; a mismatch is [`Reason::Layout`]). [`activate`] is the same walk over the plan of a
+//! loaded program (embedders and tests); in a test build it encodes and decodes that plan and
+//! asserts the round trip, so the two paths cannot drift apart.
+//!
+//! **A field is refused by its declared type, up front.** The plan decides each field's promise
+//! from the declared type alone, so a class that declares a field of a refused type (a `Map`, a
+//! tuple, an `Option` of a non-class, a generic class, a `List[Map[..]]`) is refused by
+//! [`activate`] on the first object of that class the walk reaches, even if the field holds a
+//! value that would be fine today (an empty `List[Map[int, int]]` has no map in it). This is the
+//! rule of design 8.3 (the check is on what compiled code may *assume* about the field, which is
+//! its type), and it keeps the refusal independent of the data in the graph.
+//!
+//! **The const table.** Compiled code reads a module value that is not a folded literal through
+//! `IoBlock.consts` ([`ConstEntry`]: a kind and one 64-bit payload). [`Activation::const_entries`]
+//! is that table: the plan's consts in the order the compiler numbered them, a number by its bits
+//! and a list or class object as the address of the private frozen copy this walk made (the
+//! [`Activation`] owns the copy; the entry holds no reference). The embedder points
+//! `IoBlock.consts` at it for as long as the activation is live.
 //!
 //! The Vm builds the `Processor` object graph (`make`); compiled code then reads and writes it in
 //! place on the audio thread, without synchronisation, and trusts every tag, kind and borrow
@@ -67,19 +93,35 @@ use colibri_core::buf::ElemKind;
 use colibri_core::dispatch::Tables;
 use colibri_core::frozen::{CopyError, FrozenCopier, Refused, Step};
 use colibri_core::heap::ListObj;
+#[cfg(target_pointer_width = "64")]
+use colibri_core::layout::{Layout, LayoutError};
 use colibri_core::prelude::*;
 use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_PARAMS};
 use colibri_core::value::Value;
+pub use colibri_rt_abi::ConstEntry;
+use colibri_rt_abi::object::ObjectView;
+use colibri_rt_abi::{CONST_BOOL, CONST_FLOAT, CONST_INT, CONST_OBJ};
 
 use crate::{Machine, QuiesceError, VmFiber};
+
+mod plan;
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests;
+pub use plan::{ClassPlan, ConstPlan, FieldPlan, ImplPlan, ImplTarget, Plan, PlanError, Promise};
 
 /// What `activate` can be given besides the root.
 #[derive(Default)]
 pub struct ActivateOptions<'a> {
-    /// The const table (part 2 of row 12 fills it from the program): each value with its declared
-    /// type. Each must be a frozen aggregate or a leaf; the copies go through the same checks as
-    /// the graph and are in [`Activation::const_table`], in this order.
+    /// Further values for the const table, after the plan's own (which `activate` reads from the
+    /// machine's globals): each value with its declared type, for the program path only (the
+    /// record path has no types to compute an expectation from). Each must be a frozen aggregate
+    /// or a leaf; the copies go through the same checks as the graph and are in
+    /// [`Activation::const_table`], in this order.
     pub const_roots: Vec<(Value, Ty)>,
+    /// The module values the compiled call graph reads through the const table (`Compiled::consts`
+    /// of the compiler, in the table's order), for the program path: `activate` reads each from
+    /// the machine's globals and copies it. The record path takes them from the record.
+    pub const_globals: Vec<colibri_check::hir::GlobalId>,
     /// The classes that have compiled entries. When given, an interface field must hold a class
     /// of this set (design 8.3, tag check).
     pub compiled_classes: Option<&'a BTreeSet<TypeId>>,
@@ -92,7 +134,15 @@ pub struct ActivateOptions<'a> {
 
 /// Why `activate` refused.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Reason {
+    /// The object record cannot be read: not a record, another format, damaged, or its
+    /// activation plan is (`activate_record` only).
+    Object(String),
+    /// The compiled code was built for another layout than this runtime has (the numbers or
+    /// their hash, the `IoBlock` abi or size): it must not run (design 7.4.6; `activate_record`
+    /// only).
+    Layout(String),
     /// The machine is not idle (see [`Machine::quiesce`]).
     Quiesce(QuiesceError),
     /// The debug leak tracker keeps weak references to every class object.
@@ -159,6 +209,8 @@ pub enum Reason {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Reason::Object(why) => write!(f, "{why}"),
+            Reason::Layout(why) => write!(f, "{why}"),
             Reason::Quiesce(e) => write!(f, "{e}"),
             Reason::LeakTracker => write!(
                 f,
@@ -306,8 +358,9 @@ pub enum Expect {
     Option(TypeId),
     /// An object of exactly this non-generic class.
     Class(TypeId),
-    /// An interface value of this interface with these type arguments.
-    Dyn(TypeId, Vec<Ty>),
+    /// An interface value of this interface with these type arguments (as text, [`Plan::args_key`]:
+    /// compared for equality with the implementation's).
+    Dyn(TypeId, String),
     /// A `Buffer` of this element type.
     Buf(ElemKind),
     /// A `Sync` handle of this kind (`colibri_core::sync::KIND_*`, [`handle_kind`]).
@@ -364,7 +417,7 @@ pub fn expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
             Ty::Adt(cid, cargs) if cargs.is_empty() && user_class(*cid) => Expect::Option(*cid),
             _ => return Err(Reason::OptionPayload),
         },
-        Ty::Dyn(iface, args) => Expect::Dyn(*iface, args.clone()),
+        Ty::Dyn(iface, args) => Expect::Dyn(*iface, Plan::args_key(args)),
         Ty::Adt(id, args) if *id == BUFFER_TYPE => {
             match args
                 .first()
@@ -440,9 +493,9 @@ enum Origin {
 
 enum Kind {
     Obj,
-    /// A list: the declared element type (for messages) and what it promises. A list reached
-    /// again must be reached under the same promise.
-    List(Ty, Expect),
+    /// A list: the declared element type as written (for messages) and what it promises. A list
+    /// reached again must be reached under the same promise.
+    List(String, Expect),
     Dyn(TypeId),
     Buf,
     /// A boxed `some(obj)` that is rewritten to `SomeObj`.
@@ -471,8 +524,23 @@ struct Patch {
     value: Value,
 }
 
+/// A declared type as the walk sees it: how to show it, and what it promises (or why it is
+/// refused).
+struct Decl {
+    name: String,
+    expect: Promise,
+}
+
+/// The element type of a declared `List[T]` as written, for messages (`List[int]` gives `int`).
+fn list_elem_name(name: &str) -> String {
+    name.strip_prefix("List[")
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(name)
+        .to_string()
+}
+
 struct Walk<'a> {
-    program: &'a Program,
+    plan: &'a Plan,
     /// The machine's dispatch tables: which classes have a `Drop` hook.
     drops: &'a Tables,
     compiled: Option<&'a BTreeSet<TypeId>>,
@@ -601,20 +669,13 @@ impl<'a> Walk<'a> {
                     break;
                 }
                 Origin::Const(i) => {
-                    parts.push(format!("const[{i}]"));
+                    parts.push(self.const_label(i));
                     break;
                 }
                 Origin::Node(n, hop) => {
                     match hop {
                         Hop::Field(ty, i) => {
-                            let name = match self.program.types.get(ty.0 as usize).map(|t| &t.kind)
-                            {
-                                Some(TypeDefKind::Class { fields }) => {
-                                    fields.get(i).map(|f| f.name.clone())
-                                }
-                                _ => None,
-                            };
-                            parts.push(format!(".{}", name.unwrap_or_else(|| i.to_string())));
+                            parts.push(format!(".{}", self.field_name(ty, i)));
                         }
                         Hop::Index(i) => parts.push(format!("[{i}]")),
                         Hop::Inner => {}
@@ -625,6 +686,23 @@ impl<'a> Walk<'a> {
         }
         parts.reverse();
         parts.concat()
+    }
+
+    fn field_name(&self, class: TypeId, i: usize) -> String {
+        self.plan
+            .classes
+            .get(&class.0)
+            .and_then(|c| c.fields.get(i))
+            .map_or_else(|| i.to_string(), |f| f.name.clone())
+    }
+
+    /// How a const root starts a path: `const.NAME` for the plan's own, `const[i]` for the extra
+    /// roots of [`ActivateOptions::const_roots`].
+    fn const_label(&self, i: usize) -> String {
+        match self.plan.consts.get(i) {
+            Some(c) => format!("const.{}", c.name),
+            None => format!("const[{}]", i - self.plan.consts.len()),
+        }
     }
 
     fn err(&self, at: Origin, reason: Reason) -> ActivateError {
@@ -639,15 +717,7 @@ impl<'a> Walk<'a> {
         let mut path = self.path(at);
         for s in &e.path {
             match *s {
-                Step::Field(ty, i) => {
-                    let name = match self.program.types.get(ty.0 as usize).map(|t| &t.kind) {
-                        Some(TypeDefKind::Class { fields }) => {
-                            fields.get(i).map(|f| f.name.clone())
-                        }
-                        _ => None,
-                    };
-                    path.push_str(&format!(".{}", name.unwrap_or_else(|| i.to_string())));
-                }
+                Step::Field(ty, i) => path.push_str(&format!(".{}", self.field_name(ty, i))),
                 Step::Index(i) => path.push_str(&format!("[{i}]")),
             }
         }
@@ -659,16 +729,12 @@ impl<'a> Walk<'a> {
         ActivateError { path, reason }
     }
 
-    fn ty_name(&self, ty: &Ty) -> String {
-        ty.render(&self.program.types)
-    }
-
-    /// A value that is not what the declared type promises.
-    fn mismatch(&self, at: Origin, v: &Value, ty: &Ty) -> ActivateError {
+    /// A value that is not what the declared type (written `ty`) promises.
+    fn mismatch(&self, at: Origin, v: &Value, ty: &str) -> ActivateError {
         let reason = match refused_by_value(v) {
             Some(what) => Reason::Refused(what.to_string()),
             None => Reason::WrongTag {
-                expected: self.ty_name(ty),
+                expected: ty.to_string(),
                 found: tag_name(v),
             },
         };
@@ -683,11 +749,11 @@ impl<'a> Walk<'a> {
         at: Origin,
         parent: Option<usize>,
         v: &Value,
-        ty: &Ty,
+        decl: &Decl,
         slot: SlotRef,
     ) -> Result<Value, ActivateError> {
-        let exp = expectation(self.program, ty).map_err(|r| self.err(at, r))?;
-        self.visit_as(at, parent, v, ty, &exp, slot)
+        let exp = decl.expect.clone().map_err(|r| self.err(at, r))?;
+        self.visit_as(at, parent, v, &decl.name, &exp, slot)
     }
 
     /// [`Walk::visit`] with the expectation of `ty` already known (the elements of a list).
@@ -696,7 +762,7 @@ impl<'a> Walk<'a> {
         at: Origin,
         parent: Option<usize>,
         v: &Value,
-        ty: &Ty,
+        ty: &str,
         exp: &Expect,
         slot: SlotRef,
     ) -> Result<Value, ActivateError> {
@@ -738,13 +804,12 @@ impl<'a> Walk<'a> {
             Expect::Str => plain(self, matches!(v, Value::Str(_)), &v),
             Expect::Bytes => plain(self, matches!(v, Value::Bytes(_)), &v),
             Expect::List(elem) => match &v {
-                Value::List(_) => {
-                    let elem_ty = match ty {
-                        Ty::List(t) => (**t).clone(),
-                        other => other.clone(),
-                    };
-                    self.node(at, parent, &v, Kind::List(elem_ty, (**elem).clone()))
-                }
+                Value::List(_) => self.node(
+                    at,
+                    parent,
+                    &v,
+                    Kind::List(list_elem_name(ty), (**elem).clone()),
+                ),
                 _ => Err(self.mismatch(at, &v, ty)),
             },
             Expect::Option(cid) => self.option(at, parent, &v, *cid, slot),
@@ -786,7 +851,7 @@ impl<'a> Walk<'a> {
         at: Origin,
         parent: Option<usize>,
         v: &Value,
-        ty: &Ty,
+        ty: &str,
         id: TypeId,
     ) -> Result<Value, ActivateError> {
         match v {
@@ -801,17 +866,11 @@ impl<'a> Walk<'a> {
     }
 
     fn wrong_class(&self, at: Origin, want: TypeId, got: TypeId) -> ActivateError {
-        let name = |t: TypeId| {
-            self.program
-                .types
-                .get(t.0 as usize)
-                .map_or_else(|| format!("#{}", t.0), |d| d.name.clone())
-        };
         self.err(
             at,
             Reason::WrongClass {
-                expected: name(want),
-                found: name(got),
+                expected: self.plan.type_name(want),
+                found: self.plan.type_name(got),
             },
         )
     }
@@ -830,7 +889,7 @@ impl<'a> Walk<'a> {
         if is_none(v) {
             return Ok(v.clone());
         }
-        let cty = Ty::Adt(*cid, Vec::new());
+        let cty = self.plan.type_name(*cid);
         match v {
             Value::SomeObj(o) => {
                 if o.ty() != *cid {
@@ -914,14 +973,14 @@ impl<'a> Walk<'a> {
         at: Origin,
         parent: Option<usize>,
         v: &Value,
-        ty: &Ty,
+        ty: &str,
         iface: TypeId,
-        args: &[Ty],
+        args: &str,
     ) -> Result<Value, ActivateError> {
         let Value::Dyn(d) = v else {
             return Err(self.mismatch(at, v, ty));
         };
-        let Some(imp) = self.program.impls.get(d.impl_id as usize) else {
+        let Some(imp) = self.plan.impls.get(d.impl_id as usize) else {
             return Err(self.err(
                 at,
                 Reason::Dyn(format!("implementation {} does not exist", d.impl_id)),
@@ -931,9 +990,8 @@ impl<'a> Walk<'a> {
             return Err(self.err(
                 at,
                 Reason::Dyn(format!(
-                    "implementation {} is for another interface than `{}`",
-                    d.impl_id,
-                    self.ty_name(ty)
+                    "implementation {} is for another interface than `{ty}`",
+                    d.impl_id
                 )),
             ));
         }
@@ -943,37 +1001,38 @@ impl<'a> Walk<'a> {
                 Reason::Dyn(format!("it holds {}, not a class object", tag_name(&d.val))),
             ));
         };
-        let Ty::Adt(cls, cargs) = &imp.target else {
-            return Err(self.err(
-                at,
-                Reason::Dyn("the implementation is not for a class".into()),
-            ));
+        let cls = match imp.target {
+            ImplTarget::NotClass => {
+                return Err(self.err(
+                    at,
+                    Reason::Dyn("the implementation is not for a class".into()),
+                ));
+            }
+            ImplTarget::GenericClass(_) => TypeId(u32::MAX),
+            ImplTarget::Class(cls) => cls,
         };
-        if !cargs.is_empty() || o.ty() != *cls {
+        if cls.0 == u32::MAX || o.ty() != cls {
             return Err(self.err(
                 at,
                 Reason::Dyn(format!(
                     "the implementation is for `{}`, the value is a `{}`",
-                    self.ty_name(&imp.target),
-                    self.program
-                        .types
-                        .get(o.ty().0 as usize)
-                        .map_or("?", |t| t.name.as_str())
+                    imp.target_name,
+                    self.plan.type_name(o.ty())
                 )),
             ));
         }
         if let Some(set) = self.compiled
-            && !set.contains(cls)
+            && !set.contains(&cls)
         {
             return Err(self.err(
                 at,
                 Reason::Dyn(format!(
                     "class `{}` has no compiled entries",
-                    self.program.types[cls.0 as usize].name
+                    self.plan.type_name(cls)
                 )),
             ));
         }
-        self.node(at, parent, v, Kind::Dyn(*cls))
+        self.node(at, parent, v, Kind::Dyn(cls))
     }
 
     /// Files a node: the first sight makes it (and queues it for expansion), every later sight
@@ -999,7 +1058,7 @@ impl<'a> Walk<'a> {
                 (&self.nodes[i].kind, &kind)
                 && first != here
             {
-                let list = |t: &Ty| format!("List[{}]", self.ty_name(t));
+                let list = |t: &String| format!("List[{t}]");
                 return Err(self.err(
                     at,
                     Reason::ListTypes {
@@ -1036,9 +1095,8 @@ impl<'a> Walk<'a> {
         match (&self.nodes[id].kind, &value) {
             (Kind::Obj, Value::Obj(o)) => {
                 let cls = o.ty();
-                let program = self.program;
-                let TypeDefKind::Class { fields: declared } = &program.types[cls.0 as usize].kind
-                else {
+                let plan = self.plan;
+                let Some(ClassPlan { fields: declared }) = plan.classes.get(&cls.0) else {
                     return Err(self.err(
                         self.nodes[id].origin,
                         Reason::Refused("a non-class object".into()),
@@ -1056,7 +1114,7 @@ impl<'a> Walk<'a> {
                 let values = o.snapshot();
                 for (i, (fv, f)) in values.iter().zip(declared.iter()).enumerate() {
                     let at = Origin::Node(id, Hop::Field(cls, i));
-                    let exp = field_expectation(program, f).map_err(|r| self.err(at, r))?;
+                    let exp = f.expect.clone().map_err(|r| self.err(at, r))?;
                     self.visit_as(at, Some(id), fv, &f.ty, &exp, SlotRef::Field(id, i))?;
                 }
             }
@@ -1081,7 +1139,10 @@ impl<'a> Walk<'a> {
                 }
             }
             (Kind::Dyn(cls), Value::Dyn(d)) => {
-                let inner = Ty::Adt(*cls, Vec::new());
+                let inner = Decl {
+                    name: self.plan.type_name(*cls),
+                    expect: Ok(Expect::Class(*cls)),
+                };
                 let at = Origin::Node(id, Hop::Inner);
                 self.visit(at, Some(id), &d.val, &inner, SlotRef::None)?;
             }
@@ -1099,11 +1160,7 @@ impl<'a> Walk<'a> {
                 Value::Obj(o) => {
                     // Decision of row 12: a copy must not run a hook the source runs too.
                     if node.copy && self.drops.has_drop_hook(o.ty()) {
-                        let name = self
-                            .program
-                            .types
-                            .get(o.ty().0 as usize)
-                            .map_or_else(|| format!("#{}", o.ty().0), |d| d.name.clone());
+                        let name = self.plan.type_name(o.ty());
                         return Err(self.err(at, Reason::DropHook(name)));
                     }
                     if o.is_borrowed() {
@@ -1207,6 +1264,9 @@ struct Live {
     root: Value,
     copies: Vec<Value>,
     const_table: Vec<Value>,
+    /// The table of `IoBlock.consts`: one entry per value of `const_table`, in the same order.
+    /// The block points into this vector, whose buffer does not move while the token lives.
+    const_entries: Vec<ConstEntry>,
     guards: Vec<GuardRecord>,
     /// What the replacements took out of the graph (the frozen sources, the boxed `Option`s):
     /// released at `deactivate`, so that no `Drop` hook runs between `quiesce` and the hand-over.
@@ -1267,6 +1327,14 @@ impl Activation {
         self.live.as_ref().map_or(&[], |l| &l.const_table)
     }
 
+    /// The const table as compiled code reads it (`IoBlock.consts` points at the first entry):
+    /// one [`ConstEntry`] per value of [`Activation::const_table`], in order. A scalar carries its
+    /// bits; a list or a class object carries the address of its private frozen copy, which this
+    /// token owns (the entry holds no reference). The slice is valid until `deactivate`.
+    pub fn const_entries(&self) -> &[ConstEntry] {
+        self.live.as_ref().map_or(&[], |l| &l.const_entries)
+    }
+
     /// Every private frozen copy, in the order they were made.
     pub fn copies(&self) -> &[Value] {
         self.live.as_ref().map_or(&[], |l| &l.copies)
@@ -1319,12 +1387,14 @@ impl Activation {
             root,
             copies,
             const_table,
+            const_entries,
             guards,
             displaced,
         } = live;
         // The extra references first, so that the root's release is the last one of the graph.
         drop(guards);
         drop(const_table);
+        drop(const_entries);
         if machine.refused {
             // As `release_globals`: after a refusal no program code runs, so nothing is released.
             std::mem::forget((root, copies, displaced));
@@ -1358,7 +1428,9 @@ impl fmt::Debug for Activation {
 
 /// Hands `root`, the `Processor` object `make` returned (a class object, or an interface value
 /// over one), to compiled code: see the module documentation for what is checked. The caller has
-/// dropped its own values that refer to the graph (`cfg`, the `Link`).
+/// dropped its own values that refer to the graph (`cfg`, the `Link`). This is the **program
+/// path**: the expectations come from `program` ([`Plan::from_program`]); the runner, which has
+/// no program, uses [`activate_record`].
 ///
 /// **On `Err` nothing is live**: the graph has not been changed, and it was released through the
 /// machine (`root` is consumed either way).
@@ -1369,11 +1441,204 @@ pub fn activate(
     root: Value,
     mut opts: ActivateOptions<'_>,
 ) -> Result<Activation, ActivateError> {
+    // The embedder's list of module values (`Compiled::consts`): an id the program does not have
+    // is refused like a record's plan that names one, never an index out of range.
+    if let Some(g) = opts
+        .const_globals
+        .iter()
+        .find(|g| g.0 as usize >= program.globals.len())
+    {
+        let err = ActivateError {
+            path: format!("const#{}", g.0),
+            reason: Reason::Object(format!(
+                "module value #{} is not one of the program's {} module values",
+                g.0,
+                program.globals.len()
+            )),
+        };
+        machine.release_in_entry(root);
+        for (v, _) in std::mem::take(&mut opts.const_roots) {
+            machine.release_in_entry(v);
+        }
+        return Err(err);
+    }
+    let plan = Plan::from_program(program, &opts.const_globals);
+    // Test builds run every program path activation on the plan as the record carries it, so the
+    // two paths are compared on every program the tests use (and the whole suite exercises the
+    // decoder): the walk below sees only a `Plan`.
+    #[cfg(test)]
+    let plan = {
+        let back = Plan::decode(&plan.encode()).expect("a plan decodes what it encoded");
+        assert_eq!(back, plan, "the record's plan is not the program's");
+        back
+    };
+    let extra: Vec<(Value, Decl)> = std::mem::take(&mut opts.const_roots)
+        .into_iter()
+        .map(|(v, ty)| {
+            let decl = Decl {
+                name: ty.render(&program.types),
+                expect: expectation(program, &ty),
+            };
+            (v, decl)
+        })
+        .collect();
+    activate_plan(machine, fiber, &plan, root, extra, opts)
+}
+
+/// [`activate`] for a runner that has the object record and no program (design 8.3 and 7.4.6):
+/// the expectations are the record's activation plan, and the record must be one this runtime
+/// can run. Refused, with the root released as always: a record that is not one
+/// ([`Reason::Object`]: not a record, another format, damaged, or a plan that does not decode),
+/// compiled for another `IoBlock` abi or size, or another layout than the running binary's
+/// ([`Reason::Layout`]: the numbers and their hash, design 7.4.6). `object` is the record
+/// ([`colibri_rt_abi::object`]): the bytes of the symbol `colibri_object`.
+pub fn activate_record(
+    machine: &mut Machine,
+    fiber: &mut VmFiber,
+    object: &[u8],
+    root: Value,
+    opts: ActivateOptions<'_>,
+) -> Result<Activation, ActivateError> {
+    let refuse = |reason| ActivateError {
+        path: "object".to_string(),
+        reason,
+    };
+    let plan = if opts.const_roots.is_empty() {
+        read_record(object).map_err(refuse)
+    } else {
+        Err(refuse(Reason::Object(
+            "extra const roots have a declared type, which only the program path can compute an \
+             expectation for"
+                .into(),
+        )))
+    };
+    match plan {
+        Ok(plan) => activate_plan(machine, fiber, &plan, root, Vec::new(), opts),
+        Err(e) => {
+            machine.release_in_entry(root);
+            Err(e)
+        }
+    }
+}
+
+/// Checks the record and decodes its plan.
+fn read_record(object: &[u8]) -> Result<Plan, Reason> {
+    let view = ObjectView::parse(object).map_err(|e| Reason::Object(e.to_string()))?;
+    check_layout(view.io_abi(), view.layout_bytes(), view.layout_hash())?;
+    Plan::decode(view.plan()).map_err(|e| Reason::Object(e.to_string()))
+}
+
+/// The layout of the running binary with the `io.*` entries of [`colibri_rt_abi`] pushed after the
+/// core's, in the order [`colibri_rt_abi::layout_numbers`] gives: the numbers an object records
+/// (`colibri_layout`) and `activate` compares.
+#[cfg(target_pointer_width = "64")]
+pub fn contract_layout() -> Result<Layout, LayoutError> {
+    let mut l = Layout::running()?.clone();
+    for (name, value) in colibri_rt_abi::layout_numbers() {
+        l.push(format!("io.{name}"), value)?;
+    }
+    Ok(l)
+}
+
+/// Whether compiled code that recorded `io_abi`, the layout numbers `layout` (the bytes of
+/// [`Layout::to_bytes`]) and their hash `hash` can run against this binary (design 7.4.6): the
+/// `IoBlock` abi and size first (a block of another shape is read at wrong offsets by every
+/// function), then the numbers and their hash, which name the first one that differs (the `Rc`
+/// distance `rc.data` that the probe measured in the running binary among them). The loader
+/// calls it for the symbols `colibri_layout` and `colibri_layout_hash` too, and the build runs
+/// the same comparison against the runtime it links.
+#[cfg(target_pointer_width = "64")]
+pub fn check_layout(io_abi: u32, layout: &[u8], hash: u64) -> Result<(), Reason> {
+    let mismatch = |what: String| Err(Reason::Layout(what));
+    if io_abi != colibri_rt_abi::IOBLOCK_ABI {
+        return mismatch(format!(
+            "the compiled code was built for IoBlock abi {io_abi}, this runtime has {}",
+            colibri_rt_abi::IOBLOCK_ABI
+        ));
+    }
+    let running = contract_layout().map_err(|e| Reason::Layout(e.to_string()))?;
+    let recorded = Layout::from_bytes(layout).map_err(|e| Reason::Layout(e.to_string()))?;
+    let (abi, size) = (recorded.get("io.abi"), recorded.get("io.size"));
+    let (run_abi, run_size) = (
+        u64::from(colibri_rt_abi::IOBLOCK_ABI),
+        core::mem::size_of::<colibri_rt_abi::IoBlock>() as u64,
+    );
+    if abi != Some(run_abi) || size != Some(run_size) {
+        return mismatch(format!(
+            "the compiled code was built for an IoBlock of abi {} and size {}, this runtime's is \
+             abi {run_abi}, size {run_size}",
+            abi.map_or("?".to_string(), |a| a.to_string()),
+            size.map_or("?".to_string(), |a| a.to_string()),
+        ));
+    }
+    recorded
+        .compare_with_hash(hash, &running)
+        .map_err(|e| Reason::Layout(e.to_string()))
+}
+
+/// On a target that is not 64-bit (the web runner) there is no compiled code and no layout
+/// contract: every record is for another layout.
+#[cfg(not(target_pointer_width = "64"))]
+pub fn check_layout(_io_abi: u32, _layout: &[u8], _hash: u64) -> Result<(), Reason> {
+    Err(Reason::Layout(
+        "compiled code is for 64-bit targets; this runtime is not one".to_string(),
+    ))
+}
+
+/// The walk over a plan, whichever path made it. `extra` are further const roots (the program
+/// path's [`ActivateOptions::const_roots`]), after the plan's own.
+fn activate_plan(
+    machine: &mut Machine,
+    fiber: &mut VmFiber,
+    plan: &Plan,
+    root: Value,
+    extra: Vec<(Value, Decl)>,
+    opts: ActivateOptions<'_>,
+) -> Result<Activation, ActivateError> {
     // The const roots are the Vm's values like the root: released through the machine, never
     // dropped by Rust (an object may only die through `release`), and on success not before
     // `deactivate` (no Colibri code runs between `quiesce` and the hand-over).
-    let consts = std::mem::take(&mut opts.const_roots);
-    match try_activate(machine, fiber, program, &root, &consts, opts) {
+    let mut consts: Vec<(Value, Decl)> = Vec::with_capacity(plan.consts.len() + extra.len());
+    for (i, c) in plan.consts.iter().enumerate() {
+        // A script-level `let` that has not run yet holds nothing a plan may copy (the load did
+        // not finish, or the machine is a worker's).
+        let pending = machine
+            .uninit
+            .get(c.global as usize)
+            .is_some_and(|u| u.is_some());
+        match machine.globals.get(c.global as usize).filter(|_| !pending) {
+            Some(v) => consts.push((
+                v.dup(),
+                Decl {
+                    name: c.ty.clone(),
+                    expect: c.expect.clone(),
+                },
+            )),
+            None => {
+                machine.release_in_entry(root);
+                for (v, _) in consts.into_iter().chain(extra) {
+                    machine.release_in_entry(v);
+                }
+                return Err(ActivateError {
+                    path: format!("const.{}", plan.consts[i].name),
+                    reason: Reason::Object(if pending {
+                        format!(
+                            "module value `{}` is not initialised: the module has not finished \
+                             loading",
+                            plan.consts[i].name
+                        )
+                    } else {
+                        format!(
+                            "the plan names module value #{}, which the program does not have",
+                            c.global
+                        )
+                    }),
+                });
+            }
+        }
+    }
+    consts.extend(extra);
+    match try_activate(machine, fiber, plan, &root, &consts, opts) {
         Ok(mut parts) => {
             parts.displaced.extend(consts.into_iter().map(|(v, _)| v));
             Ok(parts.into_activation(root))
@@ -1392,6 +1657,7 @@ pub fn activate(
 struct Parts {
     copies: Vec<Value>,
     const_table: Vec<Value>,
+    const_entries: Vec<ConstEntry>,
     guards: Vec<GuardRecord>,
     displaced: Vec<Value>,
     root_type: TypeId,
@@ -1406,6 +1672,7 @@ impl Parts {
                 root,
                 copies: self.copies,
                 const_table: self.const_table,
+                const_entries: self.const_entries,
                 guards: self.guards,
                 displaced: self.displaced,
             }),
@@ -1420,9 +1687,9 @@ impl Parts {
 fn try_activate(
     machine: &mut Machine,
     fiber: &mut VmFiber,
-    program: &Program,
+    plan: &Plan,
     root: &Value,
-    consts: &[(Value, Ty)],
+    consts: &[(Value, Decl)],
     #[cfg_attr(not(test), allow(unused_mut))] mut opts: ActivateOptions<'_>,
 ) -> Result<Parts, ActivateError> {
     let fail = |reason| ActivateError {
@@ -1436,12 +1703,24 @@ fn try_activate(
     machine
         .quiesce(fiber)
         .map_err(|e| fail(Reason::Quiesce(e)))?;
-    let (root_ty, class) = match root {
-        Value::Obj(o) => (Ty::Adt(o.ty(), Vec::new()), o.ty()),
+    let (root_decl, class) = match root {
+        Value::Obj(o) => (
+            Decl {
+                name: plan.type_name(o.ty()),
+                expect: Ok(Expect::Class(o.ty())),
+            },
+            o.ty(),
+        ),
         Value::Dyn(d) => {
-            let imp = program.impls.get(d.impl_id as usize);
+            let imp = plan.impls.get(d.impl_id as usize);
             match (imp, &d.val) {
-                (Some(imp), Value::Obj(o)) => (Ty::Dyn(imp.iface, imp.iface_args.clone()), o.ty()),
+                (Some(imp), Value::Obj(o)) => (
+                    Decl {
+                        name: plan.type_name(imp.iface),
+                        expect: Ok(Expect::Dyn(imp.iface, imp.iface_args.clone())),
+                    },
+                    o.ty(),
+                ),
                 _ => {
                     return Err(fail(Reason::RootNotAnObject {
                         found: "an interface value that does not hold a class object",
@@ -1467,7 +1746,7 @@ fn try_activate(
         _ => 0,
     };
     let mut walk = Walk {
-        program,
+        plan,
         drops: &machine.core.dispatch,
         compiled: opts.compiled_classes,
         copier: FrozenCopier::new(),
@@ -1476,10 +1755,10 @@ fn try_activate(
         todo: Vec::new(),
         patches: Vec::new(),
     };
-    let result = walk_all(&mut walk, root, &root_ty, consts, &mut opts);
+    let result = walk_all(&mut walk, root, &root_decl, consts, &mut opts);
     match result {
-        Ok(const_table) => {
-            let parts = finish(walk, const_table, class, root_addr);
+        Ok((const_table, const_entries)) => {
+            let parts = finish(walk, const_table, const_entries, class, root_addr);
             Ok(parts)
         }
         Err(e) => {
@@ -1497,18 +1776,35 @@ fn try_activate(
     }
 }
 
+/// The entry of a const table value, or `None` for one the table cannot carry (a string, an
+/// `f32`, a `none`): compiled code has no form for those, and the compiler never puts one in the
+/// table of an object, so such an entry is left unreadable (`kind` `u32::MAX`, no payload).
+fn const_entry(v: &Value) -> ConstEntry {
+    let (kind, payload) = match v {
+        Value::Int(i) => (CONST_INT, *i as u64),
+        Value::Float(f) => (CONST_FLOAT, f.to_bits()),
+        Value::Bool(b) => (CONST_BOOL, u64::from(*b)),
+        Value::Obj(o) | Value::SomeObj(o) => (CONST_OBJ, addr(o) as u64),
+        Value::List(l) => (CONST_OBJ, addr(l) as u64),
+        _ => (u32::MAX, 0),
+    };
+    ConstEntry { kind, payload }
+}
+
+type ConstTable = (Vec<Value>, Vec<ConstEntry>);
+
 fn walk_all(
     walk: &mut Walk<'_>,
     root: &Value,
-    root_ty: &Ty,
-    consts: &[(Value, Ty)],
+    root_decl: &Decl,
+    consts: &[(Value, Decl)],
     #[cfg_attr(not(test), allow(unused_variables))] opts: &mut ActivateOptions<'_>,
-) -> Result<Vec<Value>, ActivateError> {
-    walk.visit(Origin::Root, None, root, root_ty, SlotRef::None)?;
+) -> Result<ConstTable, ActivateError> {
+    walk.visit(Origin::Root, None, root, root_decl, SlotRef::None)?;
     let mut const_table = Vec::new();
-    for (i, (v, ty)) in consts.iter().enumerate() {
+    for (i, (v, decl)) in consts.iter().enumerate() {
         let at = Origin::Const(i);
-        let eff = walk.visit(at, None, v, ty, SlotRef::None)?;
+        let eff = walk.visit(at, None, v, decl, SlotRef::None)?;
         let aggregate = addr_of(&eff).is_some();
         if matches!(eff, Value::Buf(_)) {
             return Err(walk.err(at, Reason::Buffer));
@@ -1526,11 +1822,18 @@ fn walk_all(
         hook(walk.copier.copies());
     }
     walk.check_nodes(&const_table)?;
-    Ok(const_table)
+    let entries = const_table.iter().map(const_entry).collect();
+    Ok((const_table, entries))
 }
 
 /// Every check passed: applies the replacements and records the guard words.
-fn finish(walk: Walk<'_>, const_table: Vec<Value>, class: TypeId, root_addr: usize) -> Parts {
+fn finish(
+    walk: Walk<'_>,
+    const_table: Vec<Value>,
+    const_entries: Vec<ConstEntry>,
+    class: TypeId,
+    root_addr: usize,
+) -> Parts {
     let Walk {
         copier,
         nodes,
@@ -1575,6 +1878,7 @@ fn finish(walk: Walk<'_>, const_table: Vec<Value>, class: TypeId, root_addr: usi
     Parts {
         copies: copier.into_copies(),
         const_table,
+        const_entries,
         guards,
         displaced,
         root_type: class,

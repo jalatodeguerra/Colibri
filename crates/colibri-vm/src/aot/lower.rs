@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use colibri_check::hir::{
-    Builtin, CmpOp, FnId, HostFnId, Lit, MathFn, Num, NumMethod, TypeDefKind,
+    Builtin, CmpOp, FnId, GlobalId, HostFnId, Lit, MathFn, Num, NumMethod, TypeDefKind,
 };
 use colibri_check::types::{IntTy, TypeId};
 use colibri_core::buf::ElemKind;
@@ -36,7 +36,9 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 
 mod vector;
 
+use super::ConstSite;
 use super::contract::Contract;
+use super::fold::Folded;
 use super::host::{self, Conv, IntrinsicCall, Lowering, MathHost};
 use super::kinds::{Eff, FnInfo, Handle, Kind, Refusal, Reg, Slot};
 use crate::bytecode::{BufKind, Op, SyncKind};
@@ -171,6 +173,8 @@ pub(super) struct Em<'a, 'b> {
     sigs: HashMap<(Vec<Type>, Option<Type>), SigRef>,
     /// The index of each message of a `panic` or an `assert` in the object's table of literals.
     literals: &'a HashMap<String, u32>,
+    /// How each module value the call graph reads is read: folded, or from the const table.
+    consts: &'a HashMap<GlobalId, ConstSite>,
     /// Whether the loops charge `io.budget` (see [`Em::charge`]).
     pub budget: bool,
     /// Whether the idiom vectorizer is on (see [`vector`]).
@@ -194,6 +198,7 @@ impl<'a, 'b> Em<'a, 'b> {
         call_conv: CallConv,
         shims: &'a HashMap<HostFnId, u32>,
         literals: &'a HashMap<String, u32>,
+        consts: &'a HashMap<GlobalId, ConstSite>,
     ) -> Self {
         Em {
             b,
@@ -210,6 +215,7 @@ impl<'a, 'b> Em<'a, 'b> {
             shims,
             sigs: HashMap::new(),
             literals,
+            consts,
             budget: true,
             vectorize: true,
             vectorized: Vec::new(),
@@ -397,6 +403,44 @@ impl<'a, 'b> Em<'a, 'b> {
             .map(|(_, line, _)| *line)
             .chain(late.iter().map(|(line, _)| *line))
             .collect()
+    }
+
+    // ---- module values ----
+
+    /// `d = global g` (real-time design 7.3): a folded `const` is a constant of the code; any
+    /// other value is one load from the const table, `io.consts[i].payload`, at the offsets of
+    /// the layout contract. A number is the bits of the entry, and a list or a class object is the
+    /// address of the private frozen copy that `activate` made (the entry holds no reference; the
+    /// instance does). The table and its entries never change while the graph is live, so the
+    /// loads are read-only. Nothing is a symbol or a call.
+    fn get_global(&mut self, pc: usize, d: Reg, g: u32) -> Result<(), String> {
+        let id = GlobalId(g);
+        let site = *self
+            .consts
+            .get(&id)
+            .ok_or_else(|| format!("module value {g} has no site (compiler defect)"))?;
+        let kind = self.an.effs[pc]
+            .as_ref()
+            .and_then(|e| e.defs.first())
+            .map(|(_, k)| k.clone())
+            .ok_or("a module read without its kind (compiler defect)")?;
+        let v = match site {
+            ConstSite::Fold(Folded::Int(i)) => self.b.ins().iconst(I64, i),
+            ConstSite::Fold(Folded::Float(f)) => self.b.ins().f64const(f),
+            ConstSite::Fold(Folded::Bool(x)) => self.b.ins().iconst(I8, i64::from(x)),
+            ConstSite::Table(i) => {
+                let ct = self.ct;
+                let ro = flags().with_readonly(true);
+                let table = self.b.ins().load(I64, ro, self.io, ct.io_consts);
+                let off = i64::from(i) * i64::from(ct.const_size) + i64::from(ct.const_payload);
+                let off =
+                    i32::try_from(off).map_err(|_| "the const table is too long".to_string())?;
+                let ty = cl_type(&kind).ok_or("a module value of no machine type")?;
+                self.b.ins().load(ty, ro, table, off)
+            }
+        };
+        self.set(d, &kind, v);
+        Ok(())
     }
 
     // ---- the run-time table ----
@@ -1405,6 +1449,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 CoValue::Str(_) => {}
                 other => return Err(format!("a constant {other:?}")),
             },
+            Op::GetGlobal { d, g } | Op::GetGlobalChecked { d, g } => self.get_global(pc, d, g)?,
             Op::Copy { d, s } | Op::Move { d, s } | Op::StoreLocal { l: d, s } => {
                 let k = kind(st, s).clone();
                 let vals = self.get_parts(st, s);

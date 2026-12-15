@@ -403,8 +403,7 @@ pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplErrorKind, ReplOutput, ReplValue};
 pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
-#[cfg(aot_tier)]
-pub use vm::{ActivateError, Activation, ActivationStats};
+pub use vm::{ActivateError, ActivateReason, Activation, ActivationStats};
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Failed, HostModule, LoopWaker,
     MainLoop, MainLoopError, Module, Quiescence, RemoteLoop, SessionCheck, SessionError, Step,
@@ -447,7 +446,7 @@ pub mod debug {
 /// The type descriptors of the loaded program, for host functions that work on any type
 /// (serializers, DESIGN §7.5): what [`Ctx::type_args`] and [`Ctx::type_defs`] return.
 pub mod reflect {
-    pub use colibri_check::hir::{FieldDef, FnId, TypeDef, TypeDefKind, VariantDef};
+    pub use colibri_check::hir::{FieldDef, FnId, GlobalId, TypeDef, TypeDefKind, VariantDef};
     pub use colibri_check::types::{
         ERROR_TYPE, IntTy, OPTION_TYPE, RESULT_TYPE, Ty, TypeId, VARIANT_NONE, VARIANT_SOME,
     };

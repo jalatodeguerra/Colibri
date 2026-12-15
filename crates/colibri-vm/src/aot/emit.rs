@@ -69,6 +69,7 @@ use colibri_syntax::Span;
 
 use super::gate::{self, ObjectReport};
 use super::{Compiled, Error, Options, REQUIRED_FLAGS, compile_with, contract_layout};
+use crate::activate::Plan;
 
 /// The targets an object is emitted for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -297,6 +298,7 @@ pub fn emit_object(
             fn_id: e.root.0,
         })
         .collect();
+    let plan = Plan::from_program(prog, &compiled.consts).encode();
     let (blob, slots) = build_blob(&BlobParts {
         layout_hash,
         layout: &layout_bytes,
@@ -306,6 +308,7 @@ pub fn emit_object(
         stack_bound: compiled.stack.bound,
         largest_frame: compiled.stack.largest_frame,
         literals: &compiled.literals,
+        plan: &plan,
     })
     .map_err(|m| Error::Backend(format!("object record: {m}")))?;
     let code_slots: Vec<(usize, cranelift_module::FuncId)> = slots

@@ -263,9 +263,12 @@ pub fn int_arith(op: ArithOp, a: i64, b: i64) -> Result<i64, Fault> {
     }
 }
 
-/// Compares two values of the same type; `None` if they are not what the operand kind says.
+/// Compares two values of the same type; `None` if they are not what the operand kind says. (Public
+/// so that the ahead-of-time compiler folds a constant comparison with the interpreter's own
+/// operation.)
+#[doc(hidden)]
 #[inline]
-fn compare(op: CmpOp, operand: Operand, l: &Value, r: &Value) -> Option<bool> {
+pub fn compare(op: CmpOp, operand: Operand, l: &Value, r: &Value) -> Option<bool> {
     fn by_ord<T: PartialOrd + ?Sized>(op: CmpOp, a: &T, b: &T) -> bool {
         match op {
             CmpOp::Eq => a == b,

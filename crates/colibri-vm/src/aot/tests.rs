@@ -114,6 +114,9 @@ pub(super) struct Harness {
     trampolines: HashMap<FnId, FuncId>,
     /// How many objects the build of this harness emitted and gated (one per target).
     pub(super) gated: usize,
+    /// The const table the compiled calls are run with (`IoBlock::consts`): an activation's
+    /// `const_entries`, set by the test that has one; null otherwise.
+    pub(super) consts: *const colibri_rt_abi::ConstEntry,
 }
 
 /// The line of a span, 0 for a file the map does not have.
@@ -277,6 +280,7 @@ impl Harness {
             made: Vec::new(),
             trampolines,
             gated,
+            consts: std::ptr::null(),
         })
     }
 
@@ -362,8 +366,7 @@ impl Harness {
         code: Option<*const u8>,
     ) -> (Outcome, IoBlock) {
         let call = self.prepare_at(name, args, code);
-        let mut io = IoBlock::empty();
-        io.rt = self.table.as_ptr();
+        let mut io = self.new_io();
         let out = self.run_prepared(&call, &mut io);
         let out = if io.fault.code != FAULT_NONE {
             let f: Fault = io.fault;
@@ -484,6 +487,7 @@ impl Harness {
     pub(super) fn new_io(&self) -> IoBlock {
         let mut io = IoBlock::empty();
         io.rt = self.table.as_ptr();
+        io.consts = self.consts;
         io
     }
 
@@ -787,7 +791,7 @@ fn the_contract_adds_the_io_entries_after_the_core_ones() {
             .collect::<Vec<_>>(),
         want
     );
-    assert_eq!(io.len(), 11 + colibri_rt_abi::slot::NAMED.len());
+    assert_eq!(io.len(), 15 + colibri_rt_abi::slot::NAMED.len());
     assert_eq!(l.get("io.rt.slot.sin"), Some(0));
     assert_eq!(l.get("io.rt.slot.host"), Some(256));
     assert_eq!(

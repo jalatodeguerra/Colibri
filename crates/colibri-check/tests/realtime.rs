@@ -807,6 +807,48 @@ fn a_const_holds_only_what_the_const_table_can_copy() {
     assert_eq!(kinds_at(ok, Since::M3), vec![]);
 }
 
+#[test]
+fn a_const_of_a_kind_the_table_cannot_copy_is_refused_where_realtime_code_reads_it() {
+    // Design 7.3: the const table holds numbers, `bool`s, class objects and lists of those; a
+    // `const` that is a map, a set, a tuple, an enum value, a closure or a struct is an error at
+    // the read in `@realtime` code (check time), never a surprise at `activate`.
+    for (decl, what) in [
+        ("const K = Map[int, int]()", "it holds `Map[int, int]`"),
+        ("const K = Set[int]()", "it holds `Set[int]`"),
+        ("const K = (1, 2)", "the tuple `(int, int)`"),
+        ("enum E { A, B }\nconst K = E.A", "the enum `E`"),
+        (
+            "const K = fn(x: int) => x + 1",
+            "the function value `fn(int) -> int`",
+        ),
+        (
+            "struct S { a: int }\nconst K = S { a: 1 }",
+            "the struct `S`",
+        ),
+        ("const K = [(1, 2)]", "the tuple `(int, int)`"),
+        ("const K = [Map[int, int]()]", "it holds `Map[int, int]`"),
+        (
+            "const K = [fn(x: int) => x + 1]",
+            "the function value `fn(int) -> int`",
+        ),
+    ] {
+        let src = format!(
+            "{decl}\n@realtime\nfn f() -> int {{\n    let k = K\n    return 1\n}}\nfn main() {{}}\n"
+        );
+        let m = message(&src);
+        assert!(
+            kinds_at(&src, Since::M3).contains(&Kind::ModuleState),
+            "{src}\n{m}"
+        );
+        assert!(m.contains("a read of the `const` `K` is refused"), "{m}");
+        assert!(m.contains(what), "{what}: {m}");
+        // The same read in a function that is not `@realtime` is not the pass's business.
+        let quiet =
+            format!("{decl}\nfn f() -> int {{\n    let k = K\n    return 1\n}}\nfn main() {{}}\n");
+        assert_eq!(kinds_at(&quiet, Since::M3), vec![], "{quiet}");
+    }
+}
+
 // ---- host functions ----
 
 fn host(body: &str) -> HostEnv {

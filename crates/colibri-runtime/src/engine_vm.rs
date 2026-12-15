@@ -176,22 +176,38 @@ impl RuntimeEngine for VmEngine {
         self.machine.quiesce(&mut self.fiber)
     }
 
-    #[cfg(aot_tier)]
     fn activate(
         &mut self,
         program: &Program,
         root: CoreValue,
+        consts: &[GlobalId],
     ) -> Result<colibri_vm::activate::Activation, colibri_vm::activate::ActivateError> {
         colibri_vm::activate::activate(
             &mut self.machine,
             &mut self.fiber,
             program,
             root,
+            colibri_vm::activate::ActivateOptions {
+                const_globals: consts.to_vec(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn activate_record(
+        &mut self,
+        object: &[u8],
+        root: CoreValue,
+    ) -> Result<colibri_vm::activate::Activation, colibri_vm::activate::ActivateError> {
+        colibri_vm::activate::activate_record(
+            &mut self.machine,
+            &mut self.fiber,
+            object,
+            root,
             Default::default(),
         )
     }
 
-    #[cfg(aot_tier)]
     fn deactivate(&mut self, activation: colibri_vm::activate::Activation) {
         activation.deactivate(&mut self.machine);
     }

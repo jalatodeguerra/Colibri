@@ -15,7 +15,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use colibri_check::hir::{
-    BinOp, Builtin, CmpOp, FnId, HostFnId, Lit, Operand, Program, TypeDefKind,
+    BinOp, Builtin, CmpOp, FnId, GlobalId, HostFnId, Lit, Operand, Program, TypeDefKind,
 };
 use colibri_check::types::{IntTy, Ty, TypeId};
 use colibri_core::buf::ElemKind;
@@ -340,6 +340,9 @@ pub(super) struct FnInfo<'a> {
     pub effs: Vec<Option<Eff>>,
     /// The functions it calls.
     pub calls: BTreeSet<FnId>,
+    /// The module values it reads (`GetGlobal` of a reachable pc): each is folded into the code or
+    /// read through the const table, which `compile_with` decides for the whole call graph.
+    pub globals: BTreeSet<GlobalId>,
     /// The host functions it calls through a shim (a slot of the table numbered from
     /// `slot::HOST`).
     pub shims: BTreeSet<HostFnId>,
@@ -452,6 +455,7 @@ impl<'a> FnInfo<'a> {
             states: Vec::new(),
             effs: Vec::new(),
             calls: BTreeSet::new(),
+            globals: BTreeSet::new(),
             shims: BTreeSet::new(),
             uses_table: false,
             lines,
@@ -495,6 +499,51 @@ impl<'a> FnInfo<'a> {
                 )),
             },
             _ => Err("a place instruction without a place site".into()),
+        }
+    }
+
+    /// The kind of module value `g`, or why it has no compiled form: a `let mut` is refused, an
+    /// immutable `let` is read only as a scalar (an immutable `let` does not freeze its
+    /// contents), and a `const` has the kind of its type if that is a scalar, a class object or a
+    /// list of those (a buffer, a handle, a string, an `Option` have no form as a const).
+    fn global_kind(&self, g: u32) -> Result<Kind, String> {
+        let def = self
+            .prog
+            .globals
+            .get(g as usize)
+            .ok_or_else(|| format!("module value {g} does not exist"))?;
+        if def.mutable {
+            return Err(format!(
+                "a read of the module-level `let mut` `{}` (it would be state shared with the \
+                 Vm: pass the processor as an argument)",
+                def.name
+            ));
+        }
+        let k = kind_of(self.prog, &def.ty)
+            .map_err(|e| format!("the module value `{}`: {e}", def.name))?;
+        let scalar = matches!(k, Kind::Int | Kind::Float | Kind::Bool);
+        let ok = match &k {
+            _ if scalar => true,
+            Kind::Obj(_) => def.constant,
+            Kind::List(inner) => {
+                def.constant
+                    && matches!(
+                        **inner,
+                        Kind::Int | Kind::Float | Kind::Bool | Kind::Obj(_) | Kind::List(_)
+                    )
+            }
+            _ => false,
+        };
+        if ok {
+            Ok(k)
+        } else {
+            Err(format!(
+                "the module value `{}` of type `{}` has no compiled form (a `const` may be a number, \
+                 a `bool`, a class object or a list of those; an immutable `let` only a number or \
+                 a `bool`)",
+                def.name,
+                def.ty.render(&self.prog.types)
+            ))
         }
     }
 
@@ -950,6 +999,12 @@ impl<'a> FnInfo<'a> {
                 }
                 succs = vec![];
             }
+            // A module value: a literal `const` is folded into the code, any other `const` and an
+            // immutable `let` of a scalar type is read from the const table that `activate` fills
+            // (real-time design 7.3). The kind is that of the declared type.
+            Op::GetGlobal { d, g } | Op::GetGlobalChecked { d, g } => {
+                defs.push((d, self.global_kind(g)?))
+            }
             Op::ListLen { d, l } => {
                 Self::element(st, l)?;
                 defs.push((d, Int));
@@ -1111,6 +1166,9 @@ impl<'a> FnInfo<'a> {
                             self.uses_table |= super::lower::math_host_uses_table(m);
                         }
                     }
+                }
+                Op::GetGlobal { g, .. } | Op::GetGlobalChecked { g, .. } => {
+                    self.globals.insert(GlobalId(g));
                 }
                 Op::Math { .. } => self.uses_table = true,
                 Op::Intrinsic { site, .. } => {

@@ -465,8 +465,10 @@ jobs:
       # unwound through (`aot::tests_obj`); with `CI` set a missing `cc` fails those tests.
       - name: The ahead-of-time compiler and its object files
         run: 'bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features aot --lib aot::'
-      - name: The embedding door of the activation (`Vm::activate`, `Vm::quiesce`)
-        run: bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --features aot --test activate
+      # Built without the compiler on purpose: `Vm::activate` and `Vm::activate_object` are in every
+      # build, and the runner of a plugin activates from the object record alone.
+      - name: The embedding door of the activation (`Vm::activate`, `Vm::activate_object`, `Vm::quiesce`), no compiler
+        run: bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --test activate
       - name: The run-time functions of compiled code (the table's wrappers, `rt_shim!`)
         run: bash .github/scripts/ci-test.sh cargo test -p colibri-rt-abi --features rt
       - name: VM tests with the native tier built in (and the differential tests)

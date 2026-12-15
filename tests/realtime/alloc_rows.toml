@@ -389,6 +389,91 @@ fn row() {
 '''
 
 [[row]]
+id = "module_const_map"
+form = "const of a map type, read (the const table copies no map)"
+status = "ok"
+since = "never"
+refusal = "module_state"
+source = '''
+const KM = Map[int, int]()
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        let k = KM
+        a += i
+    }
+}
+'''
+
+[[row]]
+id = "module_const_tuple"
+form = "const of a tuple type, read (the const table copies no tuple)"
+status = "ok"
+since = "never"
+refusal = "module_state"
+source = '''
+const KT = (1.0, 2.0)
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        let k = KT
+        a += i
+    }
+}
+'''
+
+[[row]]
+id = "module_const_enum"
+form = "const of an enum type, read (the const table copies no enum value)"
+status = "ok"
+since = "never"
+refusal = "module_state"
+source = '''
+const KE = Color.Green
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        let k = KE
+        a += i
+    }
+}
+'''
+
+[[row]]
+id = "module_const_closure"
+form = "const of a function type, read (the const table copies no closure)"
+status = "ok"
+since = "never"
+refusal = "module_state"
+source = '''
+const KF = fn(x: float) => x + 1.0
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        let k = KF
+        a += i
+    }
+}
+'''
+
+[[row]]
+id = "module_const_struct"
+form = "const of a struct type, read (the const table copies no struct)"
+status = "ok"
+since = "never"
+refusal = "module_state"
+source = '''
+const KS = St { x: 1.0, y: 2.0 }
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        let k = KS
+        a += i
+    }
+}
+'''
+
+[[row]]
 id = "module_scalar_write"
 form = "module-level let mut of scalar type, write"
 status = "ok"
