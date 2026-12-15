@@ -458,7 +458,11 @@ jobs:
       # The ahead-of-time compiler of `@realtime` code (feature `aot`, real-time design 7): the
       # differential tests run each compiled function in process and in the interpreter.
       - run: cargo clippy -p colibri-vm --features aot --all-targets -- -D warnings
-      - name: The ahead-of-time compiler
+      # Includes the object files (row 11): every program these tests compile is also emitted for
+      # x86-64 and aarch64 ELF and x86-64 COFF and passes the zero-undefined-symbol gate, and on
+      # Linux an object is linked with `cc` (`-z text`: no text relocation), loaded, run and
+      # unwound through (`aot::tests_obj`); with `CI` set a missing `cc` fails those tests.
+      - name: The ahead-of-time compiler and its object files
         run: 'bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features aot --lib aot::'
       - name: The run-time functions of compiled code (the table's wrappers, `rt_shim!`)
         run: bash .github/scripts/ci-test.sh cargo test -p colibri-rt-abi --features rt

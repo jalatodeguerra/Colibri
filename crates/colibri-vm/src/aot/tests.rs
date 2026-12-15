@@ -112,6 +112,8 @@ pub(super) struct Harness {
     /// from the array as the callee's parameter type and calls the function, so that a call of
     /// any shape needs no hand-written transmute.
     trampolines: HashMap<FnId, FuncId>,
+    /// How many objects the build of this harness emitted and gated (one per target).
+    pub(super) gated: usize,
 }
 
 /// The line of a span, 0 for a file the map does not have.
@@ -251,6 +253,10 @@ impl Harness {
         module
             .finalize_definitions()
             .map_err(|e| Error::Backend(e.to_string()))?;
+        // Every program the tests compile is also emitted as an object for every target and
+        // passes the gate (7.4.5): the whole corpus of the differential tests is the corpus of
+        // the zero-undefined-symbol gate.
+        let gated = super::tests_obj::gate_every_target(&program, &sources, &ids, &setup.options);
         let shim_of = |name: &str| -> Option<RtShim> {
             setup
                 .shims
@@ -270,6 +276,7 @@ impl Harness {
             table,
             made: Vec::new(),
             trampolines,
+            gated,
         })
     }
 
@@ -324,7 +331,19 @@ impl Harness {
     /// Runs the compiled function with a fresh block; the block is given back for tests that
     /// read it.
     pub fn run_compiled(&self, name: &str, args: &[Arg]) -> (Outcome, IoBlock) {
-        let call = self.prepare(name, args);
+        self.run_compiled_at(name, args, None)
+    }
+
+    /// [`Harness::run_compiled`] with the function's code at `code` instead of in the in-process
+    /// module (the object, linked and loaded: `tests_obj`). The arguments must fit the shapes of
+    /// `invoke`, which a buffer's three words and a float do.
+    pub(super) fn run_compiled_at(
+        &self,
+        name: &str,
+        args: &[Arg],
+        code: Option<*const u8>,
+    ) -> (Outcome, IoBlock) {
+        let call = self.prepare_at(name, args, code);
         let mut io = IoBlock::empty();
         io.rt = self.table.as_ptr();
         let out = self.run_prepared(&call, &mut io);
@@ -345,6 +364,15 @@ impl Harness {
     /// [`Harness::run_prepared`] needs, made before it so that the call itself allocates
     /// nothing.
     pub(super) fn prepare(&self, name: &str, args: &[Arg]) -> Prepared {
+        self.prepare_at(name, args, None)
+    }
+
+    pub(super) fn prepare_at(
+        &self,
+        name: &str,
+        args: &[Arg],
+        code_at: Option<*const u8>,
+    ) -> Prepared {
         let id = self.fn_id(name);
         let lowered = self
             .compiled
@@ -374,10 +402,13 @@ impl Harness {
             .collect();
         Prepared {
             id,
-            code: self.module.get_finalized_function(lowered.func),
+            code: code_at.unwrap_or_else(|| self.module.get_finalized_function(lowered.func)),
+            // The trampolines call the in-process functions: code of another module is called
+            // directly.
             trampoline: self
                 .trampolines
                 .get(&id)
+                .filter(|_| code_at.is_none())
                 .map(|t| self.module.get_finalized_function(*t)),
             raw,
             words,
@@ -568,6 +599,11 @@ unsafe fn invoke(
                     *const u8,
                     extern "C" fn(*mut IoBlock, u64, u64, u64) -> $r,
                 >(ptr)(io, *a, *b, *c),
+                // A buffer (three words) and a float: the vector loops' shape.
+                [I(a), I(b), I(c), F(d)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, u64, u64, u64, f64) -> $r,
+                >(ptr)(io, *a, *b, *c, *d),
                 [I(a), I(b), F(c)] => std::mem::transmute::<
                     *const u8,
                     extern "C" fn(*mut IoBlock, u64, u64, f64) -> $r,
@@ -596,7 +632,7 @@ unsafe fn invoke(
                     *const u8,
                     extern "C" fn(*mut IoBlock, f64, f64, f64) -> $r,
                 >(ptr)(io, *a, *b, *c),
-                _ => panic!("the tests call with at most three arguments"),
+                _ => panic!("the tests call with at most three arguments, or a buffer and a float"),
             }
         };
     }
@@ -2069,7 +2105,7 @@ fn i_wmul(a: int, b: int) -> int { return a.wrapping_mul(b) }
 
 // ---- host shims ----
 
-mod shims {
+pub(super) mod shims {
     use super::*;
     use colibri_core::host::HostFault;
 
@@ -2190,7 +2226,7 @@ fn unmarked(a: int) -> int
     }
 }
 
-const SHIM_SRC: &str = r#"
+pub(super) const SHIM_SRC: &str = r#"
 @realtime
 fn f_scale(x: float, k: int) -> float {
     return scale(x, k)

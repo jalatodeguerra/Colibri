@@ -27,6 +27,13 @@ cranelift-codegen = { version = "=0.138.0", optional = true, default-features = 
 cranelift-frontend = { version = "=0.138.0", optional = true, default-features = false, features = ["std"] }
 cranelift-module = { version = "=0.138.0", optional = true, default-features = false }
 cranelift-jit = { version = "=0.138.0", optional = true, default-features = false }
+# Object files (`aot`, row 11): the object writer of Cranelift, pinned with the rest, and `object`
+# to read the result back for the zero-undefined-symbol gate (`aot::gate`). `cranelift-object`
+# depends on `object` 0.40 itself; the exact pin here keeps the writer and the reader the same crate.
+# The emitter writes the unwind sections itself (`aot::emit`); the `unwind` feature is for the
+# negative control of the gate that uses `cranelift-object`'s own `.eh_frame`.
+cranelift-object = { version = "=0.138.0", optional = true, default-features = false, features = ["unwind"] }
+object = { version = "=0.40.0", optional = true, default-features = false, features = ["read_core", "elf", "coff", "std"] }
 # The block that compiled real-time code and its host share (`aot`, below): on these targets only,
 # like Cranelift, so that elsewhere `aot` is accepted and builds nothing, as `native` does.
 colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", optional = true, features = ["rt"] }
@@ -54,6 +61,12 @@ aot = [
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",
     "dep:cranelift-module",
+    "dep:cranelift-object",
+    "dep:object",
+    # The back ends of the targets an object is emitted for from any host (`aot::Target`): x86-64
+    # (Linux ELF, Windows COFF) and aarch64 (Linux ELF).
+    "cranelift-codegen/x86",
+    "cranelift-codegen/arm64",
 ]
 # The native tier: a Cranelift JIT for hot chunks (`Machine::set_native`). `colibri-lang` turns it on
 # by default; a library user of `colibri-runtime` gets it only by asking, and a `Vm` runs it only
