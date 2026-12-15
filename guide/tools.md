@@ -657,18 +657,19 @@ The **program hash** (32 bytes, SHA-256) covers the pack's bytes (the program's 
 layout numbers of the compiled code and every option that changes the code or what it means:
 `--no-budget`, `--no-vectorize`, `--tsan`, `--rt-audit`, and the budget policy. A host computes
 the same hash from the pack it loaded, without the compiler, and `Vm::activate_object` refuses an
-object whose hash differs (`ActivateReason::Program` says whether the pack, the version, or the
-options are what differ): an object that was built from other sources, by another `colibri`, or
-with other options never runs. The paths in the pack are the ones the program was read with, so
+object whose hash differs with `ActivateReason::Program` (which tells a hook-mode object and
+unreadable options apart; the hash itself cannot say which input differs): an object that was
+built from other sources, by another `colibri`, or with other options never runs. The paths in the pack are the ones the program was read with, so
 build from the same folder, with the same relative names, to get the same files and the same hash;
 with the same inputs the two files are the same bytes.
 
 Each entry records the **budget** that the host puts in `io.budget` for a call: `base + per_frame *
 frames + per_event * events` (never below `base`). The build derives the three numbers from the
-loops the entry can reach: a counted `for` costs its trip count, a loop whose bound is the number of
-frames (`--budget-frames-fn host.frames` names the host function that returns it) or of events
-grows with them, and a loop whose count it cannot see is taken to run `--budget-unknown-trip` times
-(1048576). The estimate is multiplied by `--budget-safety` (4). `--budget-base`, `--budget-per-frame`
+loops the entry can reach: a counted `for` costs its trip count (`end - start`), a loop whose bound
+is the number of frames (`--budget-frames-fn host.frames` names the host function that returns it)
+or of events grows with them, and a loop whose count it cannot see is taken to run
+`--budget-unknown-trip` times (1048576). A `while` has a count only when its counter starts at a
+known value and steps up on every trip (`i += 1` after a `continue`, or on one branch, does not). The estimate is multiplied by `--budget-safety` (4). `--budget-base`, `--budget-per-frame`
 and `--budget-per-event` replace the derived numbers. The charge stays exact: a loop that runs
 over its budget faults with `BUDGET`, whatever the numbers are. `--no-budget` records an unlimited
 budget, and no loop is charged.

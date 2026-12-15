@@ -1033,8 +1033,9 @@ SHA-256 of the pack the program was built from, the version of `colibri`, the la
 every option that changes the code (the budget, the vectorizer, ThreadSanitizer hook mode, the
 audit). `activate_object` takes a `ProgramId`, made without the compiler from the bytes of the
 pack you loaded (`colibri_pack::Pack::program_bytes`) with `colibri_runtime::program_id`, and
-refuses a record whose hash differs: `ActivateReason::Program` says whether the options, the hook
-mode or something else (the pack, the version) differs. A record built in ThreadSanitizer hook mode is
+refuses a record whose hash differs: `ActivateReason::Program` says whether the record's options
+are unreadable, whether it is a hook-mode object, or that the hash differs (another pack, version,
+layout or set of options: the hash cannot say which). A record built in ThreadSanitizer hook mode is
 refused unless the host says it runs such code. The activation plan in the record also holds the
 declared types of every entry's parameters: `check_handle_param(&plan, fn_id, index, &value)` checks
 an `Atomic` or `ParamValues` argument against them with no program loaded (`plan_of(record)` decodes
