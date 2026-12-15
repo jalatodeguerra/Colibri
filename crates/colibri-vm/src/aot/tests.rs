@@ -3126,3 +3126,23 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
     have.sort();
     assert_eq!(have, want);
 }
+
+/// `ParamValues` and `Atomic[T]` are `Value::Sync` handles, not class objects: until part 2 of
+/// row 7c lowers them, a function that takes, returns or holds one is not compiled. (Without the
+/// type arguments of an `Atomic`, a `ParamValues` passed as a `Kind::Obj`, a `ClassObj` it is
+/// not.)
+#[test]
+fn a_sync_handle_has_no_compiled_form_yet() {
+    for src in [
+        "@realtime\nfn f(p: ParamValues) -> int {\n    return 1\n}\n",
+        "@realtime\nfn f(p: ParamValues) -> ParamValues {\n    return p\n}\n",
+        "@realtime\nfn f(a: Atomic[float]) -> int {\n    return 1\n}\n",
+        "class Holder { p: ParamValues }\n@realtime\nfn f(h: Holder) -> int {\n    let p = h.p\n    return 1\n}\n",
+    ] {
+        let m = match Harness::try_new(src, &["f"]) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("compiled: {src}"),
+        };
+        assert!(m.contains("row 7c"), "{src}: {m}");
+    }
+}
