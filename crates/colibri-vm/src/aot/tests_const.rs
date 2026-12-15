@@ -32,7 +32,9 @@ const MOD = 17 % 5
 const BIG = 9223372036854775807
 const LOUD = RATE > 1000.0 && !(N == 3)
 const OFF = false || N < 0
-const NANISH = 0.0 / 0.0
+const NEGZ = -0.0
+const NEGZ_MUL = 0.0 * -1.0
+const INF = -1.0 / 0.0
 
 // Not literal constant expressions: read through the table.
 fn compute() -> int { return 40 + 2 }
@@ -46,12 +48,18 @@ const FLAGS = [true, false]
 const NESTED = [[1.0, 2.0], [3.0, 4.0]]
 struct Tbl { gain: float, n: int }
 const CFG = Tbl { gain: 0.5, n: 3 }
+// A `nan` an operation makes has the build machine's bits, not the target's: not folded.
+const NANISH = 0.0 / 0.0
 
 fn folded_float() -> float { return HALF + RATE }
 fn folded_int() -> int { return TWICE + NEG + MOD }
 fn folded_bool() -> bool { return LOUD && !OFF }
 fn folded_big() -> int { return BIG - 1 }
-fn folded_nan() -> bool { return NANISH != NANISH }
+fn folded_negz() -> float { return NEGZ }
+fn folded_negz_mul() -> float { return NEGZ_MUL * 1.0 }
+fn folded_inf() -> float { return INF }
+fn table_nan() -> bool { return NANISH != NANISH }
+fn table_nan_value() -> float { return NANISH }
 fn folded_in_loop() -> int {
     let mut s = 0
     for i in 0..N { s += i * TWICE }
@@ -75,12 +83,16 @@ fn put_const(v: float) -> float { return TABLE[0] * v }
 fn mixed(i: int) -> float { return TABLE[i] * SCALE + HALF + float(T0) }
 "#;
 
-pub(super) const ROOTS: [&str; 18] = [
+pub(super) const ROOTS: [&str; 22] = [
     "folded_float",
     "folded_int",
     "folded_bool",
     "folded_big",
-    "folded_nan",
+    "folded_negz",
+    "folded_negz_mul",
+    "folded_inf",
+    "table_nan",
+    "table_nan_value",
     "folded_in_loop",
     "table_int",
     "table_float",
@@ -146,18 +158,18 @@ fn the_literal_consts_fold_and_the_others_take_a_table_slot() {
         ("BIG", Folded::Int(i64::MAX)),
         ("LOUD", Folded::Bool(true)),
         ("OFF", Folded::Bool(false)),
+        // Exact IEEE results, compared by their bits (`Folded`'s `==`).
+        ("NEGZ", Folded::Float(-0.0)),
+        ("NEGZ_MUL", Folded::Float(-0.0)),
+        ("INF", Folded::Float(f64::NEG_INFINITY)),
     ];
     for (name, v) in want {
         assert_eq!(fold(&h.program, global(&h, name)), Some(v), "{name}");
     }
-    // The nan folds to the interpreter's nan, bit for bit.
-    let Some(Folded::Float(n)) = fold(&h.program, global(&h, "NANISH")) else {
-        panic!("0.0 / 0.0 folds")
-    };
-    assert!(n.is_nan());
-    // Not foldable: a call, a `let`, a list, a struct.
+    assert_ne!(Folded::Float(-0.0), Folded::Float(0.0), "by the bits");
+    // Not foldable: a call, a `let`, a list, a struct, a `nan` an operation made.
     for name in [
-        "T0", "SCALE", "FLIPPED", "COUNT", "TABLE", "IDS", "FLAGS", "NESTED", "CFG",
+        "T0", "SCALE", "FLIPPED", "COUNT", "TABLE", "IDS", "FLAGS", "NESTED", "CFG", "NANISH",
     ] {
         assert_eq!(fold(&h.program, global(&h, name)), None, "{name}");
     }
@@ -171,7 +183,7 @@ fn the_literal_consts_fold_and_the_others_take_a_table_slot() {
     assert_eq!(
         table,
         [
-            "T0", "SCALE", "FLIPPED", "COUNT", "TABLE", "IDS", "FLAGS", "NESTED"
+            "T0", "SCALE", "FLIPPED", "COUNT", "TABLE", "IDS", "FLAGS", "NESTED", "NANISH"
         ]
     );
     assert!(h.compiled.consts.windows(2).all(|w| w[0].0 < w[1].0));
@@ -194,7 +206,9 @@ fn a_folded_const_is_a_constant_of_the_code_and_agrees_with_the_interpreter() {
         "folded_int",
         "folded_bool",
         "folded_big",
-        "folded_nan",
+        "folded_negz",
+        "folded_negz_mul",
+        "folded_inf",
         "folded_in_loop",
     ] {
         let got = h.check(f, &[]);
@@ -203,7 +217,15 @@ fn a_folded_const_is_a_constant_of_the_code_and_agrees_with_the_interpreter() {
     assert_eq!(h.check("folded_int", &[]), Outcome::Int(9 - 4 + 2));
     assert_eq!(h.check("folded_in_loop", &[]), Outcome::Int(9 * 6));
     assert_eq!(h.check("folded_big", &[]), Outcome::Int(i64::MAX - 1));
-    assert_eq!(h.check("folded_nan", &[]), Outcome::Bool(true));
+    // Bit for bit (`Outcome::Float` holds the bits): the sign of a zero is kept.
+    assert_eq!(
+        h.check("folded_negz", &[]),
+        Outcome::Float((-0.0f64).to_bits())
+    );
+    assert_eq!(
+        h.check("folded_negz_mul", &[]),
+        Outcome::Float((-0.0f64).to_bits())
+    );
 }
 
 #[test]
@@ -221,9 +243,20 @@ fn a_table_const_is_read_through_the_entries_and_agrees_with_the_interpreter() {
             CONST_OBJ,
             CONST_OBJ,
             CONST_OBJ,
-            CONST_OBJ
+            CONST_OBJ,
+            CONST_FLOAT
         ]
     );
+    // The `nan` is the interpreter's own, bit for bit: the entry holds the machine's value.
+    let Outcome::Float(bits) = h.check("table_nan_value", &[]) else {
+        panic!("a float")
+    };
+    let CoValue::Float(own) = h.machine.globals[global(&h, "NANISH").0 as usize].dup() else {
+        panic!("a float")
+    };
+    assert!(f64::from_bits(bits).is_nan());
+    assert_eq!(bits, own.to_bits());
+    assert_eq!(h.check("table_nan", &[]), Outcome::Bool(true));
     assert_eq!(h.check("table_int", &[]), Outcome::Int(42 + 84));
     assert_eq!(h.check("table_bool", &[]), Outcome::Bool(true));
     let Outcome::Float(bits) = h.check("table_float", &[Arg::Float(8.0)]) else {
@@ -305,7 +338,7 @@ fn the_entries_hold_the_values_of_the_machine_not_a_second_copy_of_the_scalars()
     assert_eq!(f64::from_bits(e[1].payload), 0.25);
     assert_eq!(e[2].payload, 1);
     assert_eq!(e[3].payload as i64, 84);
-    for (i, entry) in e.iter().enumerate().skip(4) {
+    for (i, entry) in e.iter().enumerate().skip(4).take(4) {
         let CoValue::List(l) = &act.const_table()[i] else {
             panic!("entry {i} is a list")
         };
@@ -445,7 +478,7 @@ fn the_record_of_every_target_carries_the_plan_with_the_const_table() {
     assert_eq!(
         names,
         [
-            "T0", "SCALE", "FLIPPED", "COUNT", "TABLE", "IDS", "FLAGS", "NESTED"
+            "T0", "SCALE", "FLIPPED", "COUNT", "TABLE", "IDS", "FLAGS", "NESTED", "NANISH"
         ]
     );
     for target in Target::ALL {

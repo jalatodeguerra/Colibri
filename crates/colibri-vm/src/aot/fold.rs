@@ -12,7 +12,11 @@
 //! interpreter computes. An expression that errors in the interpreter (integer overflow,
 //! division by zero) is **not foldable**: it is left to the load, where it fails as in any
 //! program, and `@realtime` code that reads it reads the table (which `activate` fills only if
-//! the load succeeded).
+//! the load succeeded). Nor is a float operation whose result is a `nan`: the bits of a `nan`
+//! that an operation makes are the hardware's (x86 gives a negative one, Arm a positive one), the
+//! fold runs on the build machine and the interpreter on the target, so such a value is read
+//! through the table, which holds the interpreter's own bits. Every other float result (`-0.0`
+//! and the infinities included) is exact IEEE arithmetic, the same on every target.
 //!
 //! The foldable forms, over `int`, `float` and `bool`: a literal, `-x` and `not x`, the four
 //! arithmetic operators and `%`, the six comparisons, `and` and `or`, and a read of another
@@ -118,8 +122,11 @@ fn expr(prog: &Program, e: &Expr, depth: usize) -> Option<Folded> {
                 (BinOp::Arith(op, Num::Int(IntTy::I64)), Folded::Int(a), Folded::Int(b)) => {
                     int_arith(*op, a, b).ok().map(Folded::Int)
                 }
+                // Not a `nan` the build machine made (see the module documentation).
                 (BinOp::Arith(op, Num::Float), Folded::Float(a), Folded::Float(b)) => {
-                    Some(Folded::Float(float_arith(*op, a, b)))
+                    Some(float_arith(*op, a, b))
+                        .filter(|x| !x.is_nan())
+                        .map(Folded::Float)
                 }
                 (
                     BinOp::Cmp(

@@ -77,7 +77,8 @@
 //! comparison operators over `int`, `float` and `bool`, and other such `const`s, evaluated with
 //! the interpreter's own operations, so bit for bit what it computes) is a constant of the code.
 //! An expression the interpreter would fail on (overflow, division by zero) is not folded: it
-//! fails at load as in any program. Every other module value that compiled code reads is one
+//! fails at load as in any program. Nor is a float operation that makes a `nan`, whose bits are
+//! the build machine's, not the target's: it is read through the table. Every other module value that compiled code reads is one
 //! readonly load from the const table (`io.consts`, `colibri_rt_abi::ConstEntry`, offsets from the layout
 //! contract): an immutable `let` of a number or `bool`, a `const` that is a number, a `bool`, a
 //! class object or a list of those. A `let mut` and a non-scalar `let` have no compiled form (the
