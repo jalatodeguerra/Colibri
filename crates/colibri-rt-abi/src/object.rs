@@ -580,6 +580,14 @@ mod tests {
             bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(ObjectView::parse(&bad).is_err(), "field at {at}");
         }
+        // Every field of a function record that holds an offset or a length, set to something
+        // huge: the name's and the line table's.
+        let rec = ObjectView::parse(&blob).unwrap().code_slot_offset(0);
+        for at in [12, 16, 20, 24] {
+            let mut bad = blob.clone();
+            bad[rec + at..rec + at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(ObjectView::parse(&bad).is_err(), "record field at {at}");
+        }
         // A function name that is not UTF-8.
         let v = ObjectView::parse(&blob).unwrap();
         let name_off = u32::from_le_bytes(
