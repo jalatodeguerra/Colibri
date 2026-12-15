@@ -838,7 +838,8 @@ fn one_call(
 }
 
 /// The inputs of one call: every combination of the pools when there are at most `cap`, else a
-/// sample of `cap` of them (the corners first, then pseudo-random ones from `seed`).
+/// sample of `cap` of them (each value of each pool against the first of the others, then
+/// pseudo-random ones from `seed`).
 fn combos(kinds: &[Kind], cap: usize, seed: u64) -> Vec<Vec<Arg>> {
     let pools: Vec<Vec<Arg>> = kinds
         .iter()
@@ -867,14 +868,28 @@ fn combos(kinds: &[Kind], cap: usize, seed: u64) -> Vec<Vec<Arg>> {
     if total <= cap {
         return (0..total).map(pick).collect();
     }
+    // Each pool's every value once against the first value of the others, the pools in turn
+    // (the first values of every pool, then the second ones, ...), then at random. When that
+    // sweep is more than half of `cap` (the generated programs: 16 calls), only its first half
+    // of `cap` is kept and the rest is random, so that every parameter varies: a sweep of the
+    // first pool alone would fill `cap` and leave the others at their first value.
     let mut out: Vec<Vec<Arg>> = Vec::new();
-    // Each pool's every value once against the first value of the others, then at random.
-    for (i, p) in pools.iter().enumerate() {
-        for v in p {
-            let mut c: Vec<Arg> = pools.iter().map(|q| q[0].clone()).collect();
-            c[i] = v.clone();
-            out.push(c);
+    let longest = pools.iter().map(Vec::len).max().unwrap_or(0);
+    for j in 0..longest {
+        for (i, p) in pools.iter().enumerate() {
+            // The corner of the first values once.
+            if j == 0 && i > 0 {
+                continue;
+            }
+            if let Some(v) = p.get(j) {
+                let mut c: Vec<Arg> = pools.iter().map(|q| q[0].clone()).collect();
+                c[i] = v.clone();
+                out.push(c);
+            }
         }
+    }
+    if out.len() > cap / 2 {
+        out.truncate((cap / 2).max(1));
     }
     let mut z = seed;
     while out.len() < cap {
@@ -1045,4 +1060,34 @@ pub fn fuzz_one(data: &[u8]) {
         r.mismatches.join("\n"),
         g.src
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, combos};
+
+    /// With the 16 calls of a generated program's function, every scalar parameter takes more
+    /// than one value (a sweep of the first parameter's 24 values filled the 16 calls, and the
+    /// others kept their first value: a float after an int was always `0.0`).
+    #[test]
+    fn a_small_sample_varies_every_parameter() {
+        for kinds in [
+            vec![Kind::Int, Kind::Float, Kind::Bool],
+            vec![Kind::Float, Kind::Int],
+            vec![Kind::Bool, Kind::Float, Kind::Float],
+        ] {
+            for cap in [5, 16] {
+                let calls = combos(&kinds, cap, 7);
+                assert_eq!(calls.len(), cap);
+                for i in 0..kinds.len() {
+                    let first = format!("{:?}", calls[0][i]);
+                    assert!(
+                        calls.iter().any(|c| format!("{:?}", c[i]) != first),
+                        "{kinds:?} with {cap} calls: parameter {i} is always {first}"
+                    );
+                }
+                assert!(calls.iter().all(|c| c.len() == kinds.len()));
+            }
+        }
+    }
 }
