@@ -16,7 +16,7 @@
 //!
 //! # The format (version [`OBJECT_ABI`], every integer little-endian)
 //!
-//! Header, [`HEADER_SIZE`] (80) bytes:
+//! Header, [`HEADER_SIZE`] (88) bytes:
 //!
 //! | offset | size | field |
 //! |---|---|---|
@@ -31,6 +31,7 @@
 //! | 56 | 4+4 | `fns`: offset and count |
 //! | 64 | 8 | `stack_bound`: the static stack bound of the entries, in bytes (7.4.8) |
 //! | 72 | 8 | `largest_frame`: the largest frame of any function, in bytes |
+//! | 80 | 4+4 | `literals`: offset and count (format 2) |
 //!
 //! An entry ([`ENTRY_SIZE`], 16 bytes): `key: u64` (what the embedder keys it by, the `TypeId` of a
 //! class for `clap.Processor`), `role: u32` (what the embedder calls it: `process`, `reset`, ...),
@@ -44,6 +45,14 @@
 //! place where the function can fault; the `line` of a fault record of that function is one of
 //! them (the compiler writes the line into the record, the table is how the main thread checks
 //! it and lists the places).
+//!
+//! A literal ([`LITERAL_SIZE`], 8 bytes): `off: u32`, `len: u32` of its UTF-8 bytes. The table is the
+//! text of every `panic("literal")` and `assert(cond, "literal")` message of the compiled call
+//! graph, once each, in the order the compiler first met them; the `aux` of a `PANIC` or `ASSERT`
+//! fault record ([`Fault`](crate::Fault)) is the index into it, so the main thread can print the
+//! message without the audio side ever touching a string. A program with no such message has an
+//! empty table. Format 2 added it (format 1 had a header of 80 bytes and no table); a reader
+//! refuses another version, so an object and a runtime of different formats never meet.
 //!
 //! The reader here is safe over a byte slice and checks every offset and length, the order of the
 //! functions and that every entry names one of them, so that a damaged or hostile blob is an
@@ -64,15 +73,17 @@ pub const SYM_PROGRAM_HASH: &str = "colibri_program_hash";
 pub const EXPORTED_SYMBOLS: [&str; 4] = [SYM_OBJECT, SYM_LAYOUT, SYM_LAYOUT_HASH, SYM_PROGRAM_HASH];
 
 /// The version of the format of the blob.
-pub const OBJECT_ABI: u32 = 1;
+pub const OBJECT_ABI: u32 = 2;
 /// The first eight bytes of the blob.
 pub const MAGIC: [u8; 8] = *b"COLIBRIO";
 /// The size of the header.
-pub const HEADER_SIZE: usize = 80;
+pub const HEADER_SIZE: usize = 88;
 /// The size of an entry.
 pub const ENTRY_SIZE: usize = 16;
 /// The size of a function record.
 pub const FN_SIZE: usize = 32;
+/// The size of a literal's record.
+pub const LITERAL_SIZE: usize = 8;
 /// The size of the program hash (design 7.2): the build computes a 32-byte hash.
 pub const PROGRAM_HASH_LEN: usize = 32;
 
@@ -167,6 +178,18 @@ impl<'a> ObjectView<'a> {
             return Err(ObjectError::Malformed("the program hash is not 32 bytes"));
         }
         v.range(48, ENTRY_SIZE, "entries")?;
+        let (lit_off, lit_n) = v.range(80, LITERAL_SIZE, "literals")?;
+        for i in 0..lit_n {
+            let at = lit_off + i * LITERAL_SIZE;
+            let text = v.slice(
+                u32_at(bytes, at) as usize,
+                u32_at(bytes, at + 4) as usize,
+                "a literal",
+            )?;
+            if core::str::from_utf8(text).is_err() {
+                return Err(ObjectError::Malformed("a literal is not UTF-8"));
+            }
+        }
         let (off, n) = v.range(56, FN_SIZE, "functions")?;
         let mut last_id = None;
         for i in 0..n {
@@ -289,6 +312,28 @@ impl<'a> ObjectView<'a> {
         u64_at(self.bytes, 72)
     }
 
+    /// The number of literals of `panic` and `assert` messages.
+    pub fn literal_count(&self) -> usize {
+        u32_at(self.bytes, 84) as usize
+    }
+
+    /// The `i`th literal (the `aux` of a `PANIC` or `ASSERT` fault).
+    pub fn literal(&self, i: usize) -> Option<&'a str> {
+        if i >= self.literal_count() {
+            return None;
+        }
+        let at = u32_at(self.bytes, 80) as usize + i * LITERAL_SIZE;
+        let off = u32_at(self.bytes, at) as usize;
+        let len = u32_at(self.bytes, at + 4) as usize;
+        // `parse` checked the range and that it is UTF-8.
+        core::str::from_utf8(&self.bytes[off..off + len]).ok()
+    }
+
+    /// Every literal, in index order.
+    pub fn literals(&self) -> impl Iterator<Item = &'a str> + '_ {
+        (0..self.literal_count()).filter_map(|i| self.literal(i))
+    }
+
     pub fn entry_count(&self) -> usize {
         u32_at(self.bytes, 52) as usize
     }
@@ -373,7 +418,9 @@ mod build {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use super::{ENTRY_SIZE, Entry, FN_SIZE, HEADER_SIZE, MAGIC, OBJECT_ABI, PROGRAM_HASH_LEN};
+    use super::{
+        ENTRY_SIZE, Entry, FN_SIZE, HEADER_SIZE, LITERAL_SIZE, MAGIC, OBJECT_ABI, PROGRAM_HASH_LEN,
+    };
 
     /// One function of the blob.
     pub struct BlobFn {
@@ -395,6 +442,8 @@ mod build {
         pub fns: &'a [BlobFn],
         pub stack_bound: u64,
         pub largest_frame: u64,
+        /// The messages of `panic` and `assert`, by the index the fault's `aux` carries.
+        pub literals: &'a [String],
     }
 
     fn align(v: &mut Vec<u8>, to: usize) {
@@ -470,6 +519,17 @@ mod build {
             put32(&mut b, rec + 28, f.frame);
         }
         align(&mut b, 8);
+        // The literals: the table of records, then the texts.
+        let literals_off = at(&b)?;
+        b.resize(b.len() + parts.literals.len() * LITERAL_SIZE, 0);
+        for (i, text) in parts.literals.iter().enumerate() {
+            let off = at(&b)?;
+            b.extend_from_slice(text.as_bytes());
+            let rec = literals_off as usize + i * LITERAL_SIZE;
+            put32(&mut b, rec, off);
+            put32(&mut b, rec + 4, len32(text.len())?);
+        }
+        align(&mut b, 8);
         let total = b.len() as u64;
         b[..8].copy_from_slice(&MAGIC);
         put32(&mut b, 8, OBJECT_ABI);
@@ -486,6 +546,8 @@ mod build {
         put32(&mut b, 60, len32(parts.fns.len())?);
         b[64..72].copy_from_slice(&parts.stack_bound.to_le_bytes());
         b[72..80].copy_from_slice(&parts.largest_frame.to_le_bytes());
+        put32(&mut b, 80, literals_off);
+        put32(&mut b, 84, len32(parts.literals.len())?);
         Ok((b, slots))
     }
 }
@@ -539,6 +601,11 @@ mod tests {
             fns: &fns,
             stack_bound: 1234,
             largest_frame: 64,
+            literals: &[
+                "negative".to_string(),
+                "".to_string(),
+                "Béta ≠ α".to_string(),
+            ],
         })
         .unwrap()
     }
@@ -552,6 +619,14 @@ mod tests {
         assert_eq!(v.layout_bytes(), b"layout-bytes");
         assert_eq!(v.program_hash(), &[0xab; 32]);
         assert_eq!((v.stack_bound(), v.largest_frame()), (1234, 64));
+        // The literals read back in order, the empty one and the non-ASCII one included.
+        assert_eq!(v.literal_count(), 3);
+        assert_eq!(
+            v.literals().collect::<Vec<_>>(),
+            ["negative", "", "Béta ≠ α"]
+        );
+        assert_eq!(v.literal(2), Some("Béta ≠ α"));
+        assert_eq!(v.literal(3), None);
         assert_eq!(v.entries().count(), 2);
         assert_eq!(v.entry(0xdead_beef_0000_0001, 2).unwrap().fn_id, 40);
         assert!(v.entry(0xdead_beef_0000_0001, 3).is_none());
@@ -610,7 +685,7 @@ mod tests {
             Err(ObjectError::Malformed(_))
         ));
         // Every field that holds an offset or a count, set to something huge.
-        for at in (32..64).step_by(4) {
+        for at in (32..64).step_by(4).chain([80, 84]) {
             let mut bad = blob.clone();
             bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(ObjectView::parse(&bad).is_err(), "field at {at}");
@@ -623,8 +698,23 @@ mod tests {
             bad[rec + at..rec + at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(ObjectView::parse(&bad).is_err(), "record field at {at}");
         }
-        // A function name that is not UTF-8.
+        // Every field of a literal's record, set to something huge; and a literal that is not
+        // UTF-8.
         let v = ObjectView::parse(&blob).unwrap();
+        let lits = u32::from_le_bytes(blob[80..84].try_into().unwrap()) as usize;
+        for at in [lits, lits + 4] {
+            let mut bad = blob.clone();
+            bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(ObjectView::parse(&bad).is_err(), "literal field at {at}");
+        }
+        let first = u32::from_le_bytes(blob[lits..lits + 4].try_into().unwrap()) as usize;
+        let mut bad = blob.clone();
+        bad[first] = 0xff;
+        assert_eq!(
+            ObjectView::parse(&bad).unwrap_err(),
+            ObjectError::Malformed("a literal is not UTF-8")
+        );
+        // A function name that is not UTF-8.
         let name_off = u32::from_le_bytes(
             blob[v.code_slot_offset(0) + 16..v.code_slot_offset(0) + 20]
                 .try_into()
@@ -654,6 +744,7 @@ mod tests {
             fns: &[f(5), f(5)],
             stack_bound: 0,
             largest_frame: 0,
+            literals: &[],
         });
         assert!(r.is_err());
         // An entry must name one of the functions.
@@ -672,6 +763,7 @@ mod tests {
                 fns: &fns,
                 stack_bound: 0,
                 largest_frame: 0,
+                literals: &[],
             })
         };
         assert!(build(&[entry(9), entry(5)]).is_ok());

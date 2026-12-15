@@ -53,6 +53,8 @@ pub struct Contract {
     pub buf_len: i32,
     /// `buf.frozen`: the byte that is set on a `const` buffer and on the copy a `Shared` gives.
     pub buf_frozen: i32,
+    /// `io.budget`: the loop budget of the call (an `i64`).
+    pub io_budget: i32,
     pub io_fault: i32,
     pub io_fault_code: i32,
     pub io_fault_fn_id: i32,
@@ -182,6 +184,7 @@ impl Contract {
             buf_ptr: off("buf.ptr")?,
             buf_len: off("buf.len")?,
             buf_frozen: off("buf.frozen")?,
+            io_budget: off("io.budget")?,
             io_fault: off("io.fault")?,
             io_fault_code: off("io.fault.code")?,
             io_fault_fn_id: off("io.fault.fn_id")?,

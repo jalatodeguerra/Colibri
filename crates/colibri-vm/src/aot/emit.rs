@@ -9,7 +9,8 @@
 //!   exported, the code is reached through the record below.
 //! * The record `colibri_object` ([`colibri_rt_abi::object`] has its format and the reader): the
 //!   layout numbers, the program hash, the entry table, and for every function its name, the
-//!   source lines of its fault sites, its frame size and the address of its code.
+//!   source lines of its fault sites, its frame size and the address of its code; and the table of
+//!   the messages of `panic` and `assert` (the `aux` of those faults indexes it).
 //! * Three symbols for tools that read the object without parsing the record: `colibri_layout`
 //!   (the layout numbers the code was compiled against, as `Layout::to_bytes` encodes them),
 //!   `colibri_layout_hash` (a little-endian `u64`) and `colibri_program_hash`.
@@ -304,6 +305,7 @@ pub fn emit_object(
         fns: &fns,
         stack_bound: compiled.stack.bound,
         largest_frame: compiled.stack.largest_frame,
+        literals: &compiled.literals,
     })
     .map_err(|m| Error::Backend(format!("object record: {m}")))?;
     let code_slots: Vec<(usize, cranelift_module::FuncId)> = slots

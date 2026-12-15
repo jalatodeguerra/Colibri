@@ -37,11 +37,21 @@
 //! float arithmetic over `f32` and `float` buffers runs four elements per step in 128-bit vectors
 //! and finishes in the scalar loop; the result is the scalar loop's, bit for bit.
 //!
-//! Not yet (later rows): the loop budget (9), `Convert` beyond the conversions of the buffer
-//! elements, `NumMethod` and the math ops (9), `Dyn` calls, `defer`, `f32` and the narrow integer
-//! types as values of their own (M2), `const` folding and the
-//! const table, the table of `panic("literal")` strings (there is no compiled `panic` yet, and the
-//! record has no place for them until there is).
+//! The loop budget (row 9, design 7.4.4): every `while` (and `loop`) back edge subtracts one from
+//! `io.budget`, a counted `for` subtracts its trip count once, at its entry (before the vector plan
+//! is consulted, so the vector and the scalar loop charge alike), and a budget that cannot pay is
+//! the `BUDGET` fault with the function and the line of the loop; [`Options::budget`] turns it off.
+//! The numbers the Rust layer puts in `io.budget` (`base + kf * frames + ke * events`) are row 15's:
+//! they come from the loop structure of the entry points, which the `clap` package builds. Row 9
+//! also lowers every conversion of the allow-list (`int`, `float`, `f32` and the integer types but
+//! `u64`; `float` to an integer is the `CONVERT` fault for `nan` and out of range), every numeric
+//! method the `@realtime` pass admits on `int` and `float`, `assert(cond, "literal")` and
+//! `panic("literal")`: their messages are the object's table of literals, and the `aux` of the
+//! fault is the index.
+//!
+//! Not yet (M2 and later): `Dyn` calls, `defer`, `for x in list` holds, `f32` and the narrow
+//! integer types (and `u64`) as values of their own, `const` folding and the const table, string
+//! values (the messages of a `panic` and an `assert` are the only strings), and the `Sync` lowering.
 
 pub mod contract;
 mod emit;
@@ -56,7 +66,12 @@ mod tests;
 mod tests_bench;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_budget;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_buf;
+#[cfg(test)]
+mod tests_num;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_obj;
@@ -160,6 +175,11 @@ pub struct Compiled {
     pub shims: Vec<ShimUse>,
     /// The static stack bound (7.4.8).
     pub stack: StackReport,
+    /// The messages of the `panic("literal")` and `assert(cond, "literal")` of the call graph,
+    /// once each, in the order the compiler met them (`FnId` order, then program order): the
+    /// `aux` of a `PANIC` or `ASSERT` fault is an index into it, and the object records it
+    /// (`colibri_rt_abi::object`).
+    pub literals: Vec<String>,
     /// The loops the idiom vectorizer took, as `(fn_id, line)` of the loop's guard (7.5).
     pub vectorized: Vec<(u32, u32)>,
     /// The size of each function's machine code and, when [`Options::capture_unwind`] asked, its
@@ -244,6 +264,12 @@ pub struct Options {
     pub stack_limit: u64,
     /// The stack the run-time functions below a compiled frame may use.
     pub runtime_stack: u64,
+    /// Whether compiled loops charge `io.budget` (design 7.4.4): a decrement on every `while`
+    /// back edge and one charge of the trip count at the entry of a counted `for`; exhaustion is
+    /// the `BUDGET` fault. On by default; off, no loop touches the block's budget. The build
+    /// that sets it from `[realtime] budget` of `colibri.toml` is the `clap` package's (row 15):
+    /// nothing reads that key yet.
+    pub budget: bool,
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have
     /// the scalar loop to compare with.
     pub vectorize: bool,
@@ -265,6 +291,7 @@ impl Default for Options {
         Options {
             stack_limit: STACK_LIMIT,
             runtime_stack: RUNTIME_STACK,
+            budget: true,
             vectorize: true,
             function_linkage: Linkage::Export,
             capture_unwind: false,
@@ -536,6 +563,19 @@ pub fn compile_with<M: Module>(
     }
     // The only symbols the machine code may name (`check_symbols`).
     let own: BTreeSet<FuncId> = ids.values().copied().collect();
+    // The messages of the faults that carry one, numbered once for the whole graph.
+    let mut literals: Vec<String> = Vec::new();
+    let mut literal_index: HashMap<String, u32> = HashMap::new();
+    for an in ans.values() {
+        for pc in 0..an.code.len() {
+            if let Some(text) = an.message_at(pc)
+                && !literal_index.contains_key(text)
+            {
+                literal_index.insert(text.to_string(), literals.len() as u32);
+                literals.push(text.to_string());
+            }
+        }
+    }
     // 3. Emit.
     let frontend = module.target_config();
     let mut cctx = module.make_context();
@@ -569,6 +609,7 @@ pub fn compile_with<M: Module>(
                 &funcs,
                 call_conv,
                 &shim_index,
+                &literal_index,
             );
             let mut pi = 1;
             for (i, p) in an.params.iter().enumerate() {
@@ -577,6 +618,7 @@ pub fn compile_with<M: Module>(
                 pi += n;
             }
             em.vectorize = options.vectorize;
+            em.budget = options.budget;
             #[cfg(test)]
             {
                 em.vector_probe = options.vector_probe;
@@ -634,6 +676,7 @@ pub fn compile_with<M: Module>(
         fault_lines,
         shims,
         stack,
+        literals,
         vectorized,
         code,
     })

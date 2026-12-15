@@ -15,12 +15,14 @@ const PROCESS_CAP: usize = 768 << 20;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// Counts `size` bytes in, or refuses them past [`PROCESS_CAP`]. A refused request never shows
+/// in `LIVE`, not even for a moment, so it cannot make a small allocation of a test running
+/// beside it fail (which aborts the whole binary).
 fn take(size: usize) -> bool {
-    if LIVE.fetch_add(size, Ordering::Relaxed) + size > PROCESS_CAP {
-        LIVE.fetch_sub(size, Ordering::Relaxed);
-        return false;
-    }
-    true
+    LIVE.try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+        live.checked_add(size).filter(|&total| total <= PROCESS_CAP)
+    })
+    .is_ok()
 }
 
 /// `System`, refusing (null) past [`PROCESS_CAP`].

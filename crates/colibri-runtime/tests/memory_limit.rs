@@ -20,12 +20,15 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 /// [`PROCESS_CAP`].
 struct Biggest;
 
+/// Counts `size` bytes in, or refuses them past [`PROCESS_CAP`]. A refused request never
+/// shows in `LIVE`, not even for a moment: adding it first and taking it back would let the
+/// 960 MB request of `a_capacity_the_allocator_refuses_is_a_panic_not_an_abort` make a small
+/// allocation of a test running beside it fail, which aborts the whole binary.
 fn take(size: usize) -> bool {
-    if LIVE.fetch_add(size, Ordering::Relaxed) + size > PROCESS_CAP {
-        LIVE.fetch_sub(size, Ordering::Relaxed);
-        return false;
-    }
-    true
+    LIVE.try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+        live.checked_add(size).filter(|&total| total <= PROCESS_CAP)
+    })
+    .is_ok()
 }
 
 thread_local! {

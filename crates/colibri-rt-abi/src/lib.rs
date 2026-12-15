@@ -52,13 +52,15 @@ pub const FAULT_HELD_LIST: u32 = 4;
 pub const FAULT_FROZEN_WRITE: u32 = 5;
 /// `panic("literal")`; `aux` is the index of the literal.
 pub const FAULT_PANIC: u32 = 6;
-/// A failed `assert`.
+/// A failed `assert(cond, "literal")`; `aux` is the index of the message, in the same table as a
+/// panic's.
 pub const FAULT_ASSERT: u32 = 7;
-/// The loop budget ran out.
+/// The loop budget ran out (design 7.4.4): `io.budget` could not pay the back edge of a `while`
+/// or the trip count of a counted `for`.
 pub const FAULT_BUDGET: u32 = 8;
 /// A failed conversion (`int(NaN)`, out of range, a failing narrowing).
 pub const FAULT_CONVERT: u32 = 9;
-/// An intrinsic's refusal: an empty `clamp` range, or a bulk operation of buffers (`copy_from`,
+/// An intrinsic's refusal: an empty `clamp` range, a negative exponent of `pow`, or a bulk operation of buffers (`copy_from`,
 /// `add_from`, `scale_from`) whose two lengths differ; then `aux` packs the destination's length
 /// in its high 32 bits and the source's in its low 32 bits, each saturated at `u32::MAX`.
 pub const FAULT_INTRINSIC: u32 = 10;
@@ -113,8 +115,9 @@ pub struct Fault {
     /// The 1-based source line of the faulting operation, `0` when the compiler had none.
     pub line: u32,
     /// What the code adds: the length and the index of a bounds fault (see [`FAULT_BOUNDS`]),
-    /// the two lengths of a bulk operation (see [`FAULT_INTRINSIC`]), the literal of a panic. `0`
-    /// otherwise.
+    /// the two lengths of a bulk operation (see [`FAULT_INTRINSIC`]), the index of the message of
+    /// a panic or an assert in the object's table of literals (`object::ObjectView::literal`).
+    /// `0` otherwise.
     pub aux: i64,
 }
 

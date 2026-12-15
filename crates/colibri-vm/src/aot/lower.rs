@@ -21,8 +21,9 @@ use colibri_check::types::{IntTy, TypeId};
 use colibri_core::buf::ElemKind;
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{
-    ELEM_F32, ELEM_F64, ELEM_I32, ELEM_I64, ELEM_U8, FAULT_BOUNDS, FAULT_CONVERT, FAULT_DIV_ZERO,
-    FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC, FAULT_OVERFLOW,
+    ELEM_F32, ELEM_F64, ELEM_I32, ELEM_I64, ELEM_U8, FAULT_ASSERT, FAULT_BOUNDS, FAULT_BUDGET,
+    FAULT_CONVERT, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC,
+    FAULT_OVERFLOW, FAULT_PANIC,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
@@ -43,7 +44,7 @@ use crate::bytecode::{BufKind, Op};
 /// buffer (address, length, frozen byte), one for every other kind.
 pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
     match k {
-        Kind::Unit => vec![],
+        Kind::Unit | Kind::Lit(_) => vec![],
         Kind::Int | Kind::Obj(_) | Kind::List(_) => vec![I64],
         Kind::Float => vec![F64],
         Kind::F32 => vec![F32],
@@ -110,6 +111,12 @@ fn el_size(el: ElemKind) -> i64 {
     }
 }
 
+/// The smallest and the largest value of an integer type that has values in a register (not
+/// `u64`).
+fn int_range(ty: IntTy) -> (i64, i64) {
+    (ty.min() as i64, ty.max() as i64)
+}
+
 /// The kind of an element in a register (see [`kinds::elem_kind`]).
 fn elem_kind_of(el: ElemKind) -> Kind {
     super::kinds::elem_kind(el)
@@ -141,8 +148,8 @@ pub(super) struct Em<'a, 'b> {
     blocks: BTreeMap<usize, Block>,
     /// Returns a zero value: every fault block jumps to it.
     fault_ret: Block,
-    /// One cold block per fault code and line (see [`Em::fault_block`]).
-    fault_blocks: BTreeMap<(u32, u32), Block>,
+    /// One cold block per fault code, line and `aux` (see [`Em::fault_block`]).
+    fault_blocks: BTreeMap<(u32, u32, u32), Block>,
     /// One cold block per line that completes a fault a run-time function wrote (see
     /// [`Em::call_table`]).
     late_blocks: BTreeMap<u32, Block>,
@@ -151,6 +158,10 @@ pub(super) struct Em<'a, 'b> {
     /// Where each shim's slot is: `HOST + index`.
     shims: &'a HashMap<HostFnId, u32>,
     sigs: HashMap<(Vec<Type>, Option<Type>), SigRef>,
+    /// The index of each message of a `panic` or an `assert` in the object's table of literals.
+    literals: &'a HashMap<String, u32>,
+    /// Whether the loops charge `io.budget` (see [`Em::charge`]).
+    pub budget: bool,
     /// Whether the idiom vectorizer is on (see [`vector`]).
     pub vectorize: bool,
     /// The line of the guard of every loop that was vectorized.
@@ -171,6 +182,7 @@ impl<'a, 'b> Em<'a, 'b> {
         funcs: &'a HashMap<FnId, FuncRef>,
         call_conv: CallConv,
         shims: &'a HashMap<HostFnId, u32>,
+        literals: &'a HashMap<String, u32>,
     ) -> Self {
         Em {
             b,
@@ -186,6 +198,8 @@ impl<'a, 'b> Em<'a, 'b> {
             call_conv,
             shims,
             sigs: HashMap::new(),
+            literals,
+            budget: true,
             vectorize: true,
             vectorized: Vec::new(),
             #[cfg(test)]
@@ -259,7 +273,12 @@ impl<'a, 'b> Em<'a, 'b> {
     /// them itself, so that the path that does not fault pays nothing for it; every other block
     /// takes nothing (its `aux` is 0).
     fn fault_block(&mut self, code: u32, line: u32) -> Block {
-        if let Some(b) = self.fault_blocks.get(&(code, line)) {
+        self.fault_block_aux(code, line, 0)
+    }
+
+    /// [`Em::fault_block`] with a constant `aux` (the index of a message): one block per value.
+    fn fault_block_aux(&mut self, code: u32, line: u32, aux: u32) -> Block {
+        if let Some(b) = self.fault_blocks.get(&(code, line, aux)) {
             return *b;
         }
         let b = self.b.create_block();
@@ -268,7 +287,7 @@ impl<'a, 'b> Em<'a, 'b> {
             self.b.append_block_param(b, I64);
         }
         self.b.set_cold_block(b);
-        self.fault_blocks.insert((code, line), b);
+        self.fault_blocks.insert((code, line, aux), b);
         b
     }
 
@@ -276,6 +295,16 @@ impl<'a, 'b> Em<'a, 'b> {
     /// of its fault block); the builder is left in the continuation.
     fn fault_if(&mut self, cond: Value, code: u32, pc: usize, args: &[Value]) {
         let blk = self.fault_block(code, self.an.lines[pc]);
+        self.fault_branch(cond, blk, args);
+    }
+
+    /// [`Em::fault_if`] for a fault whose `aux` is the constant `aux`.
+    fn fault_if_aux(&mut self, cond: Value, code: u32, pc: usize, aux: u32) {
+        let blk = self.fault_block_aux(code, self.an.lines[pc], aux);
+        self.fault_branch(cond, blk, &[]);
+    }
+
+    fn fault_branch(&mut self, cond: Value, blk: Block, args: &[Value]) {
         let args: Vec<_> = args.iter().map(|&v| v.into()).collect();
         let cont = self.b.create_block();
         self.b.ins().brif(cond, blk, &args, cont, &[]);
@@ -309,13 +338,13 @@ impl<'a, 'b> Em<'a, 'b> {
             })
             .collect();
         self.b.ins().return_(&zeros);
-        let blocks: Vec<((u32, u32), Block)> =
+        let blocks: Vec<((u32, u32, u32), Block)> =
             self.fault_blocks.iter().map(|(k, v)| (*k, *v)).collect();
-        for ((code, line), blk) in blocks {
+        for ((code, line, aux_const), blk) in blocks {
             self.b.switch_to_block(blk);
             let aux = match *self.b.block_params(blk) {
                 [index, len] => self.bounds_aux(index, len),
-                _ => self.b.ins().iconst(I64, 0),
+                _ => self.b.ins().iconst(I64, i64::from(aux_const)),
             };
             let ct = self.ct;
             let fn_id = self.b.ins().iconst(I32, i64::from(self.an.id.0));
@@ -354,7 +383,7 @@ impl<'a, 'b> Em<'a, 'b> {
         }
         self.fault_blocks
             .keys()
-            .map(|(_, line)| *line)
+            .map(|(_, line, _)| *line)
             .chain(late.iter().map(|(line, _)| *line))
             .collect()
     }
@@ -467,6 +496,76 @@ impl<'a, 'b> Em<'a, 'b> {
         let min = self.b.ins().icmp_imm_s(IntCC::Equal, x, i64::MIN);
         self.fault_if(min, FAULT_OVERFLOW, pc, &[]);
         self.b.ins().iabs(x)
+    }
+
+    /// The index in the table of literals of the message of the `panic` or `assert` at `pc`.
+    fn message_index(&self, pc: usize) -> Result<u32, String> {
+        self.an
+            .message_at(pc)
+            .and_then(|text| self.literals.get(text))
+            .copied()
+            .ok_or_else(|| "a message that is not a string literal".to_string())
+    }
+
+    // ---- the loop budget (design 7.4.4) ----
+
+    /// Pays `n` (a positive number of back edges or iterations) out of `io.budget`: when the
+    /// budget is less than `n` it is the `BUDGET` fault of this instruction's line, and nothing is
+    /// taken; otherwise `n` is subtracted. A compare and a subtract: the budget never wraps, so a
+    /// budget of `i64::MAX` is as good as none.
+    fn charge(&mut self, n: Value, pc: usize) {
+        let ct = self.ct;
+        let have = self.b.ins().load(I64, flags(), self.io, ct.io_budget);
+        let short = self.b.ins().icmp(IntCC::SignedLessThan, have, n);
+        self.fault_if(short, FAULT_BUDGET, pc, &[]);
+        let left = self.b.ins().isub(have, n);
+        self.b.ins().store(flags(), left, self.io, ct.io_budget);
+    }
+
+    /// The back edge of a `while` or a `loop`: one step.
+    fn charge_back_edge(&mut self, pc: usize) {
+        if self.budget {
+            let one = self.b.ins().iconst(I64, 1);
+            self.charge(one, pc);
+        }
+    }
+
+    /// The iterations of a counted `for` that passed its guard (`i < end`, or `i <= end` for an
+    /// inclusive range): `end - i`, plus one when inclusive, saturated at `i64::MAX` (a range wider
+    /// than that cannot be paid for by any budget but an unlimited one).
+    fn trip_count(&mut self, i: Value, end: Value, inclusive: bool) -> Value {
+        let max = self.b.ins().iconst(I64, i64::MAX);
+        let (d, of) = self.b.ins().ssub_overflow(end, i);
+        let d = self.b.ins().select(of, max, d);
+        if !inclusive {
+            return d;
+        }
+        let one = self.b.ins().iconst(I64, 1);
+        let (d1, of1) = self.b.ins().sadd_overflow(d, one);
+        self.b.ins().select(of1, max, d1)
+    }
+
+    /// The guard of a counted `for` that is not vectorized (`JmpNotLtI`, or `JmpNotLeI` for an
+    /// inclusive range, see [`FnInfo::counted_for`]): when the loop is entered, its trip count is
+    /// charged once, and the back edge (`ForRangeNext`) charges nothing. The charge is on the path
+    /// into the loop, so a loop that is not entered costs nothing.
+    fn counted_guard(&mut self, pc: usize, x: Value, y: Value, inclusive: bool, off: i16) {
+        let cc = if inclusive {
+            IntCC::SignedLessThanOrEqual
+        } else {
+            IntCC::SignedLessThan
+        };
+        let c = self.b.ins().icmp(cc, x, y);
+        let (exit, body) = (
+            self.block((pc as i64 + 1 + i64::from(off)) as usize),
+            self.block(pc + 1),
+        );
+        let enter = self.b.create_block();
+        self.b.ins().brif(c, enter, &[], exit, &[]);
+        self.b.switch_to_block(enter);
+        let n = self.trip_count(x, y, inclusive);
+        self.charge(n, pc);
+        self.b.ins().jump(body, &[]);
     }
 
     /// `math.floor_div(a, b)`: the quotient rounded down.
@@ -600,8 +699,86 @@ impl<'a, 'b> Em<'a, 'b> {
             NumMethod::WrappingAdd => self.b.ins().iadd(a, args[1]),
             NumMethod::WrappingSub => self.b.ins().isub(a, args[1]),
             NumMethod::WrappingMul => self.b.ins().imul(a, args[1]),
+            NumMethod::SaturatingAdd => {
+                let (v, of) = self.b.ins().sadd_overflow(a, args[1]);
+                // Both operands have the sign of the overflow.
+                self.saturate(of, v, a)
+            }
+            NumMethod::SaturatingSub => {
+                let (v, of) = self.b.ins().ssub_overflow(a, args[1]);
+                // The operands differ in sign, and the result has the minuend's.
+                self.saturate(of, v, a)
+            }
+            NumMethod::SaturatingMul => {
+                let (v, of) = self.b.ins().smul_overflow(a, args[1]);
+                let sign = self.b.ins().bxor(a, args[1]);
+                self.saturate(of, v, sign)
+            }
+            NumMethod::Pow => self.int_pow(a, args[1], pc),
             other => unreachable!("the analysis refused {other:?} on an int"),
         }
+    }
+
+    /// `v` unless `of`; then `i64::MIN` if `sign` is negative, `i64::MAX` if not.
+    fn saturate(&mut self, of: Value, v: Value, sign: Value) -> Value {
+        let min = self.b.ins().iconst(I64, i64::MIN);
+        let max = self.b.ins().iconst(I64, i64::MAX);
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, sign, 0);
+        let sat = self.b.ins().select(neg, min, max);
+        self.b.ins().select(of, sat, v)
+    }
+
+    /// `a.pow(n)` on `int`: a negative `n` is the `INTRINSIC` fault, a result that leaves `i64`
+    /// the `OVERFLOW` fault (as the interpreter's `int_pow`). `0`, `1` and `-1` have a closed
+    /// form (their exponent may be huge); any other base overflows within 64 factors, so the
+    /// loop of one checked multiplication per factor runs at most 64 times before it faults.
+    fn int_pow(&mut self, a: Value, n: Value, pc: usize) -> Value {
+        let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
+        self.fault_if(negative, FAULT_INTRINSIC, pc, &[]);
+        let (head, body, done, special) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.append_block_param(head, I64);
+        self.b.append_block_param(head, I64);
+        self.b.append_block_param(done, I64);
+        // `a` is -1, 0 or 1 when `a + 1` is at most 2 as an unsigned number.
+        let up = self.b.ins().iadd_imm_s(a, 1);
+        let small = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, up, 2);
+        let one = self.b.ins().iconst(I64, 1);
+        self.b
+            .ins()
+            .brif(small, special, &[], head, &[n.into(), one.into()]);
+        // The closed forms: `0^n` is 1 for `n == 0` and 0 after it, `1^n` is 1, `(-1)^n` is 1
+        // for an even `n` and -1 for an odd one.
+        self.b.switch_to_block(special);
+        let n_zero = self.b.ins().icmp_imm_s(IntCC::Equal, n, 0);
+        let n_zero = self.b.ins().uextend(I64, n_zero);
+        let odd = self.b.ins().band_imm_u(n, 1);
+        let twice = self.b.ins().ishl_imm_u(odd, 1);
+        let sign = self.b.ins().isub(one, twice);
+        let a_zero = self.b.ins().icmp_imm_s(IntCC::Equal, a, 0);
+        let a_one = self.b.ins().icmp_imm_s(IntCC::Equal, a, 1);
+        let r = self.b.ins().select(a_one, one, sign);
+        let r = self.b.ins().select(a_zero, n_zero, r);
+        self.b.ins().jump(done, &[r.into()]);
+        // The factors: `acc * a`, `k` times.
+        self.b.switch_to_block(head);
+        let (k, acc) = (self.b.block_params(head)[0], self.b.block_params(head)[1]);
+        let more = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, k, 0);
+        self.b.ins().brif(more, body, &[], done, &[acc.into()]);
+        self.b.switch_to_block(body);
+        let (v, of) = self.b.ins().smul_overflow(acc, a);
+        self.fault_if(of, FAULT_OVERFLOW, pc, &[]);
+        let k = self.b.ins().iadd_imm_s(k, -1);
+        self.b.ins().jump(head, &[k.into(), v.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
     }
 
     // ---- objects and lists ----
@@ -649,7 +826,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 return;
             }
             Kind::F32 => unreachable!("an `f32` is never a field or an element"),
-            Kind::Unit => return,
+            Kind::Unit | Kind::Lit(_) => return,
         };
         self.set(d, k, v);
     }
@@ -847,19 +1024,48 @@ impl<'a, 'b> Em<'a, 'b> {
             Conv::F32ToFloat => self.b.ins().fpromote(F64, x),
             Conv::FloatToF32 => self.b.ins().fdemote(F32, x),
             Conv::IntToFloat => self.b.ins().fcvt_from_sint(F64, x),
-            Conv::IntToNarrow(ty) => {
+            Conv::IntToF32 => self.b.ins().fcvt_from_sint(F32, x),
+            Conv::IntToInt(ty) => {
                 // `x` fits when `x - min` is an unsigned number up to `max - min`.
-                let (min, max) = match ty {
-                    IntTy::I32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
-                    _ => (0, i64::from(u8::MAX)),
-                };
+                let (min, max) = int_range(ty);
                 let shifted = self.b.ins().iadd_imm_s(x, min.wrapping_neg());
-                let span = self.b.ins().iconst(I64, max - min);
+                let span = self.b.ins().iconst(I64, max.wrapping_sub(min));
                 let bad = self.b.ins().icmp(IntCC::UnsignedGreaterThan, shifted, span);
                 self.fault_if(bad, FAULT_CONVERT, pc, &[]);
                 x
             }
+            Conv::FloatToInt(ty) => self.float_to_int(x, ty, pc),
+            Conv::F32ToInt(ty) => {
+                let wide = self.b.ins().fpromote(F64, x);
+                self.float_to_int(wide, ty, pc)
+            }
         }
+    }
+
+    /// `ty(x)` of a `float`: truncated toward zero, and the `CONVERT` fault for `nan` and for a
+    /// value outside the type. The interpreter's test is `trunc(x) >= min && trunc(x) < max + 1`,
+    /// both bounds exact in `f64`; without the `trunc` (a libcall on the SSE2 baseline) it is
+    /// `x > min - 1` for the types narrower than 64 bits (`min - 1` is exact there: an integer
+    /// above `x` has the same truncation as `min` or more) and `x >= min` for `int` (`-2^63 - 1`
+    /// is not an `f64`, and no `f64` lies between it and `-2^63`), and `x < max + 1` for all. A
+    /// `nan` is false in every compare, so it faults with the rest. The conversion that follows
+    /// is the saturating one: in range it is the truncation, and it never traps.
+    fn float_to_int(&mut self, x: Value, ty: IntTy, pc: usize) -> Value {
+        let min = ty.min() as f64;
+        let above = (ty.max() + 1) as f64;
+        let low = if ty == IntTy::I64 {
+            let k = self.b.ins().f64const(min);
+            self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, x, k)
+        } else {
+            let k = self.b.ins().f64const(min - 1.0);
+            self.b.ins().fcmp(FloatCC::GreaterThan, x, k)
+        };
+        let k = self.b.ins().f64const(above);
+        let high = self.b.ins().fcmp(FloatCC::LessThan, x, k);
+        let ok = self.b.ins().band(low, high);
+        let bad = self.b.ins().bxor_imm_s(ok, 1);
+        self.fault_if(bad, FAULT_CONVERT, pc, &[]);
+        self.b.ins().fcvt_to_sint_sat(I64, x)
     }
 
     // ---- the blocks ----
@@ -961,6 +1167,10 @@ impl<'a, 'b> Em<'a, 'b> {
             | Op::DropN { .. }
             | Op::LoadUnit { .. } => {}
             Op::Loop { off, .. } | Op::Jmp { off } => {
+                // A back edge pays one step of the budget.
+                if matches!(op, Op::Loop { .. }) {
+                    self.charge_back_edge(pc);
+                }
                 let t = self.block(jt(i64::from(off)));
                 self.b.ins().jump(t, &[]);
                 return Ok(true);
@@ -990,6 +1200,9 @@ impl<'a, 'b> Em<'a, 'b> {
                     let v = self.b.ins().iconst(I8, i64::from(*x));
                     self.set(d, &Kind::Bool, v);
                 }
+                // A message of a `panic` or an `assert`: no machine value (the fault block
+                // carries its index).
+                CoValue::Str(_) => {}
                 other => return Err(format!("a constant {other:?}")),
             },
             Op::Copy { d, s } | Op::Move { d, s } | Op::StoreLocal { l: d, s } => {
@@ -1112,6 +1325,11 @@ impl<'a, 'b> Em<'a, 'b> {
                 return Ok(true);
             }
             Op::JmpNotLtI { a, b, off } => {
+                // The budget of a counted `for` is its trip count, paid once as the loop is
+                // entered: before the vector plan takes over, so the vector loop and the scalar
+                // loop that finishes it are charged the same (and neither charges on its back
+                // edge).
+                let counted = self.budget && self.an.counted_for(pc).is_some();
                 // A counted loop of the vectorizer's idiom enters the scalar loop through the
                 // vector loop.
                 if let Some(plan) = self.vector_plan(pc) {
@@ -1122,12 +1340,26 @@ impl<'a, 'b> Em<'a, 'b> {
                     let pre = self.b.create_block();
                     self.b.ins().brif(c, pre, &[], t, &[]);
                     self.b.switch_to_block(pre);
+                    if counted {
+                        let n = self.trip_count(x, y, false);
+                        self.charge(n, pc);
+                    }
                     self.emit_vector(pc, st, &plan, f);
+                    return Ok(true);
+                }
+                if counted {
+                    let (x, y) = (self.get(st, a), self.get(st, b));
+                    self.counted_guard(pc, x, y, false, off);
                     return Ok(true);
                 }
                 jmp_not!(self.get(st, b), a, IntCC::SignedLessThan, off)
             }
             Op::JmpNotLeI { a, b, off } => {
+                if self.budget && self.an.counted_for(pc).is_some() {
+                    let (x, y) = (self.get(st, a), self.get(st, b));
+                    self.counted_guard(pc, x, y, true, off);
+                    return Ok(true);
+                }
                 jmp_not!(self.get(st, b), a, IntCC::SignedLessThanOrEqual, off)
             }
             Op::JmpNotEqI { a, b, off } => jmp_not!(self.get(st, b), a, IntCC::Equal, off),
@@ -1368,6 +1600,18 @@ impl<'a, 'b> Em<'a, 'b> {
                     let x = self.get(st, base);
                     let v = self.convert(call.how, x, pc);
                     self.set(d, &call.ret, v);
+                }
+                IntrinsicCall::Panic => {
+                    let at = self.message_index(pc)?;
+                    let blk = self.fault_block_aux(FAULT_PANIC, self.an.lines[pc], at);
+                    self.b.ins().jump(blk, &[]);
+                    return Ok(true);
+                }
+                IntrinsicCall::Assert => {
+                    let at = self.message_index(pc)?;
+                    let cond = self.get(st, base);
+                    let failed = self.b.ins().bxor_imm_s(cond, 1);
+                    self.fault_if_aux(failed, FAULT_ASSERT, pc, at);
                 }
             },
             Op::Coerce { d, s, .. } => {

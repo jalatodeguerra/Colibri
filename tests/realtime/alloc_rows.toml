@@ -549,6 +549,20 @@ fn row() {
 '''
 
 [[row]]
+id = "num_method_saturating_and_pow"
+form = "Intrinsic: NumMethod saturating_*, pow on ints"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 1
+    for i in 0..100 { a = a.saturating_mul(3).saturating_add(i).saturating_sub(2).min(1000000) + (i % 3).pow(2) }
+    G = a
+}
+'''
+
+[[row]]
 id = "num_method_float_clamp"
 form = "Intrinsic: NumMethod clamp on floats"
 status = "ok"
