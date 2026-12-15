@@ -63,10 +63,20 @@
 //! [`sync_handle_kind`] of the field's type (row 12). Thread-sanitizer hooks for these accesses
 //! are row 14.
 //!
+//! The hand-over of the object graph is [`crate::activate`] (row 12, part 1: the ownership walk,
+//! the private frozen copies, the guard words). It is outside this module and needs no Cranelift,
+//! so that the runner, which is built without the `aot` feature, can use it; its expectations are
+//! a function of the program ([`crate::activate::expectation`]) and the handle kinds come from
+//! [`crate::activate::handle_kind`], which [`sync_handle_kind`] and the kind analysis use too.
+//! `tests_activate` is its suite (it runs compiled code), and the embedding door is
+//! `colibri_runtime::Vm::activate` with the runtime's `aot` feature. The `const` table is filled
+//! by row 12's second part: until then `activate` takes the values to copy as an option.
+//!
 //! Not yet (M2 and later): `Dyn` calls, `defer`, `for x in list` holds, `f32` and the narrow
 //! integer types (and `u64`) as values of their own, `const` folding and the const table, string
 //! values (the messages of a `panic` and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
 
+pub use crate::activate;
 pub mod contract;
 mod emit;
 pub mod gate;
@@ -76,6 +86,9 @@ mod lower;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_activate;
 #[cfg(test)]
 mod tests_bench;
 #[cfg(test)]

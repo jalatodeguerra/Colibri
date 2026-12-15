@@ -173,6 +173,12 @@ impl ListBody {
         self.cap.get()
     }
 
+    /// Whether a reader or a writer is active on the body.
+    #[inline]
+    pub fn is_borrowed(&self) -> bool {
+        self.borrow.get() != 0
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.check_readable();

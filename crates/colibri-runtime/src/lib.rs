@@ -403,11 +403,14 @@ pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplErrorKind, ReplOutput, ReplValue};
 pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
+#[cfg(aot_tier)]
+pub use vm::{ActivateError, Activation, ActivationStats};
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Failed, HostModule, LoopWaker,
     MainLoop, MainLoopError, Module, Quiescence, RemoteLoop, SessionCheck, SessionError, Step,
     TestInfo, Vm, VmBuilder,
 };
+pub use vm::{QuiesceError, QuiesceReport};
 
 /// Initialises, now and on this thread, the process-wide state that the engine otherwise builds
 /// lazily on whichever thread first needs it:

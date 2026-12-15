@@ -172,6 +172,30 @@ pub(crate) fn new_engine(
 }
 
 impl RuntimeEngine for VmEngine {
+    fn quiesce(&mut self) -> Result<colibri_vm::QuiesceReport, colibri_vm::QuiesceError> {
+        self.machine.quiesce(&mut self.fiber)
+    }
+
+    #[cfg(aot_tier)]
+    fn activate(
+        &mut self,
+        program: &Program,
+        root: CoreValue,
+    ) -> Result<colibri_vm::activate::Activation, colibri_vm::activate::ActivateError> {
+        colibri_vm::activate::activate(
+            &mut self.machine,
+            &mut self.fiber,
+            program,
+            root,
+            Default::default(),
+        )
+    }
+
+    #[cfg(aot_tier)]
+    fn deactivate(&mut self, activation: colibri_vm::activate::Activation) {
+        activation.deactivate(&mut self.machine);
+    }
+
     fn set_compile_all(&mut self, on: bool) {
         self.machine.set_compile_all(on);
     }

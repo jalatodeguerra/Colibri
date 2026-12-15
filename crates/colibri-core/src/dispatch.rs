@@ -116,6 +116,15 @@ impl Tables {
         self.impls.get(id as usize)
     }
 
+    /// Whether a class has a user-written `Drop` hook, which `release` runs when one of its
+    /// objects dies. The activate-time walk refuses a private frozen copy of such an object
+    /// (real-time design 8.3): releasing the copy would run the hook a second time for what the
+    /// program sees as one value.
+    #[inline]
+    pub fn has_drop_hook(&self, class: TypeId) -> bool {
+        self.drop_hook(class).is_some()
+    }
+
     /// The user-written `Drop` hook of a class.
     #[inline]
     pub(crate) fn drop_hook(&self, class: TypeId) -> Option<FnId> {

@@ -1003,6 +1003,18 @@ host objects that are borrowed, and native-code activations. It reads counters a
 It cannot see a `Value`, `Handle` or `Ref` your own code keeps (they are `Rc`s into the `Vm`); a
 host that moves a `Vm` between threads keeps none.
 
+`Vm::quiesce()` drops what finished calls left in the main fiber's registers, so that nothing but
+the graph you keep refers to its objects. It is for the hand-over of an object graph to compiled
+real-time code: with the `aot` feature, `Vm::activate(root)` checks that everything `root` reaches
+is what compiled code expects (right types and tags, no outside references, nothing borrowed or
+being iterated), replaces the frozen `const` data it reaches by private copies (a frozen object
+of a class with a `Drop` hook is refused: its copy would run the hook a second time), and returns
+an `Activation`; `Vm::deactivate` takes the graph back and frees it on the main thread. An
+`Activation` dropped without `deactivate` leaks the graph on purpose, so that it is never freed on
+a thread that does not own it. Call `quiesce` after your own `Value`s of the graph are dropped, and
+`activate` between entries (during one, it refuses). `activate` refuses with the path of the first
+thing it does not accept (`root.voices[3].cb`).
+
 ### Output that costs nothing when nothing is printed
 
 Every entry from the host (`call`, `run_main`, a callback, a tick) ends by flushing the output

@@ -232,6 +232,23 @@ impl Guard {
         self.iterations.get() & FROZEN != 0
     }
 
+    /// The two words compiled code reads and writes: `iterations` (the frozen bit is its top
+    /// bit) and `places`. For the activate-time walk, which records them (real-time design 8.3).
+    #[doc(hidden)]
+    #[inline]
+    pub fn words(&self) -> (u32, u32) {
+        (self.iterations.get(), self.places.get())
+    }
+
+    /// Stores the two words back: the restore after a fault left a hold set (design 8.3). Not
+    /// a way to unfreeze anything: the caller passes what [`Guard::words`] gave it.
+    #[doc(hidden)]
+    #[inline]
+    pub fn restore_words(&self, (iterations, places): (u32, u32)) {
+        self.iterations.set(iterations);
+        self.places.set(places);
+    }
+
     #[cold]
     #[inline(never)]
     fn violation(&self) -> Result<(), Violation> {
@@ -522,6 +539,21 @@ impl ListObj {
     #[inline]
     pub fn guard(&self) -> &Guard {
         &self.guard
+    }
+
+    /// How many strong and weak references the list's guard has: 1 and 0 unless something
+    /// (an iteration token, a place) holds it. For the activate-time walk.
+    #[doc(hidden)]
+    #[inline]
+    pub fn guard_refs(&self) -> (usize, usize) {
+        (Rc::strong_count(&self.guard), Rc::weak_count(&self.guard))
+    }
+
+    /// Whether the element storage is borrowed (a `with` or `update` is running on it).
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_borrowed(&self) -> bool {
+        self.body.is_borrowed()
     }
 
     #[inline]
@@ -1101,6 +1133,20 @@ impl ClassObj {
     #[inline]
     pub fn ty(&self) -> TypeId {
         self.ty
+    }
+
+    /// How many fields the object has (0 once it is released).
+    #[inline]
+    pub fn field_count(&self) -> usize {
+        self.len.get() as usize
+    }
+
+    /// Whether the fields are borrowed (a reader or a writer is active). For the activate-time
+    /// walk, which refuses a graph that is in the middle of an access.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_borrowed(&self) -> bool {
+        self.borrow.get() != 0
     }
 
     /// Freezes the object: a write to one of its fields panics (a `Shared`'s copy).
