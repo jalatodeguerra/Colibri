@@ -9,7 +9,6 @@
 //! * Linux end to end: emit, link with the system linker, `dlopen`, find the entries through the
 //!   record, run them against the interpreter and the in-process module.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use cranelift_codegen::ir::types::{F64, I64};
@@ -31,21 +30,16 @@ use super::gate::{GateError, Policy, Violation, check_object, check_object_with}
 use super::tests::{Harness, line_in};
 use super::{EntrySpec, Error, Exports, ObjectSpec, Options, Target, contract_layout, emit_object};
 
-thread_local! {
-    /// How many objects `gate_every_target` made on this thread.
-    static GATED: Cell<usize> = const { Cell::new(0) };
-}
-
 const HASH: [u8; 32] = [0xA5; 32];
 
 /// Emits `roots` as an object for every target and requires that the gate passes (it is part of
-/// `emit_object`), with the options the program was compiled with.
+/// `emit_object`), with the options the program was compiled with. Gives the number of objects.
 pub(super) fn gate_every_target(
     program: &Program,
     sources: &SourceMap,
     roots: &[FnId],
     options: &Options,
-) {
+) -> usize {
     let entries: Vec<EntrySpec> = roots
         .iter()
         .enumerate()
@@ -66,8 +60,8 @@ pub(super) fn gate_every_target(
         if let Err(e) = emit_object(program, &spec, &|s| line_in(sources, s)) {
             panic!("the object for {}: {e}", target.triple());
         }
-        GATED.with(|g| g.set(g.get() + 1));
     }
+    Target::ALL.len()
 }
 
 fn emit(h: &Harness, target: Target, roots: &[&str], exports: Exports) -> super::Emitted {
@@ -88,9 +82,8 @@ fn emit(h: &Harness, target: Target, roots: &[&str], exports: Exports) -> super:
 
 #[test]
 fn every_program_the_differential_tests_compile_is_gated_for_every_target() {
-    let before = GATED.with(Cell::get);
-    let _h = Harness::new("fn one() -> int { return 1 }", &["one"]);
-    assert_eq!(GATED.with(Cell::get), before + Target::ALL.len());
+    let h = Harness::new("fn one() -> int { return 1 }", &["one"]);
+    assert_eq!(h.gated, Target::ALL.len());
 }
 
 // ---- the DSP shapes and the buffer loops ----

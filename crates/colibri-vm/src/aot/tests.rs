@@ -112,6 +112,8 @@ pub(super) struct Harness {
     /// from the array as the callee's parameter type and calls the function, so that a call of
     /// any shape needs no hand-written transmute.
     trampolines: HashMap<FnId, FuncId>,
+    /// How many objects the build of this harness emitted and gated (one per target).
+    pub(super) gated: usize,
 }
 
 /// The line of a span, 0 for a file the map does not have.
@@ -254,7 +256,7 @@ impl Harness {
         // Every program the tests compile is also emitted as an object for every target and
         // passes the gate (7.4.5): the whole corpus of the differential tests is the corpus of
         // the zero-undefined-symbol gate.
-        super::tests_obj::gate_every_target(&program, &sources, &ids, &setup.options);
+        let gated = super::tests_obj::gate_every_target(&program, &sources, &ids, &setup.options);
         let shim_of = |name: &str| -> Option<RtShim> {
             setup
                 .shims
@@ -274,6 +276,7 @@ impl Harness {
             table,
             made: Vec::new(),
             trampolines,
+            gated,
         })
     }
 
