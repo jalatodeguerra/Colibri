@@ -1,0 +1,4 @@
+fn main() {
+    let a = Atomic[int](0)
+    a.store(1.5) // error: expected `int`
+}

@@ -1,0 +1,525 @@
+//! The core `Value::Sync` handles: `Atomic[T]` and `ParamValues` (real-time design 8.4).
+//!
+//! A [`SyncHandle`] is what a script holds. It is an `Rc` object of the Vm's heap, **not** a
+//! `Value::Host`: it is not in the host heap, so the activate-time walk of design 8.3 may find
+//! it (leaf rule (c)) and compiled code reaches its payload through two loads, with no lookup.
+//! The state it names lives in an `Arc` that threads share: the Vm holds one end, the host (the
+//! future `clap` package) and the audio thread hold others.
+//!
+//! # The three objects
+//!
+//! ```text
+//! Value::Sync(Rc<SyncHandle>)      SyncHandle (repr(C))             payload (behind an Arc)
+//!                                   kind: u32     what the bits mean   AtomicCell  { bits }
+//!                                   pad: u32                           AtomicArray { len, cells, store }
+//!                                   payload: *const u8 ------------>   (Arc::as_ptr, never ArcInner)
+//!                                   owner: SyncOwner (the Arc itself; compiled code never reads it)
+//! ```
+//!
+//! * `payload` is `Arc::as_ptr` of the payload struct, cast to bytes: the address of the data,
+//!   never of the standard library's private `ArcInner`. Compiled code does `handle.payload`,
+//!   then an atomic access at a fixed offset of that: [`AtomicCell::BITS`] for a cell,
+//!   [`AtomicArray::LEN`] and [`AtomicArray::CELLS`] for an array. All of those offsets, the
+//!   sizes and the kinds are entries of the layout contract (`crate::layout`).
+//! * [`AtomicCell`] is one `AtomicU64`: the bits of a `bool` (0 or 1), an `int` (two's
+//!   complement) or a `float` (`f64::to_bits`, so a NaN payload and `-0.0` survive a store and a
+//!   load exactly). Which of the three it is belongs to the **handle** (`kind`), not to the
+//!   cell: the cell is the same for all of them, so a host may make a cell once and hand it out
+//!   as the `Atomic[float]` it means.
+//! * [`AtomicArray`] is the parameter table: `len` cells of `f64` bits. The cells are a block
+//!   that the payload owns (`store`); `len` and `cells` are plain fields next to it, the ones
+//!   compiled code reads. The `Arc` is the one shared allocation, `store` the block it owns
+//!   (two allocations in all, both made when the array is made, none ever afterwards).
+//!
+//! # Semantics (decided here, documented in the guide)
+//!
+//! * **Orderings are fixed and not exposed.** `load` is acquire, `store` release, `swap`,
+//!   `fetch_add` and `compare_exchange` acquire-release. `ParamValues.get` is an acquire load and
+//!   `set` a release store.
+//! * **Identity.** `==` and `is` hold when two handles name the same payload (the same `Arc`),
+//!   whichever handle objects they are, and `hash` follows. `clone()` shares the cell: it is a
+//!   handle, not a value (it is how a thread or the audio side gets the same atomic).
+//! * **Crossing threads.** A handle crosses to another isolate (`task.run`, a channel) as a
+//!   handle: the receiver gets a new `SyncHandle` over the same `Arc` ([`SyncCross`], the same
+//!   mechanism as `Shared`). That is safe because the payload is `Send + Sync` and every access
+//!   is atomic. `const` and `Shared` leave a handle as it is (there is nothing to freeze: the
+//!   state is never in the Vm's heap).
+//! * **`fetch_add` wraps** on overflow (`wrapping_add`), where the language's own `+` panics.
+//!   It is one hardware instruction that cannot look at the result first, a checked version
+//!   would be a compare-exchange loop (not wait-free, and a panic on the audio thread), and a
+//!   counter that another thread bumps must not stop the program at 2^63. The name of the
+//!   method is the documentation (`wrapping_add` is the language's wrapping form).
+//! * **`compare_exchange(expected, new)` returns `bool`**: whether the swap happened. The
+//!   old value would need a tuple (an allocation), and a retry loop reloads anyway.
+//! * **Bounds.** `ParamValues.get(id)` and `set(id, v)` panic when `id < 0` or `id >= len`, with
+//!   the message of an index out of range of a list.
+//!
+//! The out-event append of `ParamValues.set` (design 9.2) is the `clap` layer's job: nothing
+//! here knows about events. The place for it is [`SyncHandle::param_set`]: the layer wraps the
+//! handle it hands out (or watches the cells), and core needs no hook.
+
+use std::fmt;
+use std::mem::{offset_of, size_of};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::heap::OutOfBounds;
+use crate::portable::CrossesAsIs;
+use crate::value::Value;
+
+/// The kind of a handle whose cell holds a `bool` (`Atomic[bool]`): bits 0 and 1.
+pub const KIND_BOOL: u32 = 1;
+/// `Atomic[int]`: the two's complement bits.
+pub const KIND_INT: u32 = 2;
+/// `Atomic[float]`: `f64::to_bits`.
+pub const KIND_FLOAT: u32 = 3;
+/// `ParamValues`: an [`AtomicArray`] of `f64` bits.
+pub const KIND_PARAMS: u32 = 4;
+
+/// Every kind, in order (the layout contract names them).
+pub const KINDS: [u32; 4] = [KIND_BOOL, KIND_INT, KIND_FLOAT, KIND_PARAMS];
+
+/// The payload of an `Atomic[T]`: one atomic word.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct AtomicCell {
+    /// The bits of the value (see the module documentation).
+    pub bits: AtomicU64,
+}
+
+impl AtomicCell {
+    /// Offset of `bits`.
+    pub const BITS: usize = offset_of!(AtomicCell, bits);
+    /// Size of the payload.
+    pub const SIZE: usize = size_of::<AtomicCell>();
+
+    /// A cell holding `bits`.
+    pub fn new(bits: u64) -> Arc<AtomicCell> {
+        Arc::new(AtomicCell {
+            bits: AtomicU64::new(bits),
+        })
+    }
+}
+
+/// The payload of `ParamValues`: `len` atomic words of `f64` bits.
+///
+/// `len` and `cells` are private: the bounds check of `ParamValues.get` (and of compiled code)
+/// trusts them, and a host that holds the only `Arc` could otherwise change them through
+/// `Arc::get_mut` before it hands the array to a script.
+///
+/// ```compile_fail
+/// let mut a = colibri_core::sync::AtomicArray::new(1);
+/// std::sync::Arc::get_mut(&mut a).unwrap().len = 1000;
+/// ```
+///
+/// ```compile_fail
+/// let mut a = colibri_core::sync::AtomicArray::new(1);
+/// std::sync::Arc::get_mut(&mut a).unwrap().cells = std::ptr::null();
+/// ```
+#[repr(C)]
+pub struct AtomicArray {
+    /// The number of cells.
+    len: u64,
+    /// The first cell: the start of `store`'s block (the block never moves or grows).
+    cells: *const AtomicU64,
+    /// The block that `cells` points into, owned by the payload and freed with it.
+    store: Vec<AtomicU64>,
+}
+
+// SAFETY: `cells` points into the heap block of `store`, which the payload owns, never resizes
+// and never moves while it lives; every access through it is an atomic one. The payload is
+// therefore as shareable between threads as the `Vec<AtomicU64>` it wraps, which is `Send` and
+// `Sync`.
+unsafe impl Send for AtomicArray {}
+// SAFETY: as for `Send`: only atomic accesses reach the cells, and `len` and `cells` are never
+// written after construction (they are private, and nothing in this module writes them).
+unsafe impl Sync for AtomicArray {}
+
+impl fmt::Debug for AtomicArray {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AtomicArray(len {})", self.len)
+    }
+}
+
+impl AtomicArray {
+    /// Offset of `len` (a `u64`).
+    pub const LEN: usize = offset_of!(AtomicArray, len);
+    /// Offset of `cells` (a pointer).
+    pub const CELLS: usize = offset_of!(AtomicArray, cells);
+
+    /// An array of `len` cells, every one holding `0.0`.
+    pub fn new(len: usize) -> Arc<AtomicArray> {
+        Self::from_values(&vec![0.0; len])
+    }
+
+    /// An array with these values.
+    pub fn from_values(values: &[f64]) -> Arc<AtomicArray> {
+        let store: Vec<AtomicU64> = values.iter().map(|v| AtomicU64::new(v.to_bits())).collect();
+        Arc::new(AtomicArray {
+            len: store.len() as u64,
+            cells: store.as_ptr(),
+            store,
+        })
+    }
+
+    /// The number of cells.
+    pub fn len(&self) -> usize {
+        self.store.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.store.is_empty()
+    }
+
+    /// Cell `i` as a float, or `None` past the end (an acquire load).
+    pub fn get(&self, i: usize) -> Option<f64> {
+        self.store
+            .get(i)
+            .map(|c| f64::from_bits(c.load(Ordering::Acquire)))
+    }
+
+    /// Sets cell `i` (a release store); `false` past the end.
+    pub fn set(&self, i: usize, v: f64) -> bool {
+        self.store
+            .get(i)
+            .map(|c| c.store(v.to_bits(), Ordering::Release))
+            .is_some()
+    }
+}
+
+/// What keeps the payload of a handle alive: the `Arc` itself.
+#[derive(Clone, Debug)]
+pub enum SyncOwner {
+    Cell(Arc<AtomicCell>),
+    Array(Arc<AtomicArray>),
+}
+
+impl SyncOwner {
+    fn payload(&self) -> *const u8 {
+        match self {
+            SyncOwner::Cell(a) => Arc::as_ptr(a).cast(),
+            SyncOwner::Array(a) => Arc::as_ptr(a).cast(),
+        }
+    }
+
+    /// Whether `kind` is a kind this owner can have.
+    fn fits(&self, kind: u32) -> bool {
+        match self {
+            SyncOwner::Cell(_) => matches!(kind, KIND_BOOL | KIND_INT | KIND_FLOAT),
+            SyncOwner::Array(_) => kind == KIND_PARAMS,
+        }
+    }
+}
+
+/// Why an operation of a handle did not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncError {
+    /// A parameter id outside the table.
+    Bounds(OutOfBounds),
+    /// A value of another type, or an operation this kind does not have (the checker rules both
+    /// out, so this is an internal error).
+    IllTyped,
+}
+
+/// The object a `Value::Sync` holds. `repr(C)`: compiled code reads `kind` and `payload` by
+/// offset ([`SyncHandle::KIND`], [`SyncHandle::PAYLOAD`]) and nothing else.
+#[repr(C)]
+pub struct SyncHandle {
+    /// Which handle this is (`KIND_*`): how the bits of the cell are read.
+    kind: u32,
+    /// Zero. It keeps `payload` aligned and the layout the contract's.
+    pad: u32,
+    /// `Arc::as_ptr` of the payload (an [`AtomicCell`] or an [`AtomicArray`]), valid as long as
+    /// `owner` is alive, which is as long as this object is.
+    payload: *const u8,
+    /// Keeps the payload alive. Never read by compiled code.
+    owner: SyncOwner,
+}
+
+impl fmt::Debug for SyncHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
+impl SyncHandle {
+    /// Offset of `kind` (a `u32`).
+    pub const KIND: usize = offset_of!(SyncHandle, kind);
+    /// Offset of `payload` (a pointer).
+    pub const PAYLOAD: usize = offset_of!(SyncHandle, payload);
+
+    /// A handle of this kind over this owner, or `None` when the kind does not fit the payload
+    /// (an `Atomic[int]` over an array).
+    pub fn new(kind: u32, owner: SyncOwner) -> Option<Rc<SyncHandle>> {
+        if !owner.fits(kind) {
+            return None;
+        }
+        Some(Rc::new(SyncHandle {
+            kind,
+            pad: 0,
+            payload: owner.payload(),
+            owner,
+        }))
+    }
+
+    /// An `Atomic[T]` of this kind (`KIND_BOOL`, `KIND_INT` or `KIND_FLOAT`) over a shared cell.
+    pub fn atomic(kind: u32, cell: Arc<AtomicCell>) -> Option<Rc<SyncHandle>> {
+        Self::new(kind, SyncOwner::Cell(cell))
+    }
+
+    /// A `ParamValues` over a shared array.
+    pub fn params(array: Arc<AtomicArray>) -> Rc<SyncHandle> {
+        Self::new(KIND_PARAMS, SyncOwner::Array(array)).expect("a parameter table fits its kind")
+    }
+
+    /// A new `Atomic[bool]`, `Atomic[int]` or `Atomic[float]` holding `v`; `None` when `v` is not
+    /// of the kind's type.
+    pub fn atomic_with(kind: u32, v: &Value) -> Option<Rc<SyncHandle>> {
+        let bits = to_bits(kind, v)?;
+        Self::atomic(kind, AtomicCell::new(bits))
+    }
+
+    #[inline]
+    pub fn kind(&self) -> u32 {
+        self.kind
+    }
+
+    /// The payload's address: what identity, hashing and the layout compare.
+    #[inline]
+    pub fn payload_addr(&self) -> usize {
+        self.payload as usize
+    }
+
+    /// What keeps the payload alive (to hand the `Arc` back to the host).
+    pub fn owner(&self) -> &SyncOwner {
+        &self.owner
+    }
+
+    /// The `Arc` of the cell of an `Atomic[T]`.
+    pub fn cell_arc(&self) -> Option<Arc<AtomicCell>> {
+        match &self.owner {
+            SyncOwner::Cell(a) => Some(Arc::clone(a)),
+            SyncOwner::Array(_) => None,
+        }
+    }
+
+    /// The `Arc` of the table of a `ParamValues`.
+    pub fn array_arc(&self) -> Option<Arc<AtomicArray>> {
+        match &self.owner {
+            SyncOwner::Array(a) => Some(Arc::clone(a)),
+            SyncOwner::Cell(_) => None,
+        }
+    }
+
+    /// The word of an `Atomic[T]`, read through `payload` like compiled code does.
+    #[inline]
+    fn word(&self) -> Result<&AtomicU64, SyncError> {
+        if self.kind == KIND_PARAMS {
+            return Err(SyncError::IllTyped);
+        }
+        // SAFETY: a handle of an `Atomic` kind has a cell for an owner (`new` checked `fits`),
+        // so `payload` is `Arc::as_ptr` of a live `AtomicCell`, aligned and initialised, kept
+        // alive by the owner for as long as `self` lives; the reference borrows `self`, so it
+        // cannot outlive the `Arc` it points into.
+        Ok(unsafe { &(*self.payload.cast::<AtomicCell>()).bits })
+    }
+
+    /// Cell `i` of a `ParamValues`, read through `payload`, `len` and `cells` like compiled code
+    /// does.
+    #[inline]
+    fn param(&self, i: i64) -> Result<&AtomicU64, SyncError> {
+        if self.kind != KIND_PARAMS {
+            return Err(SyncError::IllTyped);
+        }
+        // SAFETY: a `ParamValues` handle has an array for an owner (`new` checked `fits`), so
+        // `payload` is `Arc::as_ptr` of a live `AtomicArray` that the owner keeps alive for as
+        // long as `self` lives.
+        let arr = unsafe { &*self.payload.cast::<AtomicArray>() };
+        match u64::try_from(i) {
+            // SAFETY: `cells` points at `len` initialised `AtomicU64` of the array's own block,
+            // and `u < len`; the reference borrows `self`, which keeps the array alive.
+            Ok(u) if u < arr.len => Ok(unsafe { &*arr.cells.add(u as usize) }),
+            _ => Err(SyncError::Bounds(OutOfBounds {
+                index: i,
+                len: arr.len as usize,
+            })),
+        }
+    }
+
+    /// `a.load()`: an acquire load.
+    #[inline]
+    pub fn load(&self) -> Result<Value, SyncError> {
+        let bits = self.word()?.load(Ordering::Acquire);
+        from_bits(self.kind, bits).ok_or(SyncError::IllTyped)
+    }
+
+    /// `a.store(v)`: a release store.
+    #[inline]
+    pub fn store(&self, v: &Value) -> Result<(), SyncError> {
+        let bits = to_bits(self.kind, v).ok_or(SyncError::IllTyped)?;
+        self.word()?.store(bits, Ordering::Release);
+        Ok(())
+    }
+
+    /// `a.swap(v)`: stores `v` and returns what was there (acquire-release).
+    #[inline]
+    pub fn swap(&self, v: &Value) -> Result<Value, SyncError> {
+        let bits = to_bits(self.kind, v).ok_or(SyncError::IllTyped)?;
+        let old = self.word()?.swap(bits, Ordering::AcqRel);
+        from_bits(self.kind, old).ok_or(SyncError::IllTyped)
+    }
+
+    /// `a.fetch_add(d)` of an `Atomic[int]`: adds `d` (wrapping) and returns what was there.
+    #[inline]
+    pub fn fetch_add(&self, d: i64) -> Result<i64, SyncError> {
+        if self.kind != KIND_INT {
+            return Err(SyncError::IllTyped);
+        }
+        Ok(self.word()?.fetch_add(d as u64, Ordering::AcqRel) as i64)
+    }
+
+    /// `a.compare_exchange(expected, new)` of an `Atomic[int]` or `Atomic[bool]`: whether the
+    /// cell held `expected` and now holds `new`.
+    ///
+    /// An `int` is compared bit for bit. A `bool` is compared as `load` reads it: a cell that a
+    /// host filled with bits other than 0 and 1 holds `true` (see [`from_bits`]), and
+    /// `compare_exchange(true, v)` swaps it. A strong exchange of the canonical bits would fail
+    /// on such a cell for ever while `load` says `true` (a retry loop would spin), so a failure
+    /// that saw another `true` retries with the bits it saw. It retries only while the cell holds
+    /// a `true` that is not 1 and changes between two attempts; a cell that holds 0 or 1, the
+    /// only bits a script or [`to_bits`] writes, takes one attempt.
+    #[inline]
+    pub fn compare_exchange(&self, expected: &Value, new: &Value) -> Result<bool, SyncError> {
+        if self.kind == KIND_FLOAT {
+            return Err(SyncError::IllTyped);
+        }
+        let e = to_bits(self.kind, expected).ok_or(SyncError::IllTyped)?;
+        let n = to_bits(self.kind, new).ok_or(SyncError::IllTyped)?;
+        let word = self.word()?;
+        let mut current = e;
+        loop {
+            match word.compare_exchange(current, n, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(true),
+                // Another `true` (only a `bool` can see one: `e` is 1 and `seen` nonzero).
+                Err(seen) if self.kind == KIND_BOOL && e != 0 && seen != 0 => current = seen,
+                Err(_) => return Ok(false),
+            }
+        }
+    }
+
+    /// `p.get(id)`: parameter `id` (an acquire load).
+    #[inline]
+    pub fn param_get(&self, id: i64) -> Result<f64, SyncError> {
+        Ok(f64::from_bits(self.param(id)?.load(Ordering::Acquire)))
+    }
+
+    /// `p.set(id, v)`: a release store. (The `clap` layer's out event is not appended here.)
+    #[inline]
+    pub fn param_set(&self, id: i64, v: f64) -> Result<(), SyncError> {
+        self.param(id)?.store(v.to_bits(), Ordering::Release);
+        Ok(())
+    }
+
+    /// `p.len()`.
+    #[inline]
+    pub fn param_len(&self) -> Result<usize, SyncError> {
+        match &self.owner {
+            SyncOwner::Array(a) => Ok(a.len()),
+            SyncOwner::Cell(_) => Err(SyncError::IllTyped),
+        }
+    }
+
+    /// What `show` prints: `Atomic[int](5)`, or `ParamValues(len 4)`.
+    pub fn describe(&self) -> String {
+        match self.kind {
+            KIND_PARAMS => format!("ParamValues(len {})", self.param_len().unwrap_or(0)),
+            k => {
+                let (name, shown) = match (k, self.load()) {
+                    (KIND_BOOL, Ok(Value::Bool(b))) => ("bool", b.to_string()),
+                    (KIND_INT, Ok(Value::Int(i))) => ("int", i.to_string()),
+                    (KIND_FLOAT, Ok(Value::Float(x))) => ("float", crate::show::show_float(x)),
+                    _ => ("?", "?".to_string()),
+                };
+                format!("Atomic[{name}]({shown})")
+            }
+        }
+    }
+
+    /// Whether two handles name the same payload.
+    #[inline]
+    pub fn same_payload(&self, other: &SyncHandle) -> bool {
+        self.payload == other.payload
+    }
+}
+
+/// The bits a value of the kind's type is stored as.
+#[inline]
+pub fn to_bits(kind: u32, v: &Value) -> Option<u64> {
+    match (kind, v) {
+        (KIND_BOOL, Value::Bool(b)) => Some(u64::from(*b)),
+        (KIND_INT, Value::Int(i)) => Some(*i as u64),
+        (KIND_FLOAT, Value::Float(x)) => Some(x.to_bits()),
+        _ => None,
+    }
+}
+
+/// The value that `bits` are, for the kind (a cell that a host filled with anything but 0 and 1
+/// reads as `true` for a `bool`).
+#[inline]
+pub fn from_bits(kind: u32, bits: u64) -> Option<Value> {
+    match kind {
+        KIND_BOOL => Some(Value::Bool(bits != 0)),
+        KIND_INT => Some(Value::Int(bits as i64)),
+        KIND_FLOAT => Some(Value::Float(f64::from_bits(bits))),
+        _ => None,
+    }
+}
+
+/// A handle as it crosses to another isolate: the `Arc` of the payload, so the receiver's new
+/// handle names the same state.
+#[derive(Debug)]
+pub struct SyncCross {
+    kind: u32,
+    owner: SyncOwner,
+}
+
+impl SyncCross {
+    pub fn of(h: &SyncHandle) -> SyncCross {
+        SyncCross {
+            kind: h.kind,
+            owner: h.owner.clone(),
+        }
+    }
+}
+
+impl CrossesAsIs for SyncCross {
+    fn materialise(&self, _: &mut crate::Core) -> Value {
+        match SyncHandle::new(self.kind, self.owner.clone()) {
+            Some(h) => Value::Sync(h),
+            None => Value::Unit,
+        }
+    }
+
+    /// The payload's address plus the kind: two handles of one kind over one payload are one
+    /// handle, but a host may hand out one cell as an `Atomic[int]` and as an `Atomic[bool]`,
+    /// and those must stay two handles of their own kinds (merged, the receiver would get an
+    /// `Atomic[int]` where its type says `Atomic[bool]`). Payloads are at least
+    /// `PAYLOAD_ALIGN` apart and every kind is below it, so no sum is another payload's.
+    fn address(&self) -> usize {
+        self.owner.payload() as usize + self.kind as usize
+    }
+}
+
+/// The least alignment (and so the least distance between two live payloads) of a payload.
+const PAYLOAD_ALIGN: usize = 8;
+const _: () = {
+    assert!(std::mem::align_of::<AtomicCell>() >= PAYLOAD_ALIGN);
+    assert!(std::mem::align_of::<AtomicArray>() >= PAYLOAD_ALIGN);
+    assert!(std::mem::size_of::<AtomicCell>() >= PAYLOAD_ALIGN);
+    assert!(std::mem::size_of::<AtomicArray>() >= PAYLOAD_ALIGN);
+    assert!((KIND_PARAMS as usize) < PAYLOAD_ALIGN);
+};
+
+#[cfg(test)]
+mod tests;

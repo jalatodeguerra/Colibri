@@ -1,0 +1,32 @@
+// `compare_exchange(expected, new)` says whether it swapped; the cell changes only then.
+fn main() {
+    let n = Atomic[int](3)
+    print(n.compare_exchange(4, 9))
+    print(n.load())
+    print(n.compare_exchange(3, 9))
+    print(n.load())
+    let b = Atomic[bool](false)
+    print(b.compare_exchange(true, false))
+    print(b.compare_exchange(false, true))
+    print(b.load())
+    // a retry loop reloads, as the old value is not returned
+    let c = Atomic[int](0)
+    let mut tries = 0
+    while true {
+        let cur = c.load()
+        tries += 1
+        if c.compare_exchange(cur, cur + 10) { break }
+    }
+    print(c.load())
+    print(tries)
+}
+
+// expect: false
+// expect: 3
+// expect: true
+// expect: 9
+// expect: false
+// expect: true
+// expect: true
+// expect: 10
+// expect: 1

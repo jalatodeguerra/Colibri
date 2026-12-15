@@ -1,0 +1,7 @@
+fn main() {
+    let n = -4
+    let p = ParamValues(n)
+    print(p.len())
+}
+
+// panic: `ParamValues` needs a length that is not negative, found -4

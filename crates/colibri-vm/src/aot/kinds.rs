@@ -112,6 +112,15 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
                     .to_string(),
             );
         }
+        // A `Value::Sync` handle, not a class object: `ParamValues` has no type arguments and
+        // would otherwise pass as `Kind::Obj`, a `ClassObj` that it is not.
+        Ty::Adt(colibri_check::types::ATOMIC_TYPE | colibri_check::types::PARAM_VALUES_TYPE, _) => {
+            return Err(format!(
+                "`{}` has no compiled form yet: the `Atomic` and `ParamValues` handles are \
+                 lowered in part 2 of row 7c",
+                ty.render(&p.types)
+            ));
+        }
         Ty::Adt(id, args) if args.is_empty() => match &p.types[id.0 as usize].kind {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
             TypeDefKind::HostClass => {

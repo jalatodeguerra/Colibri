@@ -1,0 +1,21 @@
+// `fetch_add` returns the old value and wraps around, where `+` panics: it is one atomic step.
+fn main() {
+    let n = Atomic[int](10)
+    print(n.fetch_add(5))
+    print(n.fetch_add(-20))
+    print(n.load())
+    let top = Atomic[int](9223372036854775807)
+    print(top.fetch_add(1))
+    print(top.load())
+    let bottom = Atomic[int](-9223372036854775807 - 1)
+    print(bottom.fetch_add(-1))
+    print(bottom.load())
+}
+
+// expect: 10
+// expect: 15
+// expect: -5
+// expect: 9223372036854775807
+// expect: -9223372036854775808
+// expect: -9223372036854775808
+// expect: 9223372036854775807

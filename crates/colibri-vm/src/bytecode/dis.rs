@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use colibri_core::value::Value;
 
-use super::{BufKind, Chunk, Op, Reg, Site};
+use super::{BufKind, Chunk, Op, Reg, Site, SyncKind};
 
 impl Chunk {
     /// The instructions, one per line (`pc  op`), for tests and debugging.
@@ -196,6 +196,15 @@ impl Chunk {
                 BufKind::BufGet | BufKind::BufGetW => format!("{kind:?} r{x} r{b}[r{i}]"),
                 BufKind::BufSet | BufKind::BufSetN => format!("{kind:?} r{b}[r{i}] r{x}"),
                 BufKind::BufLen => format!("BufLen r{x} r{b}"),
+            },
+            Op::Sync { kind, x, h, a } => match kind {
+                SyncKind::Load | SyncKind::ParamLen => format!("{kind:?} r{x} r{h}"),
+                SyncKind::Store => format!("Store r{h} r{a}"),
+                SyncKind::ParamSet => format!("ParamSet r{h} r{a} r{}", a + 1),
+                SyncKind::CompareExchange => format!("CompareExchange r{x} r{h} r{a} r{}", a + 1),
+                SyncKind::Swap | SyncKind::FetchAdd | SyncKind::ParamGet => {
+                    format!("{kind:?} r{x} r{h} r{a}")
+                }
             },
             Op::Math { f, d, a, b } => {
                 if f.arity() == 2 {

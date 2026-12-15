@@ -54,6 +54,8 @@ pub mod shared;
 pub(crate) mod show;
 pub(crate) mod state;
 pub(crate) mod strfn;
+pub mod sync;
+pub(crate) mod syncfn;
 pub mod taskrun;
 pub(crate) mod termtext;
 pub mod value;
@@ -82,6 +84,7 @@ pub mod prelude {
     pub use crate::release::Release;
     pub use crate::results::ResultOps;
     pub use crate::strfn::StrOps;
+    pub use crate::syncfn::SyncOps;
 }
 
 /// The current position on the native stack (it only has to be comparable with another one).

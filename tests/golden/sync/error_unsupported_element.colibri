@@ -1,0 +1,4 @@
+fn main() {
+    let a = Atomic[str]("x") // error: an `Atomic` cannot hold `str`: it holds a `bool`, an `int` or a `float`
+    print(a.load())
+}

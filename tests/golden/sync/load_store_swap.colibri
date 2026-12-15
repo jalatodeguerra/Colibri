@@ -1,0 +1,37 @@
+fn main() {
+    let f = Atomic[float](0.5)
+    print(f.load())
+    f.store(-1.25)
+    print(f.load())
+    print(f.swap(3.0))
+    print(f.load())
+    let n = Atomic[int](7)
+    n.store(-9)
+    print(n.swap(100))
+    print(n.load())
+    let b = Atomic[bool](false)
+    print(b.load())
+    b.store(true)
+    print(b.swap(false))
+    print(b.load())
+    // a literal takes the type of the cell
+    let g = Atomic[float](2)
+    print(g.load())
+    print(f)
+    print(n)
+    print(b)
+}
+
+// expect: 0.5
+// expect: -1.25
+// expect: -1.25
+// expect: 3.0
+// expect: -9
+// expect: 100
+// expect: false
+// expect: true
+// expect: false
+// expect: 2.0
+// expect: Atomic[float](3.0)
+// expect: Atomic[int](100)
+// expect: Atomic[bool](false)

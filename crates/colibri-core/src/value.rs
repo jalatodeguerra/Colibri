@@ -91,6 +91,9 @@ pub enum Value {
     /// A `Buffer[T]`: numeric elements in one block of memory (reference type, real-time design
     /// §3).
     Buf(Rc<BufObj>),
+    /// An `Atomic[T]` or a `ParamValues`: a handle on state that threads share (real-time
+    /// design 8.4, `crate::sync`). Equal when it names the same payload.
+    Sync(Rc<crate::sync::SyncHandle>),
 }
 
 // A value is a tag and at most 16 bytes of payload (`Str(Rc<str>)` is a fat pointer, `Fn(FnId, Rc<str>)`
@@ -168,6 +171,7 @@ pub mod layout {
     pub const TAG_RANGE: u8 = 25;
     pub const TAG_ITER: u8 = 26;
     pub const TAG_BUF: u8 = 27;
+    pub const TAG_SYNC: u8 = 28;
     /// The first tag of a variant that is not a plain scalar.
     pub const FIRST_BOXED: u8 = TAG_STR;
 
@@ -203,6 +207,7 @@ pub mod layout {
             Value::Range(_) => TAG_RANGE,
             Value::Iter(_) => TAG_ITER,
             Value::Buf(_) => TAG_BUF,
+            Value::Sync(_) => TAG_SYNC,
         }
     }
 
@@ -471,6 +476,7 @@ impl PartialEq for Value {
             (Value::Range(a), Value::Range(b)) => a == b,
             (Value::Iter(a), Value::Iter(b)) => Rc::ptr_eq(a, b),
             (Value::Buf(a), Value::Buf(b)) => Rc::ptr_eq(a, b),
+            (Value::Sync(a), Value::Sync(b)) => a.same_payload(b),
             _ => false,
         }
     }
@@ -960,6 +966,12 @@ mod tests {
                 "Buf",
                 Value::Buf(BufObj::zeroed(crate::buf::ElemKind::F32, 2).unwrap()),
             ),
+            (
+                "Sync",
+                Value::Sync(crate::sync::SyncHandle::params(
+                    crate::sync::AtomicArray::new(1),
+                )),
+            ),
         ]
     }
 
@@ -970,7 +982,7 @@ mod tests {
     #[test]
     fn every_variant_has_its_declared_tag() {
         let all = every_variant();
-        assert_eq!(all.len(), usize::from(layout::TAG_BUF) + 1);
+        assert_eq!(all.len(), usize::from(layout::TAG_SYNC) + 1);
         for (i, (name, v)) in all.iter().enumerate() {
             assert_eq!(layout::tag_byte(v), layout::declared_tag(v), "{name}");
             assert_eq!(

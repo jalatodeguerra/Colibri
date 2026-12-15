@@ -1,0 +1,13 @@
+fn main() {
+    let a = Atomic[int](1)
+    let b = Atomic[int](1)
+    let m: Map[Atomic[int], str] = {:}
+    m[a] = "first"
+    print(m[a.clone()])
+    print(m.get(b).is_some())
+    print(m.len())
+}
+
+// expect: first
+// expect: false
+// expect: 1

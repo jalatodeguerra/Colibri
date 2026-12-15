@@ -1,0 +1,17 @@
+// A handle crosses to a thread task as a handle: the task and the caller share the cell.
+fn main() {
+    let a = Atomic[int](0)
+    let p = ParamValues(2)
+    let t = task.run(fn() {
+        a.store(41)
+        p.set(1, 0.5)
+        return a.fetch_add(1)
+    })
+    print(t.join())
+    print(a.load())
+    print(p.get(1))
+}
+
+// expect: ok(41)
+// expect: 42
+// expect: 0.5

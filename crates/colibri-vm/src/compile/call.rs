@@ -11,7 +11,8 @@ use colibri_syntax::Span;
 use super::expr::writes_locals;
 use super::{FnCompiler, Item, Kind};
 use crate::bytecode::{
-    AnchorKind, BufKind, ChanKind, GoSite, IfaceSite, JoinKind, Op, PauseKind, PlaceSite, Reg, Site,
+    AnchorKind, BufKind, ChanKind, GoSite, IfaceSite, JoinKind, Op, PauseKind, PlaceSite, Reg,
+    Site, SyncKind,
 };
 
 /// Registers `base..` that a call's callee sees as its first locals.
@@ -544,6 +545,63 @@ impl FnCompiler<'_> {
         }
     }
 
+    /// `Op::Sync` for a method of an `Atomic[T]` or a `ParamValues`.
+    fn sync_op(&mut self, b: Builtin, args: &[&Expr], e: &Expr, dst: Option<Reg>) {
+        let span = e.span;
+        let kind = match b {
+            Builtin::AtomicLoad => SyncKind::Load,
+            Builtin::AtomicStore => SyncKind::Store,
+            Builtin::AtomicSwap => SyncKind::Swap,
+            Builtin::AtomicFetchAdd => SyncKind::FetchAdd,
+            Builtin::AtomicCompareExchange => SyncKind::CompareExchange,
+            Builtin::ParamsGet => SyncKind::ParamGet,
+            Builtin::ParamsSet => SyncKind::ParamSet,
+            _ => SyncKind::ParamLen,
+        };
+        // A store and a `set` give no value: the result register is the handle's, which the
+        // instruction leaves alone.
+        let gives = !matches!(kind, SyncKind::Store | SyncKind::ParamSet);
+        let d = match dst {
+            Some(d) => d,
+            None if gives => self.alloc_for(&e.ty),
+            None => 0,
+        };
+        let later = args[1..].iter().any(|a| writes_locals(a));
+        let h = self.anchor_operand(args[0], later);
+        let x = if gives { d } else { h };
+        match &args[1..] {
+            [] => {
+                self.emit(Op::Sync { kind, x, h, a: h }, span);
+            }
+            [arg] => {
+                let a = self.operand(arg, false);
+                self.emit(Op::Sync { kind, x, h, a }, span);
+                self.free(a, span);
+            }
+            two => {
+                let w = self.eval_window(0, two, false);
+                self.emit(
+                    Op::Sync {
+                        kind,
+                        x,
+                        h,
+                        a: w.base,
+                    },
+                    span,
+                );
+                self.free_window(w, span);
+            }
+        }
+        self.free(h, span);
+        if gives {
+            if dst.is_none() {
+                self.free(d, span);
+            }
+        } else if let Some(d) = dst {
+            self.emit(Op::LoadUnit { d }, span);
+        }
+    }
+
     /// A built-in of `str`, `List`, `Map`, `Set`, `Option`, `Result`...: the hottest are
     /// instructions of their own, the rest go through core's `builtin`.
     fn builtin(&mut self, b: Builtin, args: &[&Expr], e: &Expr, dst: Option<Reg>) {
@@ -601,6 +659,21 @@ impl FnCompiler<'_> {
                 if dst.is_none() {
                     self.free(d, span);
                 }
+            }
+            // The methods of an `Atomic[T]` and a `ParamValues`: one instruction (`Op::Sync`)
+            // that reads the handle's payload pointer, with no site and no argument window
+            // (but for the two instructions with two arguments, which sit side by side).
+            Builtin::AtomicLoad
+            | Builtin::AtomicStore
+            | Builtin::AtomicSwap
+            | Builtin::AtomicFetchAdd
+            | Builtin::AtomicCompareExchange
+            | Builtin::ParamsGet
+            | Builtin::ParamsSet
+            | Builtin::ParamsLen
+                if args.len() == sync_arity(b) + 1 =>
+            {
+                self.sync_op(b, args, e, dst)
             }
             Builtin::StrStartsWith if args.len() == 2 => {
                 let d = match dst {
@@ -988,5 +1061,14 @@ fn clone_operand(e: &Expr) -> Option<&Expr> {
     match call.args.as_slice() {
         [Arg::Value(inner)] => Some(inner),
         _ => None,
+    }
+}
+
+/// The number of arguments after the receiver of an `Atomic` or `ParamValues` method.
+fn sync_arity(b: Builtin) -> usize {
+    match b {
+        Builtin::AtomicLoad | Builtin::ParamsLen => 0,
+        Builtin::AtomicCompareExchange | Builtin::ParamsSet => 2,
+        _ => 1,
     }
 }

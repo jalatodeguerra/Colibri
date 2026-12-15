@@ -20,9 +20,9 @@ use crate::optres::{
 };
 use crate::suggest;
 use crate::types::{
-    BUFFER_TYPE, BYTES_BUILDER_TYPE, CHANNEL_TYPE, COGROUP_TYPE, COROUTINE_TYPE, ERROR_TYPE, ITER,
-    IntTy, MUTEX_TYPE, RESULT_TYPE, SHARED_TYPE, SIGNAL_TYPE, SLICE_MUT_TYPE, SLICE_TYPE,
-    STR_BUILDER_TYPE, TASK_TYPE, Ty,
+    ATOMIC_TYPE, BUFFER_TYPE, BYTES_BUILDER_TYPE, CHANNEL_TYPE, COGROUP_TYPE, COROUTINE_TYPE,
+    ERROR_TYPE, ITER, IntTy, MUTEX_TYPE, PARAM_VALUES_TYPE, RESULT_TYPE, SHARED_TYPE, SIGNAL_TYPE,
+    SLICE_MUT_TYPE, SLICE_TYPE, STR_BUILDER_TYPE, TASK_TYPE, Ty,
 };
 
 /// What a method needs of the element type beyond its signature.
@@ -663,6 +663,58 @@ fn buffer_sig(t: &Ty, name: &str) -> Option<Sig> {
     })
 }
 
+/// The methods of an `Atomic[bool]`, `Atomic[int]` and `Atomic[float]`: `fetch_add` is the integer's,
+/// `compare_exchange` the integer's and the bool's.
+const ATOMIC_METHODS_BOOL: &[&str] = &["load", "store", "swap", "compare_exchange"];
+const ATOMIC_METHODS_INT: &[&str] = &["load", "store", "swap", "fetch_add", "compare_exchange"];
+const ATOMIC_METHODS_FLOAT: &[&str] = &["load", "store", "swap"];
+
+fn atomic_methods(t: &Ty) -> &'static [&'static str] {
+    match t {
+        Ty::Bool => ATOMIC_METHODS_BOOL,
+        Ty::Int(IntTy::I64) => ATOMIC_METHODS_INT,
+        _ => ATOMIC_METHODS_FLOAT,
+    }
+}
+
+/// The signature of a method of `Atomic[T]` (real-time design 8.4). The orderings are fixed (load
+/// acquire, store release, the rest acquire-release) and not a parameter.
+fn atomic_sig(t: &Ty, name: &str) -> Option<Sig> {
+    if !atomic_methods(t).contains(&name) {
+        return None;
+    }
+    Some(match name {
+        "load" => sig(Builtin::AtomicLoad, vec![], t.clone()),
+        "store" => sig(Builtin::AtomicStore, vec![("value", t.clone())], Ty::Unit),
+        "swap" => sig(Builtin::AtomicSwap, vec![("value", t.clone())], t.clone()),
+        "fetch_add" => sig(Builtin::AtomicFetchAdd, vec![("delta", Ty::INT)], Ty::INT),
+        "compare_exchange" => sig(
+            Builtin::AtomicCompareExchange,
+            vec![("expected", t.clone()), ("new", t.clone())],
+            Ty::Bool,
+        ),
+        _ => return None,
+    })
+}
+
+/// The methods of a `ParamValues`.
+const PARAM_VALUES_METHODS: &[&str] = &["get", "set", "len"];
+
+/// The signature of a method of `ParamValues` (real-time design 8.4): parameters are numbered
+/// from 0, and an id outside the table panics.
+fn param_values_sig(name: &str) -> Option<Sig> {
+    Some(match name {
+        "get" => sig(Builtin::ParamsGet, vec![("id", Ty::INT)], Ty::Float),
+        "set" => sig(
+            Builtin::ParamsSet,
+            vec![("id", Ty::INT), ("value", Ty::Float)],
+            Ty::Unit,
+        ),
+        "len" => sig(Builtin::ParamsLen, vec![], Ty::INT),
+        _ => return None,
+    })
+}
+
 fn str_builder_sig(name: &str) -> Option<Sig> {
     Some(match name {
         "push" => sig(Builtin::StrBuilderPush, vec![("s", Ty::Str)], Ty::Unit),
@@ -1001,6 +1053,8 @@ pub(crate) fn builtin_method_exists(ty: &Ty, name: &str) -> bool {
         Ty::Adt(BUFFER_TYPE | SLICE_MUT_TYPE, a) if a.len() == 1 => {
             buffer_sig(&a[0], name).is_some()
         }
+        Ty::Adt(ATOMIC_TYPE, a) if a.len() == 1 => atomic_sig(&a[0], name).is_some(),
+        Ty::Adt(PARAM_VALUES_TYPE, _) => param_values_sig(name).is_some(),
         _ => false,
     }
 }
@@ -1080,6 +1134,14 @@ pub(crate) fn builtin_methods(ty: &Ty) -> Vec<crate::members::MethodSig> {
         Ty::Adt(BUFFER_TYPE | SLICE_MUT_TYPE, a) if a.len() == 1 => BUFFER_METHODS
             .iter()
             .map(|n| (*n, buffer_sig(&a[0], n)))
+            .collect(),
+        Ty::Adt(ATOMIC_TYPE, a) if a.len() == 1 => atomic_methods(&a[0])
+            .iter()
+            .map(|n| (*n, atomic_sig(&a[0], n)))
+            .collect(),
+        Ty::Adt(PARAM_VALUES_TYPE, _) => PARAM_VALUES_METHODS
+            .iter()
+            .map(|n| (*n, param_values_sig(n)))
             .collect(),
         _ => Vec::new(),
     };
@@ -1222,6 +1284,10 @@ impl FnCtx<'_, '_> {
                 self.ck.slices_named = true;
                 (buffer_sig(&a[0], &name.name), BUFFER_METHODS)
             }
+            Ty::Adt(ATOMIC_TYPE, a) if a.len() == 1 => {
+                (atomic_sig(&a[0], &name.name), atomic_methods(&a[0]))
+            }
+            Ty::Adt(PARAM_VALUES_TYPE, _) => (param_values_sig(&name.name), PARAM_VALUES_METHODS),
             _ => return Err(recv),
         };
         // The hidden helpers of the prelude are no methods of a program's lists.

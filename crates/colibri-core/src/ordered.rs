@@ -368,6 +368,8 @@ fn feed(
         Value::Obj(rc) => (Rc::as_ptr(rc) as usize).hash(h),
         // Equal by identity, like an object.
         Value::Buf(b) => (Rc::as_ptr(b) as usize).hash(h),
+        // Equal when on the same cell, so hashed by the cell.
+        Value::Sync(s) => s.payload_addr().hash(h),
         Value::SomeObj(_) => unreachable!("unsugared above"),
         Value::Host(r) => match host(v) {
             Some(own) => own.hash(h),
@@ -751,6 +753,20 @@ impl OrderedMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    /// Two handles on one cell are equal keys, so they hash alike (by the payload's address, not
+    /// by the `Rc` of the handle); another cell hashes on its own.
+    #[test]
+    fn sync_handles_hash_by_their_payload() {
+        use crate::sync::{AtomicCell, KIND_INT, SyncHandle};
+        let cell = AtomicCell::new(1);
+        let a = Value::Sync(SyncHandle::atomic(KIND_INT, Arc::clone(&cell)).unwrap());
+        let b = Value::Sync(SyncHandle::atomic(KIND_INT, cell).unwrap());
+        let c = Value::Sync(SyncHandle::atomic_with(KIND_INT, &Value::Int(1)).unwrap());
+        assert_eq!(hash_value_counted(&a), hash_value_counted(&b));
+        assert_ne!(hash_value_counted(&a), hash_value_counted(&c));
+    }
 
     fn int(i: i64) -> Value {
         Value::Int(i)

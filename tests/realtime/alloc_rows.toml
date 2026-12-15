@@ -44,8 +44,8 @@
 #   source  Colibri code appended to `prelude` below. It defines `fn row()`, which takes and
 #           returns nothing and loops 100 times where a loop makes the form repeat.
 #
-# Not here, because the construct does not exist yet: `Atomic`, `Ring` and the buffer swap (M1,
-# M2), and realtime host functions that return a `Slice` or an existing handle (their C-ABI
+# Not here, because the construct does not exist yet: `Ring` and the buffer swap (M2), and
+# realtime host functions that return a `Slice` or an existing handle (their C-ABI
 # shims, M1). Each gets its rows with its PR. (`Slice` and `SliceMut` in the interpreter have
 # theirs below.)
 #
@@ -92,6 +92,12 @@ impl Tick for Gain2 {
 
 class BufHolder { b: Buffer[float] }
 
+class SyncHolder {
+    level: Atomic[float]
+    hits: Atomic[int]
+    params: ParamValues
+}
+
 class Holder {
     st: St
     xs: List[float]
@@ -121,6 +127,11 @@ let counts = Map[int, int]()
 let buf = Buffer[float](64)
 let bh = BufHolder { b: Buffer[float](8) }
 let bl = [Buffer[float](8)]
+let af = Atomic[float](0.5)
+let ai = Atomic[int](0)
+let ab = Atomic[bool](false)
+let pv = ParamValues(8)
+let sh = SyncHolder { level: Atomic[float](0.25), hits: Atomic[int](0), params: ParamValues(4) }
 let buf2 = Buffer[float](64)
 let bf = Buffer[f32](64)
 let bi = Buffer[i32](64)
@@ -1401,6 +1412,116 @@ fn row() {
         for c in NAME.chars() { n += 1 }
     }
     G = n
+}
+'''
+
+[[row]]
+id = "atomic_load_store_swap"
+form = "Atomic[T]: load, store, swap of a float, an int and a bool"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut s = 0.0
+    for i in 0..100 {
+        af.store(af.load() * 0.5 + 1.0)
+        s += af.swap(float(i))
+        ai.store(ai.load() + 1)
+        G = ai.swap(i)
+        ab.store(!ab.load())
+        if ab.swap(i % 2 == 0) { s += 1.0 }
+    }
+    h.v = s
+}
+'''
+
+[[row]]
+id = "atomic_fetch_add_compare_exchange"
+form = "Atomic[int]: fetch_add and compare_exchange; Atomic[bool]: compare_exchange"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut n = 0
+    for i in 0..100 {
+        n += ai.fetch_add(2)
+        if ai.compare_exchange(n, n + 1) { n += 1 }
+        if ab.compare_exchange(false, true) { n += 1 }
+        if ab.compare_exchange(true, false) { n += 1 }
+    }
+    G = n
+}
+'''
+
+[[row]]
+id = "param_values_get_set_len"
+form = "ParamValues: get, set, len"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut s = 0.0
+    for i in 0..100 {
+        let id = i % pv.len()
+        s += pv.get(id)
+        pv.set(id, s * 0.5 + 1.0)
+    }
+    h.v = s
+}
+'''
+
+[[row]]
+id = "sync_handles_in_a_field"
+form = "Atomic[T] and ParamValues reached through a class field (a leaf of the graph)"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut s = 0.0
+    for i in 0..100 {
+        sh.level.store(sh.level.load() + 0.5)
+        sh.hits.fetch_add(1)
+        sh.params.set(i % 4, sh.level.load())
+        s += sh.params.get((i + 1) % 4)
+    }
+    h.v = s
+    G = sh.hits.load()
+}
+'''
+
+[[row]]
+id = "atomic_new"
+form = "Atomic[T](v): the allocation of a cell (made outside the real-time path)"
+status = "refused"
+since = "never"
+refusal = "sync_new"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        let a = Atomic[int](i)
+        G = a.load()
+    }
+}
+'''
+
+[[row]]
+id = "param_values_new"
+form = "ParamValues(n): the allocation of a table (made outside the real-time path)"
+status = "refused"
+since = "never"
+refusal = "sync_new"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        let p = ParamValues(4)
+        G = p.len()
+    }
 }
 '''
 

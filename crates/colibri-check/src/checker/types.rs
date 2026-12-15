@@ -275,6 +275,20 @@ impl<'a> Checker<'a> {
             );
             return Ty::Error;
         }
+        if id == crate::types::ATOMIC_TYPE
+            && let Some((elem, at)) = tys.first().zip(args.first())
+            && crate::types::atomic_kind_code(elem).is_none()
+        {
+            let shown = self.show_ty(elem);
+            self.report(
+                Diagnostic::error(
+                    format!("an `Atomic` cannot hold `{shown}`: it holds a `bool`, an `int` or a `float`"),
+                    at.span,
+                )
+                .with_hint("a value of another type cannot change in one atomic step; share it through a `Mutex`"),
+            );
+            return Ty::Error;
+        }
         if crate::types::is_slice_type(id) {
             self.slices_named = true;
         }

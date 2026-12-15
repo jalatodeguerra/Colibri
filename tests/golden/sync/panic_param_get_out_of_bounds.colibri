@@ -1,0 +1,8 @@
+fn main() {
+    let p = ParamValues(3)
+    print(p.get(2))
+    print(p.get(3))
+}
+
+// expect: 0.0
+// panic: parameter 3 out of bounds for ParamValues of length 3

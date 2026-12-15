@@ -886,6 +886,17 @@ impl ToPortable<'_> {
                 self.charge(b.byte_len())?;
                 self.buf(b)
             }
+            // A handle crosses as the `Arc` of its cell: the receiver's handle shares the state.
+            Value::Sync(s) => {
+                let handle: Arc<dyn CrossesAsIs> = Arc::new(crate::sync::SyncCross::of(s));
+                let key = (handle.kind(), handle.address());
+                if let Some(&id) = self.handles.get(&key) {
+                    return Ok(Portable::Ref(id));
+                }
+                let id = self.fresh_id();
+                self.handles.insert(key, id);
+                Portable::Handle { id, handle }
+            }
             Value::Struct(s) => self.struct_node(s)?,
             Value::Tuple(items) => self.tuple_node(items)?,
             Value::Enum(e) => self.enum_node(e)?,

@@ -17,7 +17,7 @@ use colibri_core::value::Value;
 use colibri_syntax::Span;
 
 pub(crate) use op::JumpSlot;
-pub use op::{BufKind, ChanKind, JoinKind, Op, PauseKind, RcKind};
+pub use op::{BufKind, ChanKind, JoinKind, Op, PauseKind, RcKind, SyncKind};
 pub use site::{
     AnchorKind, GoSite, IcEntry, IcKey, IfaceSite, OpIcEntry, OperatorSite, PlaceSite, Site,
 };

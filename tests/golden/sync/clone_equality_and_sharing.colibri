@@ -1,0 +1,48 @@
+// A handle is shared by `=`, by `clone()` and by a field: they all name one cell. `==` and `is`
+// say whether two handles name the same cell.
+class Proc {
+    level: Atomic[float]
+    params: ParamValues
+}
+
+fn bump(a: Atomic[int]) { a.fetch_add(1) }
+
+fn main() {
+    let a = Atomic[int](0)
+    let alias = a
+    let copy = a.clone()
+    let other = Atomic[int](0)
+    bump(a)
+    bump(copy)
+    print(alias.load())
+    print(a == alias)
+    print(a == copy)
+    print(a == other)
+    print(a is copy)
+    let proc = Proc { level: Atomic[float](0.5), params: ParamValues(2) }
+    let level = proc.level
+    level.store(4.0)
+    print(proc.level.load())
+    let again = proc.clone()
+    again.params.set(0, 9.0)
+    print(proc.params.get(0))
+    print(proc.params == again.params)
+    let xs = [a, other]
+    xs[1].store(7)
+    print(other.load())
+    let m = Map[Atomic[int], str]()
+    m[a] = "a"
+    m[copy] = "copy"
+    print(m.len())
+}
+
+// expect: 2
+// expect: true
+// expect: true
+// expect: false
+// expect: true
+// expect: 4.0
+// expect: 9.0
+// expect: true
+// expect: 7
+// expect: 1

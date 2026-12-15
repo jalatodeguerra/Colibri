@@ -113,7 +113,7 @@ impl FnCtx<'_, '_> {
                 };
                 if !matches!(
                     id.name.as_str(),
-                    "List" | "Map" | "Set" | "Channel" | "Buffer"
+                    "List" | "Map" | "Set" | "Channel" | "Buffer" | "Atomic"
                 ) || self.lookup_local(&id.name).is_some()
                     || self.ck.values.contains_key(&id.name)
                 {
@@ -124,6 +124,9 @@ impl FnCtx<'_, '_> {
                 }
                 if id.name == "Buffer" {
                     return Some(self.check_buffer_new(callee, args, span));
+                }
+                if id.name == "Atomic" {
+                    return Some(self.check_atomic_new(callee, args, span));
                 }
                 Some(self.check_empty_constructor(callee, &id.name, args, span))
             }
@@ -152,6 +155,15 @@ impl FnCtx<'_, '_> {
                         );
                         Some(self.error_expr(span))
                     }
+                    "Atomic" => {
+                        self.check_args_loosely(args);
+                        self.ck.report(
+                            Diagnostic::error("`Atomic` needs its type to be made", callee.span)
+                                .with_hint("write the type: `Atomic[float](0.5)`"),
+                        );
+                        Some(self.error_expr(span))
+                    }
+                    "ParamValues" => Some(self.check_param_values_new(args, span)),
                     "Shared" => Some(self.check_shared_new(args, expected, span)),
                     "Mutex" => Some(self.check_mutex_new(args, expected, span)),
                     "CoGroup" | "Signal" => {
@@ -389,6 +401,114 @@ impl FnCtx<'_, '_> {
             span,
         );
         self.builtin_call(Builtin::BufNew, vec![len, kind], ty, span)
+    }
+
+    /// `Atomic[T](v)` (real-time design 8.4): a new atomic cell holding `v`. `T` is `bool`, `int`
+    /// or `float` (the type resolver says so for any other). The constructor follows `Buffer[T](n)`:
+    /// the type is written in the brackets and the initial value is the one argument (its name,
+    /// if given, is `value`).
+    fn check_atomic_new(&mut self, callee: &ast::Expr, args: &[ast::Arg], span: Span) -> Expr {
+        let Some(texpr) = expr_as_type(callee) else {
+            self.check_args_loosely(args);
+            self.ck
+                .report(Diagnostic::error("expected a type here", callee.span));
+            return self.error_expr(span);
+        };
+        let ty = self.ck.resolve_type(&texpr);
+        let Ty::Adt(crate::types::ATOMIC_TYPE, a) = &ty else {
+            self.check_args_loosely(args);
+            if !ty.is_error() {
+                self.ck.report(Diagnostic::error(
+                    "`Atomic` takes one type: the type of its value",
+                    callee.span,
+                ));
+            }
+            return self.error_expr(span);
+        };
+        let Some((elem, code)) = a
+            .first()
+            .and_then(|e| Some((e.clone(), crate::types::atomic_kind_code(e)?)))
+        else {
+            self.check_args_loosely(args);
+            return self.error_expr(span);
+        };
+        let [arg] = args else {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error(
+                    format!(
+                        "`Atomic` takes one argument, its first value, found {}",
+                        args.len()
+                    ),
+                    span,
+                )
+                .with_hint("write `Atomic[float](0.5)`"),
+            );
+            return self.error_expr(span);
+        };
+        if arg.name.as_ref().is_some_and(|n| n.name != "value") {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error("`Atomic` takes its first value, `value`", span)
+                    .with_hint("write `Atomic[float](0.5)` or `Atomic[float](value: 0.5)`"),
+            );
+            return self.error_expr(span);
+        }
+        let init = self.check_expr(&arg.value, Some(&elem));
+        let reason = Some((
+            arg.value.span,
+            format!("the atomic holds a `{}`", self.show(&elem)),
+        ));
+        if !self.expect(&init, &elem, reason) {
+            return self.error_expr(span);
+        }
+        let kind = self.mk(
+            hir::ExprKind::Lit(hir::Lit::Int(i64::from(code))),
+            Ty::INT,
+            span,
+        );
+        self.builtin_call(Builtin::AtomicNew, vec![init, kind], ty, span)
+    }
+
+    /// `ParamValues(n)` (real-time design 8.4): a table of `n` parameters, all `0.0`. A plug-in
+    /// gets its table from the host; this makes one for tests and plain programs.
+    fn check_param_values_new(&mut self, args: &[ast::Arg], span: Span) -> Expr {
+        let [arg] = args else {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error(
+                    format!(
+                        "`ParamValues` takes one argument, its length, found {}",
+                        args.len()
+                    ),
+                    span,
+                )
+                .with_hint("write `ParamValues(8)`"),
+            );
+            return self.error_expr(span);
+        };
+        if arg.name.as_ref().is_some_and(|n| n.name != "len") {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error("`ParamValues` takes its length, `len`", span)
+                    .with_hint("write `ParamValues(8)` or `ParamValues(len: 8)`"),
+            );
+            return self.error_expr(span);
+        }
+        let len = self.check_expr(&arg.value, Some(&Ty::INT));
+        let reason = Some((
+            arg.value.span,
+            "the length is a number of parameters".to_string(),
+        ));
+        if !self.expect(&len, &Ty::INT, reason) {
+            return self.error_expr(span);
+        }
+        self.builtin_call(
+            Builtin::ParamsNew,
+            vec![len],
+            Ty::Adt(crate::types::PARAM_VALUES_TYPE, Vec::new()),
+            span,
+        )
     }
 
     /// `Shared(x)` (DESIGN §14.1): a frozen copy of `x` that every thread can read with `get()`.

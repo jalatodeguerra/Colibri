@@ -1,0 +1,28 @@
+fn mix(a: Atomic[float], n: Atomic[int], p: ParamValues) -> float {
+    let mut s = 0.0
+    let mut i = 0
+    while i < 1000 {
+        a.store(a.load() * 0.5 + float(i % 7))
+        n.fetch_add(i)
+        p.set(i % p.len(), a.load())
+        s += p.get((i + 1) % p.len()) + a.swap(1.0) * 0.001
+        if n.compare_exchange(n.load(), n.load() + 1) { s += 1.0 }
+        i += 1
+    }
+    return s
+}
+
+fn main() {
+    let a = Atomic[float](0.0)
+    let n = Atomic[int](0)
+    let p = ParamValues(5)
+    for _ in 0..3 {
+        print(mix(a, n, p))
+    }
+    print(n.load())
+}
+
+// expect: 4483.996500000012
+// expect: 4500.497000000011
+// expect: 4500.497000000011
+// expect: 1501500

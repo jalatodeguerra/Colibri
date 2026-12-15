@@ -1001,6 +1001,19 @@ pub enum Op {
         b: Reg,
         i: Reg,
     },
+    /// A method of an `Atomic[T]` or a `ParamValues` (real-time design 8.4); `kind` says which.
+    /// `h` is the handle (a `Value::Sync`), `x` the result, `a` the argument, and a second
+    /// argument is in `a + 1` (`CompareExchange`, `ParamSet`): `x = h.load()`; `h.store(a)`;
+    /// `x = h.swap(a)`; `x = h.fetch_add(a)`; `x = h.compare_exchange(a, a + 1)`; `x = h.get(a)`;
+    /// `h.set(a, a + 1)`; `x = h.len()`. A store and a `set` leave `x` alone. A parameter id outside
+    /// the table panics. One instruction with a kind, as `Buf`: the access is a load of the
+    /// handle's payload pointer and an atomic access, with no lookup.
+    Sync {
+        kind: SyncKind,
+        x: Reg,
+        h: Reg,
+        a: Reg,
+    },
     /// `d = f(a)` or `d = f(a, b)` of `float`s (real-time design §4): one instruction for all
     /// nineteen math functions, whose `libm` call is out of line (`colibri_core::num::math`).
     /// A unary function leaves `b == a`. No site lookup, no argument window, no allocation, and
@@ -1039,6 +1052,27 @@ pub enum BufKind {
     BufSetN,
     /// `x = b.len()`.
     BufLen,
+}
+
+/// Which [`Op::Sync`] instruction (the methods of design 8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncKind {
+    /// `x = h.load()` (acquire).
+    Load,
+    /// `h.store(a)` (release).
+    Store,
+    /// `x = h.swap(a)`.
+    Swap,
+    /// `x = h.fetch_add(a)`, wrapping.
+    FetchAdd,
+    /// `x = h.compare_exchange(a, a + 1)`: whether it swapped.
+    CompareExchange,
+    /// `x = h.get(a)` of a `ParamValues`.
+    ParamGet,
+    /// `h.set(a, a + 1)` of a `ParamValues`.
+    ParamSet,
+    /// `x = h.len()` of a `ParamValues`.
+    ParamLen,
 }
 
 /// What a [`Op::Pause`] waits for.
@@ -1208,6 +1242,7 @@ impl Op {
             | Op::ListGetAt { .. }
             | Op::ListSetAt { .. }
             | Op::Buf { .. }
+            | Op::Sync { .. }
             | Op::Math { .. }
             | Op::MapGetAt { .. }
             | Op::MapSetAt { .. }

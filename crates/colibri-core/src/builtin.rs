@@ -437,6 +437,16 @@ pub trait Builtins: Engine {
             | Builtin::BufScale
             | Builtin::BufAddFrom
             | Builtin::BufScaleFrom => return self.buf_op(fiber, op, args, span),
+            Builtin::AtomicNew
+            | Builtin::AtomicLoad
+            | Builtin::AtomicStore
+            | Builtin::AtomicSwap
+            | Builtin::AtomicFetchAdd
+            | Builtin::AtomicCompareExchange
+            | Builtin::ParamsNew
+            | Builtin::ParamsGet
+            | Builtin::ParamsSet
+            | Builtin::ParamsLen => return self.sync_op(fiber, op, args, span),
             Builtin::SetNew => Value::Set(SetObj::new(OrderedMap::new())),
             Builtin::ListWithCapacity => {
                 let Some(Value::Int(n)) = args.first() else {

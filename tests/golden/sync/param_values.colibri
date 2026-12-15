@@ -1,0 +1,19 @@
+fn main() {
+    let p = ParamValues(3)
+    print(p.len())
+    print(p.get(0))
+    p.set(1, 2.5)
+    p.set(2, -0.0)
+    print(p.get(1))
+    print(1.0 / p.get(2))
+    print(p)
+    let n = ParamValues(len: 0)
+    print(n.len())
+}
+
+// expect: 3
+// expect: 0.0
+// expect: 2.5
+// expect: -inf
+// expect: ParamValues(len 3)
+// expect: 0

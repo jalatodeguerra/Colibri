@@ -1,0 +1,4 @@
+fn main() {
+    let a = Atomic[float](0.5)
+    a.fetch_add(1) // error: `Atomic[float]` has no method `fetch_add`
+}

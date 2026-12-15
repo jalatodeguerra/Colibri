@@ -1,0 +1,4 @@
+fn main() {
+    let a = Atomic(1) // error: `Atomic` needs its type to be made
+    print(a.load())
+}

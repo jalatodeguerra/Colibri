@@ -1338,6 +1338,8 @@ impl Machine {
             Value::Range(_) => "range".into(),
             Value::Iter(_) => "iterator".into(),
             Value::Buf(b) => format!("Buffer[{}]", b.elem().name()),
+            Value::Sync(h) if h.kind() == colibri_core::sync::KIND_PARAMS => "ParamValues".into(),
+            Value::Sync(_) => "Atomic".into(),
         }
     }
 
@@ -1526,6 +1528,7 @@ impl Machine {
             }
             Value::Iter(_) => out.push_str("<iterator>"),
             Value::Buf(b) => out.push_str(&b.describe()),
+            Value::Sync(h) => out.push_str(&h.describe()),
         }
     }
 

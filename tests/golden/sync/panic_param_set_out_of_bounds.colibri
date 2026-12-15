@@ -1,0 +1,7 @@
+fn main() {
+    let p = ParamValues(2)
+    p.set(1, 1.0)
+    p.set(2, 1.0)
+}
+
+// panic: parameter 2 out of bounds for ParamValues of length 2

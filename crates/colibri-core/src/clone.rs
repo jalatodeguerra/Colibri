@@ -239,6 +239,9 @@ impl Cloner {
             }
             // The elements are copied, and the copy is not frozen. A buffer reached twice in the
             // graph is copied once, so the copy shares it as the original does.
+            // A handle is shared, not copied: the clone names the same cell (it is how the audio
+            // side, or a thread, gets the same atomic).
+            Value::Sync(h) => Value::Sync(Rc::clone(h)),
             Value::Buf(src) => {
                 let key = Rc::as_ptr(src) as usize;
                 if let Some(done) = self.memo.get(&key) {
