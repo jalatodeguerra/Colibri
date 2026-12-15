@@ -99,53 +99,6 @@ fn asking_for_rust_bindings_reads_manifests_and_no_source() {
     assert!(declares_rust_bindings(&fs, Path::new("p"), BuildCfg::default()).unwrap());
 }
 
-#[test]
-fn the_packages_that_name_a_runner_are_found_from_the_manifests_alone() {
-    use crate::package::fs::RecordingFs;
-    let mut fs = MemoryFs::new();
-    fs.insert(
-        "p/colibri.toml",
-        "[package]\nname = \"app\"\n[dependencies]\na = { path = \"../a\" }\nb = { path = \"../b\" }\n",
-    );
-    fs.insert("p/main.colibri", "this is not a program");
-    fs.insert(
-        "a/colibri.toml",
-        "[package]\nname = \"a\"\n[build]\nrunner = \"r/a.so\"\n[dependencies]\nc = { path = \"../c\" }\n",
-    );
-    fs.insert("a/lib.colibri", "pub fn f() {");
-    fs.insert("b/colibri.toml", "[package]\nname = \"b\"\n");
-    fs.insert("b/lib.colibri", "pub fn f() {");
-    fs.insert(
-        "c/colibri.toml",
-        "[package]\nname = \"c\"\n[build]\nrunner = \"c.so\"\n",
-    );
-    fs.insert("c/lib.colibri", "pub fn f() {");
-    let recording = RecordingFs::new(&fs);
-    let found = declared_runners(&recording, Path::new("p"), BuildCfg::default()).unwrap();
-    let who: Vec<(&str, &str, bool)> = found
-        .iter()
-        .map(|d| (d.package.as_str(), d.path.as_str(), d.root))
-        .collect();
-    // A dependency of a dependency counts; a package with no key does not; no source is read.
-    assert_eq!(who, [("a", "r/a.so", false), ("c", "c.so", false)]);
-    assert_eq!(found[0].dir, Path::new("a"));
-    assert!(!found[0].from_git);
-    let read: Vec<String> = recording
-        .into_files()
-        .iter()
-        .map(|r| r.path.to_string_lossy().replace('\\', "/"))
-        .collect();
-    assert!(read.iter().all(|p| p.ends_with("colibri.toml")), "{read:?}");
-    // The root's own key is marked as the root's.
-    fs.insert(
-        "p/colibri.toml",
-        "[package]\nname = \"app\"\n[build]\nrunner = \"mine.so\"\n",
-    );
-    let found = declared_runners(&fs, Path::new("p"), BuildCfg::default()).unwrap();
-    assert_eq!(found.len(), 1);
-    assert!(found[0].root && found[0].package == "app" && found[0].path == "mine.so");
-}
-
 fn all_module_names(files: &[(&str, &str)]) -> Vec<String> {
     let mut fs = MemoryFs::new();
     for (p, t) in files {

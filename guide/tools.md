@@ -627,9 +627,6 @@ The library reads its program from the end of its own file, with `colibri-pack` 
 `colibri-runtime` (no `colibri-lang`; see [Embedding](embedding.md#a-library-that-carries-its-program)).
 Sign the result after the pack is appended: a signature made before is no longer valid.
 
-A runner can also be named in `colibri.toml`, see
-[the rest of the manifest](packages.md#the-rest-of-the-manifest).
-
 **For a web page.** `colibri build --web` writes a folder that any static file server can serve,
 with the program running in the page:
 

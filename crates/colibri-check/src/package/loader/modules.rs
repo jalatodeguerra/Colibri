@@ -291,7 +291,6 @@ impl<'a> Loader<'a> {
                     allow_rust: Vec::new(),
                     allow_rust_spans: Vec::new(),
                     declares_rust: None,
-                    runner: None,
                     deps: Vec::new(),
                     known_features: HashSet::new(),
                     enabled_features: HashSet::new(),

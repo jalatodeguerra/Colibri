@@ -60,8 +60,6 @@ struct Tree {
     allow_rust_spans: Vec<Span>,
     /// The first key of the manifest's `[rust-dependencies]`, if it has any.
     declares_rust: Option<Span>,
-    /// `[build] runner` of the manifest, as written.
-    runner: Option<String>,
     deps: Vec<(String, usize)>,
     /// The feature names `@when` knows in this package's files, and those that are on.
     known_features: HashSet<String>,
@@ -162,53 +160,6 @@ struct Loader<'a> {
     /// The package that declares each binding key, and whether its `<key>.cbi` exists: only
     /// that package may import the key.
     binding_owner: HashMap<String, (usize, bool)>,
-}
-
-/// A package of the program that sets `[build] runner` in its `colibri.toml`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeclaredRunner {
-    /// The package's name.
-    pub package: String,
-    /// The package folder: the path is relative to it.
-    pub dir: PathBuf,
-    /// The path as written in the manifest (a relative path with `/`, see [`manifest::Build`]).
-    pub path: String,
-    /// The root package of the build (the others are its dependencies, direct or not).
-    pub root: bool,
-    /// The package comes from a git checkout.
-    pub from_git: bool,
-}
-
-/// The packages of the program in `dir` (the root first, then its dependencies in the order they
-/// were found) that set `[build] runner`. Like [`declares_rust_bindings`], only the manifests
-/// are read, and a problem in one is left to the load that follows.
-pub fn declared_runners(
-    fs: &dyn SourceFs,
-    dir: &Path,
-    cfg: BuildCfg,
-) -> Result<Vec<DeclaredRunner>, LoadError> {
-    let mut sources = SourceMap::new();
-    let mut loader = Loader::new(fs, &mut sources, &[], cfg);
-    loader
-        .load_tree(dir, true, false, None, None)
-        .map_err(|message| LoadError {
-            path: fs.display_name(&dir.join(MANIFEST_FILE)),
-            message,
-        })?;
-    Ok(loader
-        .trees
-        .iter()
-        .enumerate()
-        .filter_map(|(i, t)| {
-            Some(DeclaredRunner {
-                package: t.name.clone(),
-                dir: t.root.clone(),
-                path: t.runner.clone()?,
-                root: i == 0,
-                from_git: t.from_git,
-            })
-        })
-        .collect())
 }
 
 /// The interface file of the binding module `key`: `<key>.cbi`, next to `colibri.toml`.
