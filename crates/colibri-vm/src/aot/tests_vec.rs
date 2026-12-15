@@ -790,7 +790,7 @@ fn widen_in(out: SliceMut[f32], a: Slice[float], g: float) {
             for hh in [&h.0, &h.1] {
                 let mut mem: Vec<u8> = (0..400u32).map(|b| (b * 29 % 251) as u8).collect();
                 for c in mem.as_chunks_mut::<8>().0.iter_mut().take(48) {
-                    c.copy_from_slice(&(f64::from(c[0]) * 0.25 - 7.0).to_le_bytes());
+                    *c = (f64::from(c[0]) * 0.25 - 7.0).to_le_bytes();
                 }
                 let base = mem.as_mut_ptr();
                 // SAFETY: the views are inside `mem`: at most 24*4 + 16*8 bytes.
