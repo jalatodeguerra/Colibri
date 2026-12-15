@@ -560,6 +560,44 @@ fn a_damaged_plan_is_an_error_and_never_a_panic() {
     }
 }
 
+/// A damaged plan that still decodes is the walk's input on the runner: every such plan either
+/// activates or is refused, never a panic or an index out of range in the walk, and a refusal
+/// releases the graph as always.
+#[test]
+fn a_plan_damaged_into_another_valid_plan_never_makes_the_walk_panic() {
+    let mut r = rig(SRC);
+    let bytes = r.plan(&["TABLE", "RATE"]).encode();
+    let layout = contract_layout().unwrap();
+    let (mut walked, mut refused) = (0usize, 0usize);
+    for at in 0..bytes.len() {
+        for with in [0x00u8, 0x01, 0x02, 0x0c, 0x80, 0xff] {
+            let mut bad = bytes.clone();
+            if bad[at] == with {
+                continue;
+            }
+            bad[at] = with;
+            if Plan::decode(&bad).is_err() {
+                continue;
+            }
+            let object = record_with(&layout.to_bytes(), layout.hash(), &bad);
+            let before = r.drops();
+            let root = r.call("make");
+            match act_record(&mut r, root, &object) {
+                Ok(act) => {
+                    walked += 1;
+                    act.deactivate(&mut r.machine);
+                }
+                Err(_) => refused += 1,
+            }
+            assert_eq!(r.drops(), before + 1, "byte {at} = {with:#x}: released");
+        }
+    }
+    assert!(
+        walked > 0 && refused > 0,
+        "{walked} walked, {refused} refused"
+    );
+}
+
 #[test]
 fn counts_that_the_bytes_cannot_hold_are_refused_before_anything_is_allocated() {
     let head = |n_types: u32| {
