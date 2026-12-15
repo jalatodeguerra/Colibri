@@ -12,10 +12,10 @@ use colibri_core::sync::{AtomicCell, KIND_BOOL, SyncHandle};
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_NONE};
 
-use super::activate::{
+use super::tests::{Arg, Harness, Outcome};
+use crate::activate::{
     ActivateError, ActivateOptions, Activation, Reason, activate, check_handle_param,
 };
-use super::tests::{Arg, Harness, Outcome};
 
 /// The top bit of a list guard's `iterations`: frozen.
 const FROZEN_BIT: u32 = 1 << 31;
@@ -144,6 +144,14 @@ fn make2() -> P2 {
     return P2 { xs: xs, t: Tracked { n: 7 } }
 }
 fn drops_seen() -> int { return drops }
+let mut hk_drops = 0
+class Hk { n: int }
+impl Drop for Hk {
+    fn drop(self) { hk_drops += 1 }
+}
+class OuterH { h: Hk, hs: List[Hk], n: int }
+fn make_outer_h() -> OuterH { return OuterH { h: Hk { n: 1 }, hs: [Hk { n: 2 }], n: 0 } }
+fn hk_drops_seen() -> int { return hk_drops }
 fn clones_seen() -> int { return clones }
 fn clone_it(t: Tracked) -> Tracked { return t.clone() }
 fn noop() -> int { return 1 }
@@ -1019,13 +1027,28 @@ fn a_const_of_a_refused_kind_is_refused_as_a_const_root() {
             "{f}: {e}"
         );
     }
-    // A closure inside a frozen list: the copy refuses it, with the path into the list.
+    // A list of closures: refused by its declared type, before anything is copied.
     let v = call(&mut h, "c_fns", Vec::new());
     freeze_deep(&v);
     let ty = ret(&h, "c_fns");
     let root = build(&mut h, "make");
     let opts = ActivateOptions {
         const_roots: vec![(v, ty)],
+        ..Default::default()
+    };
+    let e = act_with(&mut h, root, opts).expect_err("a list of closures");
+    assert_eq!(e.path, "const[0]");
+    assert!(
+        matches!(&e.reason, Reason::Refused(w) if w.contains("closure")),
+        "{e}"
+    );
+    // The same frozen list under a declared type that is allowed (a host can pass one): the
+    // copy is made before the tag check and refuses the closure, with the path into the list.
+    let v = call(&mut h, "c_fns", Vec::new());
+    freeze_deep(&v);
+    let root = build(&mut h, "make");
+    let opts = ActivateOptions {
+        const_roots: vec![(v, Ty::List(Box::new(Ty::Float)))],
         ..Default::default()
     };
     let e = act_with(&mut h, root, opts).expect_err("a closure in a const list");
@@ -1270,4 +1293,129 @@ fn the_root_may_be_an_interface_value_over_a_class_object() {
     let CoValue::Obj(o) = &d.val else { panic!() };
     assert_eq!(act.root_addr(), Some(Rc::as_ptr(o) as usize));
     act.deactivate(&mut h.machine);
+}
+
+// ---- review of row 12, part 1 ----
+
+/// Two fields of two list types, and an `Option` field.
+const SHAPES: &str = r#"
+class LT { a: List[int], b: List[float] }
+fn make_lt() -> LT { return LT { a: [1, 2], b: [1.0] } }
+class In { a: float }
+class Hb { o: In?, n: int }
+fn make_hb() -> Hb { return Hb { o: none, n: 0 } }
+fn make_in() -> In { return In { a: 1.5 } }
+interface G[T] { fn get(self) -> T }
+class A { k: int }
+impl G[int] for A { fn get(self) -> int => self.k }
+class B { k: int }
+impl G[float] for B { fn get(self) -> float => 1.0 }
+class GH { g: G[int], n: int }
+fn make_gh() -> GH { return GH { g: A { k: 1 }, n: 0 } }
+fn g_float() -> G[float] { return B { k: 2 } }
+fn noop() -> int { return 1 }
+"#;
+
+#[test]
+fn one_list_reached_under_two_element_types_is_refused() {
+    let mut h = Harness::new(SHAPES, &["noop"]);
+    // The control: two lists, one per field.
+    let root = build(&mut h, "make_lt");
+    go(&mut h, root)
+        .expect("two lists")
+        .deactivate(&mut h.machine);
+    // Both fields hold the `List[int]` (a host can store it so): every element checks as an
+    // `int`, and compiled code reading `b` would take the integers for floats.
+    let root = build(&mut h, "make_lt");
+    set(&mut h, &root, 1, field(&root, 0));
+    let e = go(&mut h, root).expect_err("one list, two element types");
+    assert_eq!(e.path, "root.b");
+    assert!(
+        matches!(&e.reason, Reason::ListTypes { here, first, first_at }
+            if here == "List[float]" && first == "List[int]" && first_at == "root.a"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_displaced_frozen_source_is_released_at_deactivate_not_dropped() {
+    let mut h = Harness::new(SHAPES, &["noop"]);
+    let root = build(&mut h, "make_hb");
+    let inner = build(&mut h, "make_in");
+    freeze_deep(&inner);
+    let weak = Rc::downgrade(obj(&inner));
+    // The boxed `some` is the frozen object's only owner.
+    set(&mut h, &root, 0, CoValue::option(Some(inner)));
+    let act = go(&mut h, root).expect("activates");
+    let CoValue::SomeObj(c) = field(act.root().unwrap(), 0) else {
+        panic!("{:?}", field(act.root().unwrap(), 0))
+    };
+    assert!(c.is_frozen() && !std::ptr::eq(Rc::as_ptr(&c), weak.as_ptr()));
+    drop(c);
+    // Dropped with the box at `activate`, it would die outside `release` (a debug build asserts
+    // it) and with no `Drop` hook, on the walk's watch.
+    assert!(
+        weak.upgrade().is_some(),
+        "the frozen source lives until deactivate"
+    );
+    act.deactivate(&mut h.machine);
+    assert!(weak.upgrade().is_none(), "and is released then");
+    // The same for a const root that the caller hands over as its only owner.
+    let root = build(&mut h, "make_hb");
+    let inner = build(&mut h, "make_in");
+    freeze_deep(&inner);
+    let weak = Rc::downgrade(obj(&inner));
+    let ty = h.program.fns[h.fn_id("make_in").0 as usize].sig.ret.clone();
+    let opts = ActivateOptions {
+        const_roots: vec![(inner, ty)],
+        ..Default::default()
+    };
+    let act = act_with(&mut h, root, opts).expect("activates");
+    assert!(
+        weak.upgrade().is_some(),
+        "the const source lives until deactivate"
+    );
+    act.deactivate(&mut h.machine);
+    assert!(weak.upgrade().is_none(), "and is released then");
+}
+
+#[test]
+fn a_frozen_copy_of_a_class_with_a_drop_hook_is_refused() {
+    let mut h = Harness::new(HOOKS, &["noop"]);
+    // The control: nothing frozen, nothing copied; each hook runs once, at deactivate.
+    let root = build(&mut h, "make_outer_h");
+    go(&mut h, root)
+        .expect("no copy")
+        .deactivate(&mut h.machine);
+    assert_eq!(int_of(&mut h, "hk_drops_seen"), 2);
+    for (i, path) in [(0, "root.h"), (1, "root.hs[0]")] {
+        let root = build(&mut h, "make_outer_h");
+        freeze_deep(&field(&root, i));
+        let before = int_of(&mut h, "hk_drops_seen");
+        let e = go(&mut h, root).expect_err("the copy would run the hook a second time");
+        assert_eq!(e.path, path, "{e}");
+        assert_eq!(e.reason, Reason::DropHook("Hk".into()), "{e}");
+        assert!(e.to_string().contains("`Drop` hook"), "{e}");
+        // The refusal released the graph through the machine: one hook per object, the source's.
+        assert_eq!(int_of(&mut h, "hk_drops_seen"), before + 2, "{path}");
+    }
+}
+
+#[test]
+fn an_interface_value_must_be_for_the_declared_type_arguments() {
+    let mut h = Harness::new(SHAPES, &["noop"]);
+    let root = build(&mut h, "make_gh");
+    go(&mut h, root)
+        .expect("a G[int]")
+        .deactivate(&mut h.machine);
+    // The same interface, an implementation for `G[float]`.
+    let root = build(&mut h, "make_gh");
+    let gf = call(&mut h, "g_float", Vec::new());
+    set(&mut h, &root, 0, gf);
+    let e = go(&mut h, root).expect_err("a G[float] where a G[int] is declared");
+    assert_eq!(e.path, "root.g");
+    assert!(
+        matches!(&e.reason, Reason::Dyn(w) if w.contains("another interface")),
+        "{e}"
+    );
 }

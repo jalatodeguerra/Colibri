@@ -89,6 +89,13 @@ impl Handle {
         }
     }
 
+    /// The handle of a kind number: the inverse of [`Handle::code`].
+    fn from_code(code: u32) -> Option<Handle> {
+        [Handle::Bool, Handle::Int, Handle::Float, Handle::Params]
+            .into_iter()
+            .find(|h| h.code() == code)
+    }
+
     /// The kind of the value an `Atomic[T]` holds (`None` for a `ParamValues`).
     fn value(self) -> Option<Kind> {
         match self {
@@ -166,18 +173,19 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
         }
         // A `Value::Sync` handle, not a class object: `ParamValues` has no type arguments and
         // would otherwise pass as `Kind::Obj`, a `ClassObj` that it is not.
-        Ty::Adt(colibri_check::types::ATOMIC_TYPE, args) => match args.as_slice() {
-            [Ty::Bool] => Kind::Sync(Handle::Bool),
-            [Ty::Int(IntTy::I64)] => Kind::Sync(Handle::Int),
-            [Ty::Float] => Kind::Sync(Handle::Float),
-            _ => {
-                return Err(format!(
-                    "`{}` is not an `Atomic` of a `bool`, an `int` or a `float`",
-                    ty.render(&p.types)
-                ));
+        // The handle kind comes from `activate::handle_kind`, the one source of these numbers,
+        // so that the walk checks a handle against the kind compiled code is built for.
+        Ty::Adt(colibri_check::types::ATOMIC_TYPE | colibri_check::types::PARAM_VALUES_TYPE, _) => {
+            match crate::activate::handle_kind(ty).and_then(Handle::from_code) {
+                Some(h) => Kind::Sync(h),
+                None => {
+                    return Err(format!(
+                        "`{}` is not an `Atomic` of a `bool`, an `int` or a `float`",
+                        ty.render(&p.types)
+                    ));
+                }
             }
-        },
-        Ty::Adt(colibri_check::types::PARAM_VALUES_TYPE, _) => Kind::Sync(Handle::Params),
+        }
         Ty::Adt(id, args) if args.is_empty() => match &p.types[id.0 as usize].kind {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
             TypeDefKind::HostClass => {

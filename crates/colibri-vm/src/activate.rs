@@ -16,13 +16,16 @@
 //!    sets, iterators, tasks, channels, mutexes, weak references, struct, enum and tuple values,
 //!    an `Option` of a non-class payload, generic classes, and any `Value::Host`.
 //! 3. **The tag check** compares every field of every class object, and every element of every
-//!    list, with the type the program declares for it, through the compiler's own expectations: a
-//!    `Sync` handle must have the kind [`sync_handle_kind`](super::sync_handle_kind) gives for the
-//!    type, because compiled code never reads a handle's `kind`; a `Buffer` must have the element
-//!    type; a class field holds an object of exactly that class; an interface field holds a `Dyn`
-//!    whose implementation is for the interface and (when the caller says which classes have
-//!    compiled entries) for a class that has them. `Option[C]` is `none` or the unboxed
-//!    `SomeObj`; the boxed form is rewritten, any other `Option` field is refused.
+//!    list, with what its declared type promises: an [`Expect`], which [`expectation`] computes
+//!    from the program alone (no compiler types), so that the runner can be given the same numbers
+//!    (row 12, part 2). A `Sync` handle must have the kind [`handle_kind`] gives for the type,
+//!    which is also where the compiler's kind analysis takes it from, because compiled code never
+//!    reads a handle's `kind`; a `Buffer` must have the element type; a class field holds an
+//!    object of exactly that class; an interface field holds a `Dyn` whose implementation is for
+//!    the interface and its type arguments and (when the caller says which classes have compiled
+//!    entries) for a class that has them. `Option[C]` is `none` or the unboxed `SomeObj`; the
+//!    boxed form is rewritten, any other `Option` field is refused. A list reached twice is
+//!    checked against both declared types: one list cannot be a `List[int]` and a `List[float]`.
 //! 4. **Ownership.** Each node's strong count equals the number of references to it from inside
 //!    the graph (plus the root's hold, plus the walk's own clone, which is accounted for), its
 //!    weak count is zero, a list's `Rc<Guard>` has count 1, and nothing is borrowed or held. So
@@ -34,7 +37,9 @@
 //!    [`FrozenCopier`](colibri_core::frozen::FrozenCopier), which runs **no user code** (never a
 //!    user `impl Clone`); one copy per source object, so aliasing is kept. The copies go through
 //!    the same checks as any node. `const_roots` (the const table of part 2) are copied and
-//!    checked in the same way, through the same memo.
+//!    checked in the same way, through the same memo. A copy of an object whose class has a
+//!    `Drop` hook is refused: releasing the copy at `deactivate` would run the hook a second time
+//!    for what the program sees as one value.
 //! 6. Nothing is changed until every check has passed: the replacements are applied last, so a
 //!    refusal leaves the graph as the Vm built it (and it is released through the Vm).
 //!
@@ -53,15 +58,17 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 
-use colibri_check::hir::{Program, TypeDefKind};
+use colibri_check::hir::{FieldDef, Program, TypeDefKind};
 use colibri_check::types::{
     ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE, Ty, TypeId,
     VARIANT_NONE, VARIANT_SOME, is_slice_type,
 };
 use colibri_core::buf::ElemKind;
+use colibri_core::dispatch::Tables;
 use colibri_core::frozen::{CopyError, FrozenCopier, Refused, Step};
 use colibri_core::heap::ListObj;
 use colibri_core::prelude::*;
+use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_PARAMS};
 use colibri_core::value::Value;
 
 use crate::{Machine, QuiesceError, VmFiber};
@@ -138,6 +145,15 @@ pub enum Reason {
     WeakReference { weak: usize },
     /// A list whose guard is held by something else (an iteration token, a place).
     GuardShared { strong: usize, weak: usize },
+    /// One list reached under two declared types (`List[int]` at one path, `List[float]` at
+    /// another): compiled code would read it as both.
+    ListTypes {
+        here: String,
+        first: String,
+        first_at: String,
+    },
+    /// A private frozen copy of an object whose class (named) has a `Drop` hook.
+    DropHook(String),
 }
 
 impl fmt::Display for Reason {
@@ -222,6 +238,21 @@ impl fmt::Display for Reason {
                 f,
                 "its guard has {strong} strong and {weak} weak reference(s), not 1 and 0"
             ),
+            Reason::ListTypes {
+                here,
+                first,
+                first_at,
+            } => write!(
+                f,
+                "the declared type is `{here}`, but the same list is also `{first}` at \
+                 `{first_at}`: one list cannot be both"
+            ),
+            Reason::DropHook(class) => write!(
+                f,
+                "a frozen object of class `{class}`, which has a `Drop` hook: the graph would get \
+                 a private copy, and releasing it at `deactivate` would run the hook a second time \
+                 for one value; keep frozen values of this class out of the processor"
+            ),
         }
     }
 }
@@ -242,6 +273,154 @@ impl fmt::Display for ActivateError {
 
 impl std::error::Error for ActivateError {}
 
+// ---- what a declared type promises ----
+
+/// What a value of a declared type must be for compiled code to use it as that type (the tag
+/// check of design 8.3). [`expectation`] computes it from the program alone, with no compiler
+/// types, so that part 2 of row 12 can carry it in the object for the runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Expect {
+    /// `()`.
+    Unit,
+    /// `bool`.
+    Bool,
+    /// An integer type other than `u64`: a `Value::Int`.
+    Int,
+    /// `u64`: a `Value::U64`.
+    U64,
+    /// `float`.
+    Float,
+    /// `f32`.
+    F32,
+    /// `char`.
+    Char,
+    /// A raw pointer.
+    Ptr,
+    /// `str`: a shared leaf (leaf rule (a)).
+    Str,
+    /// `Bytes`: a shared leaf.
+    Bytes,
+    /// A list each of whose elements is what the inner expectation says.
+    List(Box<Expect>),
+    /// `Option[C]` of a non-generic class: `none`, or `some` of an object of exactly that class.
+    Option(TypeId),
+    /// An object of exactly this non-generic class.
+    Class(TypeId),
+    /// An interface value of this interface with these type arguments.
+    Dyn(TypeId, Vec<Ty>),
+    /// A `Buffer` of this element type.
+    Buf(ElemKind),
+    /// A `Sync` handle of this kind (`colibri_core::sync::KIND_*`, [`handle_kind`]).
+    Handle(u32),
+}
+
+/// The handle kind number (the layout contract's `sync.kind.*`: `colibri_core::sync::KIND_BOOL`,
+/// `KIND_INT`, `KIND_FLOAT`, `KIND_PARAMS`) that a field, parameter or element of type `ty` must
+/// hold, or `None` when `ty` is not an `Atomic[bool]`, `Atomic[int]`, `Atomic[float]` or a
+/// `ParamValues`. The one source of these numbers: the compiler's kind analysis takes its handle
+/// kinds from here, and compiled code never reads a handle's `kind` word (the checker typed every
+/// access), so the walk compares it with this number for every handle it finds: a host that put
+/// an `Atomic[bool]` where the program says `Atomic[int]` is refused instead of being read as the
+/// wrong type.
+pub fn handle_kind(ty: &Ty) -> Option<u32> {
+    match ty {
+        Ty::Adt(ATOMIC_TYPE, args) => match args.as_slice() {
+            [Ty::Bool] => Some(KIND_BOOL),
+            [Ty::Int(IntTy::I64)] => Some(KIND_INT),
+            [Ty::Float] => Some(KIND_FLOAT),
+            _ => None,
+        },
+        Ty::Adt(PARAM_VALUES_TYPE, _) => Some(KIND_PARAMS),
+        _ => None,
+    }
+}
+
+/// What a value of type `ty` must be in the graph, or why no value of that type may be part of
+/// it (design 8.3: refused by the declared type, whatever the value is). A pure function of the
+/// program.
+pub fn expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
+    let refused = |what: &str| Err(Reason::Refused(what.to_string()));
+    let user_class = |id: TypeId| {
+        program.types.get(id.0 as usize).is_some_and(|d| {
+            matches!(d.kind, TypeDefKind::Class { .. })
+                && id.0 >= FIRST_USER_TYPE
+                && d.params.is_empty()
+        })
+    };
+    Ok(match ty {
+        Ty::Int(IntTy::U64) => Expect::U64,
+        Ty::Int(_) => Expect::Int,
+        Ty::Float => Expect::Float,
+        Ty::F32 => Expect::F32,
+        Ty::Bool => Expect::Bool,
+        Ty::Char => Expect::Char,
+        Ty::Unit => Expect::Unit,
+        Ty::Ptr(_) => Expect::Ptr,
+        Ty::Str => Expect::Str,
+        Ty::Bytes => Expect::Bytes,
+        Ty::List(inner) => Expect::List(Box::new(expectation(program, inner)?)),
+        // `Option[C]` of a class, and nothing else (design 7.4.6).
+        Ty::Option(inner) => match inner.as_ref() {
+            Ty::Adt(cid, cargs) if cargs.is_empty() && user_class(*cid) => Expect::Option(*cid),
+            _ => return Err(Reason::OptionPayload),
+        },
+        Ty::Dyn(iface, args) => Expect::Dyn(*iface, args.clone()),
+        Ty::Adt(id, args) if *id == BUFFER_TYPE => {
+            match args
+                .first()
+                .and_then(colibri_check::types::buffer_elem_code)
+                .and_then(ElemKind::from_u8)
+            {
+                Some(e) => Expect::Buf(e),
+                None => return refused("a buffer of an element type buffers do not have"),
+            }
+        }
+        Ty::Adt(id, _) if is_slice_type(*id) => return refused("a lent slice"),
+        Ty::Adt(id, _) if *id == ATOMIC_TYPE || *id == PARAM_VALUES_TYPE => match handle_kind(ty) {
+            Some(k) => Expect::Handle(k),
+            None => return Err(Reason::UnsupportedHandle(ty.render(&program.types))),
+        },
+        Ty::Adt(id, args) => {
+            let Some(def) = program.types.get(id.0 as usize) else {
+                return refused("a value of an unknown type");
+            };
+            match &def.kind {
+                TypeDefKind::Class { .. } if id.0 >= FIRST_USER_TYPE => {
+                    if !args.is_empty() || !def.params.is_empty() {
+                        return Err(Reason::GenericClass(def.name.clone()));
+                    }
+                    Expect::Class(*id)
+                }
+                TypeDefKind::Class { .. } => {
+                    return refused(&format!("a `{}` (a runtime class)", def.name));
+                }
+                TypeDefKind::HostClass => {
+                    return refused(&format!("a host object (`{}`)", def.name));
+                }
+                TypeDefKind::Struct { .. } => return refused("a struct value"),
+                _ => return refused("an enum value"),
+            }
+        }
+        Ty::Tuple(_) => return refused("a tuple value"),
+        Ty::Map(..) => return refused("a map"),
+        Ty::Set(_) => return refused("a set"),
+        Ty::Fn(..) => return refused("a closure"),
+        Ty::Range(_) => return refused("a range"),
+        Ty::Never | Ty::Param(..) | Ty::Infer(_) | Ty::Error => {
+            return refused("a value of an unresolved type");
+        }
+    })
+}
+
+/// What a field of a class promises: [`expectation`] of its type, and a `weak` field is refused
+/// (no weak reference in the graph). The per-class field expectations are this, field by field.
+pub fn field_expectation(program: &Program, field: &FieldDef) -> Result<Expect, Reason> {
+    if field.weak {
+        return Err(Reason::Refused("a weak reference".into()));
+    }
+    expectation(program, &field.ty)
+}
+
 // ---- the walk ----
 
 #[derive(Clone, Copy, Debug)]
@@ -261,7 +440,9 @@ enum Origin {
 
 enum Kind {
     Obj,
-    List(Ty),
+    /// A list: the declared element type (for messages) and what it promises. A list reached
+    /// again must be reached under the same promise.
+    List(Ty, Expect),
     Dyn(TypeId),
     Buf,
     /// A boxed `some(obj)` that is rewritten to `SomeObj`.
@@ -292,6 +473,8 @@ struct Patch {
 
 struct Walk<'a> {
     program: &'a Program,
+    /// The machine's dispatch tables: which classes have a `Drop` hook.
+    drops: &'a Tables,
     compiled: Option<&'a BTreeSet<TypeId>>,
     copier: FrozenCopier,
     nodes: Vec<Node>,
@@ -503,6 +686,20 @@ impl<'a> Walk<'a> {
         ty: &Ty,
         slot: SlotRef,
     ) -> Result<Value, ActivateError> {
+        let exp = expectation(self.program, ty).map_err(|r| self.err(at, r))?;
+        self.visit_as(at, parent, v, ty, &exp, slot)
+    }
+
+    /// [`Walk::visit`] with the expectation of `ty` already known (the elements of a list).
+    fn visit_as(
+        &mut self,
+        at: Origin,
+        parent: Option<usize>,
+        v: &Value,
+        ty: &Ty,
+        exp: &Expect,
+        slot: SlotRef,
+    ) -> Result<Value, ActivateError> {
         let mut v = v.clone();
         if let Value::Buf(b) = &v
             && b.is_frozen()
@@ -528,106 +725,57 @@ impl<'a> Walk<'a> {
                 Err(me.mismatch(at, v, ty))
             }
         };
-        match ty {
-            Ty::Int(IntTy::U64) => plain(self, matches!(v, Value::U64(_)), &v),
-            Ty::Int(_) => plain(self, matches!(v, Value::Int(_)), &v),
-            Ty::Float => plain(self, matches!(v, Value::Float(_)), &v),
-            Ty::F32 => plain(self, matches!(v, Value::F32(_)), &v),
-            Ty::Bool => plain(self, matches!(v, Value::Bool(_)), &v),
-            Ty::Char => plain(self, matches!(v, Value::Char(_)), &v),
-            Ty::Unit => plain(self, matches!(v, Value::Unit), &v),
-            Ty::Ptr(_) => plain(self, matches!(v, Value::Ptr(_)), &v),
+        match exp {
+            Expect::U64 => plain(self, matches!(v, Value::U64(_)), &v),
+            Expect::Int => plain(self, matches!(v, Value::Int(_)), &v),
+            Expect::Float => plain(self, matches!(v, Value::Float(_)), &v),
+            Expect::F32 => plain(self, matches!(v, Value::F32(_)), &v),
+            Expect::Bool => plain(self, matches!(v, Value::Bool(_)), &v),
+            Expect::Char => plain(self, matches!(v, Value::Char(_)), &v),
+            Expect::Unit => plain(self, matches!(v, Value::Unit), &v),
+            Expect::Ptr => plain(self, matches!(v, Value::Ptr(_)), &v),
             // `str` and `Bytes`: shared immutable payloads, leaf rule (a).
-            Ty::Str => plain(self, matches!(v, Value::Str(_)), &v),
-            Ty::Bytes => plain(self, matches!(v, Value::Bytes(_)), &v),
-            Ty::List(inner) => match &v {
-                Value::List(_) => self.node(at, parent, &v, Kind::List((**inner).clone())),
+            Expect::Str => plain(self, matches!(v, Value::Str(_)), &v),
+            Expect::Bytes => plain(self, matches!(v, Value::Bytes(_)), &v),
+            Expect::List(elem) => match &v {
+                Value::List(_) => {
+                    let elem_ty = match ty {
+                        Ty::List(t) => (**t).clone(),
+                        other => other.clone(),
+                    };
+                    self.node(at, parent, &v, Kind::List(elem_ty, (**elem).clone()))
+                }
                 _ => Err(self.mismatch(at, &v, ty)),
             },
-            Ty::Option(inner) => self.option(at, parent, &v, inner, slot),
-            Ty::Adt(id, args) => self.adt(at, parent, &v, ty, *id, args),
-            Ty::Dyn(iface, _) => self.dynamic(at, parent, &v, ty, *iface),
-            Ty::Tuple(_) => Err(self.err(at, Reason::Refused("a tuple value".into()))),
-            Ty::Map(..) => Err(self.err(at, Reason::Refused("a map".into()))),
-            Ty::Set(_) => Err(self.err(at, Reason::Refused("a set".into()))),
-            Ty::Fn(..) => Err(self.err(at, Reason::Refused("a closure".into()))),
-            Ty::Range(_) => Err(self.err(at, Reason::Refused("a range".into()))),
-            Ty::Never | Ty::Param(..) | Ty::Infer(_) | Ty::Error => {
-                Err(self.err(at, Reason::Refused("a value of an unresolved type".into())))
+            Expect::Option(cid) => self.option(at, parent, &v, *cid, slot),
+            Expect::Class(id) => self.object(at, parent, &v, ty, *id),
+            Expect::Dyn(iface, args) => self.dynamic(at, parent, &v, ty, *iface, args),
+            Expect::Buf(want) => {
+                let Value::Buf(b) = &v else {
+                    return Err(self.mismatch(at, &v, ty));
+                };
+                if b.elem() != *want {
+                    return Err(self.err(
+                        at,
+                        Reason::WrongElem {
+                            expected: want.name(),
+                            found: b.elem().name(),
+                        },
+                    ));
+                }
+                self.node(at, parent, &v, Kind::Buf)
             }
-        }
-    }
-
-    fn adt(
-        &mut self,
-        at: Origin,
-        parent: Option<usize>,
-        v: &Value,
-        ty: &Ty,
-        id: TypeId,
-        args: &[Ty],
-    ) -> Result<Value, ActivateError> {
-        if id == BUFFER_TYPE {
-            let want = args
-                .first()
-                .and_then(colibri_check::types::buffer_elem_code)
-                .and_then(ElemKind::from_u8);
-            let Value::Buf(b) = v else {
-                return Err(self.mismatch(at, v, ty));
-            };
-            if want != Some(b.elem()) {
-                return Err(self.err(
-                    at,
-                    Reason::WrongElem {
-                        expected: want
-                            .map_or("an element type buffers do not have", ElemKind::name),
-                        found: b.elem().name(),
-                    },
-                ));
-            }
-            return self.node(at, parent, v, Kind::Buf);
-        }
-        if is_slice_type(id) {
-            return Err(self.err(at, Reason::Refused("a lent slice".into())));
-        }
-        if id == ATOMIC_TYPE || id == PARAM_VALUES_TYPE {
-            let Some(want) = super::sync_handle_kind(self.program, ty) else {
-                return Err(self.err(at, Reason::UnsupportedHandle(self.ty_name(ty))));
-            };
-            return match v {
-                Value::Sync(h) if h.kind() == want => Ok(v.clone()),
+            Expect::Handle(want) => match &v {
+                Value::Sync(h) if h.kind() == *want => Ok(v.clone()),
                 Value::Sync(h) => Err(self.err(
                     at,
                     Reason::WrongHandleKind {
-                        expected: want,
+                        expected: *want,
                         found: h.kind(),
                     },
                 )),
-                _ => Err(self.mismatch(at, v, ty)),
-            };
-        }
-        let Some(def) = self.program.types.get(id.0 as usize) else {
-            return Err(self.err(at, Reason::Refused("a value of an unknown type".into())));
-        };
-        match &def.kind {
-            TypeDefKind::Class { .. } if id.0 >= FIRST_USER_TYPE => {
-                if !args.is_empty() || !def.params.is_empty() {
-                    return Err(self.err(at, Reason::GenericClass(def.name.clone())));
-                }
-                self.object(at, parent, v, ty, id)
-            }
-            TypeDefKind::Class { .. } => Err(self.err(
-                at,
-                Reason::Refused(format!("a `{}` (a runtime class)", def.name)),
-            )),
-            TypeDefKind::HostClass => Err(self.err(
-                at,
-                Reason::Refused(format!("a host object (`{}`)", def.name)),
-            )),
-            TypeDefKind::Struct { .. } => {
-                Err(self.err(at, Reason::Refused("a struct value".into())))
-            }
-            _ => Err(self.err(at, Reason::Refused("an enum value".into()))),
+                _ => Err(self.mismatch(at, &v, ty)),
+            },
         }
     }
 
@@ -668,26 +816,17 @@ impl<'a> Walk<'a> {
         )
     }
 
+    /// A value of an `Option[C]` (the class `cid`, checked by [`expectation`]): `none`,
+    /// `SomeObj`, or the boxed `some(obj)` that is rewritten to `SomeObj`.
     fn option(
         &mut self,
         at: Origin,
         parent: Option<usize>,
         v: &Value,
-        inner: &Ty,
+        cid: TypeId,
         slot: SlotRef,
     ) -> Result<Value, ActivateError> {
-        // `Option[C]` of a class, and nothing else (design 7.4.6).
-        let Ty::Adt(cid, cargs) = inner else {
-            return Err(self.err(at, Reason::OptionPayload));
-        };
-        let class_ok = cargs.is_empty()
-            && matches!(
-                self.program.types.get(cid.0 as usize),
-                Some(d) if matches!(d.kind, TypeDefKind::Class { .. }) && cid.0 >= FIRST_USER_TYPE
-            );
-        if !class_ok {
-            return Err(self.err(at, Reason::OptionPayload));
-        }
+        let cid = &cid;
         if is_none(v) {
             return Ok(v.clone());
         }
@@ -711,8 +850,7 @@ impl<'a> Walk<'a> {
                     }
                     // The boxed form is its own node: one reference to the payload per box, and
                     // a replacement of the slot by `SomeObj` at the end.
-                    let id = self.boxed(at, parent, other, o)?;
-                    let _ = id;
+                    self.boxed(at, parent, other, o)?;
                     if !matches!(slot, SlotRef::None) {
                         self.patches.push(Patch {
                             slot,
@@ -778,6 +916,7 @@ impl<'a> Walk<'a> {
         v: &Value,
         ty: &Ty,
         iface: TypeId,
+        args: &[Ty],
     ) -> Result<Value, ActivateError> {
         let Value::Dyn(d) = v else {
             return Err(self.mismatch(at, v, ty));
@@ -788,7 +927,7 @@ impl<'a> Walk<'a> {
                 Reason::Dyn(format!("implementation {} does not exist", d.impl_id)),
             ));
         };
-        if imp.iface != iface {
+        if imp.iface != iface || imp.iface_args != args {
             return Err(self.err(
                 at,
                 Reason::Dyn(format!(
@@ -840,6 +979,11 @@ impl<'a> Walk<'a> {
     /// Files a node: the first sight makes it (and queues it for expansion), every later sight
     /// is one more edge. A copy reached from the graph is not counted (the graph's reference
     /// does not exist until the replacements are applied).
+    ///
+    /// Every caller has checked this edge's own promise (the class of an object, the element
+    /// type of a buffer, the implementation of an interface value) before it gets here; a list's
+    /// elements are checked once, when it is expanded, so a list seen again must be seen under
+    /// the same element promise.
     fn node(
         &mut self,
         at: Origin,
@@ -851,6 +995,20 @@ impl<'a> Walk<'a> {
         let count_edge = parent.is_some_and(|p| self.nodes[p].copy || !copy);
         let a = addr_of(v).unwrap_or(0);
         if let Some(&i) = self.index.get(&a) {
+            if let (Kind::List(first_ty, first), Kind::List(here_ty, here)) =
+                (&self.nodes[i].kind, &kind)
+                && first != here
+            {
+                let list = |t: &Ty| format!("List[{}]", self.ty_name(t));
+                return Err(self.err(
+                    at,
+                    Reason::ListTypes {
+                        here: list(here_ty),
+                        first: list(first_ty),
+                        first_at: self.path(self.nodes[i].origin),
+                    },
+                ));
+            }
             if count_edge {
                 self.nodes[i].edges += 1;
             }
@@ -898,14 +1056,12 @@ impl<'a> Walk<'a> {
                 let values = o.snapshot();
                 for (i, (fv, f)) in values.iter().zip(declared.iter()).enumerate() {
                     let at = Origin::Node(id, Hop::Field(cls, i));
-                    if f.weak {
-                        return Err(self.err(at, Reason::Refused("a weak reference".into())));
-                    }
-                    self.visit(at, Some(id), fv, &f.ty, SlotRef::Field(id, i))?;
+                    let exp = field_expectation(program, f).map_err(|r| self.err(at, r))?;
+                    self.visit_as(at, Some(id), fv, &f.ty, &exp, SlotRef::Field(id, i))?;
                 }
             }
-            (Kind::List(elem), Value::List(l)) => {
-                let elem = elem.clone();
+            (Kind::List(elem_ty, elem), Value::List(l)) => {
+                let (elem_ty, elem) = (elem_ty.clone(), elem.clone());
                 let n = l.len();
                 // Lists of scalars (a 48,000-element buffer of samples in a `List[float]`) are
                 // checked in place, with no clone per element.
@@ -913,13 +1069,13 @@ impl<'a> Walk<'a> {
                     if let Some(bad) = ok {
                         let at = Origin::Node(id, Hop::Index(bad));
                         let v = l.at(bad).unwrap_or(Value::Unit);
-                        return Err(self.mismatch(at, &v, &elem));
+                        return Err(self.mismatch(at, &v, &elem_ty));
                     }
                 } else {
                     let values = l.snapshot();
                     for (i, ev) in values.iter().enumerate() {
                         let at = Origin::Node(id, Hop::Index(i));
-                        self.visit(at, Some(id), ev, &elem, SlotRef::Elem(id, i))?;
+                        self.visit_as(at, Some(id), ev, &elem_ty, &elem, SlotRef::Elem(id, i))?;
                     }
                     debug_assert_eq!(values.len(), n);
                 }
@@ -941,6 +1097,15 @@ impl<'a> Walk<'a> {
             let at = node.origin;
             match &node.value {
                 Value::Obj(o) => {
+                    // Decision of row 12: a copy must not run a hook the source runs too.
+                    if node.copy && self.drops.has_drop_hook(o.ty()) {
+                        let name = self
+                            .program
+                            .types
+                            .get(o.ty().0 as usize)
+                            .map_or_else(|| format!("#{}", o.ty().0), |d| d.name.clone());
+                        return Err(self.err(at, Reason::DropHook(name)));
+                    }
                     if o.is_borrowed() {
                         return Err(self.err(at, Reason::Borrowed));
                     }
@@ -1016,14 +1181,14 @@ const FROZEN_ONE: u32 = (1 << 31) | 1;
 /// `None` when the list's element type is not a plain scalar (go through the general walk);
 /// otherwise `Some(None)` if every element has the scalar's tag, or `Some(Some(i))` with the
 /// first that has not.
-fn scalar_elems(l: &Rc<ListObj>, elem: &Ty) -> Option<Option<usize>> {
+fn scalar_elems(l: &Rc<ListObj>, elem: &Expect) -> Option<Option<usize>> {
     let ok: fn(&Value) -> bool = match elem {
-        Ty::Int(IntTy::U64) => |v| matches!(v, Value::U64(_)),
-        Ty::Int(_) => |v| matches!(v, Value::Int(_)),
-        Ty::Float => |v| matches!(v, Value::Float(_)),
-        Ty::F32 => |v| matches!(v, Value::F32(_)),
-        Ty::Bool => |v| matches!(v, Value::Bool(_)),
-        Ty::Char => |v| matches!(v, Value::Char(_)),
+        Expect::U64 => |v| matches!(v, Value::U64(_)),
+        Expect::Int => |v| matches!(v, Value::Int(_)),
+        Expect::Float => |v| matches!(v, Value::Float(_)),
+        Expect::F32 => |v| matches!(v, Value::F32(_)),
+        Expect::Bool => |v| matches!(v, Value::Bool(_)),
+        Expect::Char => |v| matches!(v, Value::Char(_)),
         _ => return None,
     };
     Some(l.with(|xs| xs.iter().position(|v| !ok(v))))
@@ -1202,12 +1367,22 @@ pub fn activate(
     fiber: &mut VmFiber,
     program: &Program,
     root: Value,
-    opts: ActivateOptions<'_>,
+    mut opts: ActivateOptions<'_>,
 ) -> Result<Activation, ActivateError> {
-    match try_activate(machine, fiber, program, &root, opts) {
-        Ok(parts) => Ok(parts.into_activation(root)),
+    // The const roots are the Vm's values like the root: released through the machine, never
+    // dropped by Rust (an object may only die through `release`), and on success not before
+    // `deactivate` (no Colibri code runs between `quiesce` and the hand-over).
+    let consts = std::mem::take(&mut opts.const_roots);
+    match try_activate(machine, fiber, program, &root, &consts, opts) {
+        Ok(mut parts) => {
+            parts.displaced.extend(consts.into_iter().map(|(v, _)| v));
+            Ok(parts.into_activation(root))
+        }
         Err(e) => {
             machine.release_in_entry(root);
+            for (v, _) in consts {
+                machine.release_in_entry(v);
+            }
             Err(e)
         }
     }
@@ -1247,6 +1422,7 @@ fn try_activate(
     fiber: &mut VmFiber,
     program: &Program,
     root: &Value,
+    consts: &[(Value, Ty)],
     #[cfg_attr(not(test), allow(unused_mut))] mut opts: ActivateOptions<'_>,
 ) -> Result<Parts, ActivateError> {
     let fail = |reason| ActivateError {
@@ -1292,6 +1468,7 @@ fn try_activate(
     };
     let mut walk = Walk {
         program,
+        drops: &machine.core.dispatch,
         compiled: opts.compiled_classes,
         copier: FrozenCopier::new(),
         nodes: Vec::new(),
@@ -1299,7 +1476,7 @@ fn try_activate(
         todo: Vec::new(),
         patches: Vec::new(),
     };
-    let result = walk_all(&mut walk, root, &root_ty, &mut opts);
+    let result = walk_all(&mut walk, root, &root_ty, consts, &mut opts);
     match result {
         Ok(const_table) => {
             let parts = finish(walk, const_table, class, root_addr);
@@ -1324,11 +1501,12 @@ fn walk_all(
     walk: &mut Walk<'_>,
     root: &Value,
     root_ty: &Ty,
-    opts: &mut ActivateOptions<'_>,
+    consts: &[(Value, Ty)],
+    #[cfg_attr(not(test), allow(unused_variables))] opts: &mut ActivateOptions<'_>,
 ) -> Result<Vec<Value>, ActivateError> {
     walk.visit(Origin::Root, None, root, root_ty, SlotRef::None)?;
     let mut const_table = Vec::new();
-    for (i, (v, ty)) in opts.const_roots.iter().enumerate() {
+    for (i, (v, ty)) in consts.iter().enumerate() {
         let at = Origin::Const(i);
         let eff = walk.visit(at, None, v, ty, SlotRef::None)?;
         let aggregate = addr_of(&eff).is_some();
@@ -1361,24 +1539,21 @@ fn finish(walk: Walk<'_>, const_table: Vec<Value>, class: TypeId, root_addr: usi
     } = walk;
     let mut displaced = Vec::new();
     let replaced = patches.len();
+    // Every slot was read by the walk, from a node it checked: an index in range of an object or
+    // a list that nothing borrows. A replacement that did not land would leave the Vm's frozen
+    // object in the graph, shared with compiled code, so it is an invariant, not a refusal.
     for Patch { slot, value } in patches {
-        match slot {
-            SlotRef::Field(n, i) => {
-                if let Value::Obj(o) = &nodes[n].value
-                    && let Ok(old) = o.set_field(i, value)
-                {
-                    keep_displaced(&mut displaced, old);
-                }
-            }
-            SlotRef::Elem(n, i) => {
-                if let Value::List(l) = &nodes[n].value
-                    && let Ok(old) = l.write_back(i as i64, value)
-                {
-                    keep_displaced(&mut displaced, old);
-                }
-            }
-            SlotRef::None => {}
-        }
+        let new_at = addr_of(&value);
+        let old = match (slot, slot_node(&nodes, slot)) {
+            (SlotRef::Field(_, i), Some(Value::Obj(o))) => o
+                .set_field(i, value)
+                .expect("activate: a field the walk checked"),
+            (SlotRef::Elem(_, i), Some(Value::List(l))) => l
+                .write_back(i as i64, value)
+                .expect("activate: an element the walk checked"),
+            _ => unreachable!("activate: a replacement for a slot that is not in the graph"),
+        };
+        keep_displaced(&mut displaced, old, new_at);
     }
     let guards: Vec<GuardRecord> = nodes
         .iter()
@@ -1408,11 +1583,23 @@ fn finish(walk: Walk<'_>, const_table: Vec<Value>, class: TypeId, root_addr: usi
     }
 }
 
-/// What a replacement took out of the graph. A boxed `Option` is dropped at once (its payload has
-/// another owner, the `SomeObj` that replaced it); a frozen source may be the last reference to a
-/// frozen object with a `Drop` hook, so it is kept until `deactivate` releases it.
-fn keep_displaced(displaced: &mut Vec<Value>, old: Value) {
-    if !matches!(old, Value::Enum(_)) {
+fn slot_node(nodes: &[Node], slot: SlotRef) -> Option<&Value> {
+    match slot {
+        SlotRef::Field(n, _) | SlotRef::Elem(n, _) => nodes.get(n).map(|node| &node.value),
+        SlotRef::None => None,
+    }
+}
+
+/// What a replacement took out of the graph (`new_at`: the address of what replaced it). A boxed
+/// `some(obj)` replaced by `SomeObj` of the same object is dropped at once: the box is a node the
+/// walk still holds, and its payload has another owner, the `SomeObj`. Anything else is kept until
+/// `deactivate` releases it through the machine: a frozen source, or the box of a frozen source
+/// (replaced by `SomeObj` of the copy), may be the last reference to a frozen object, which may
+/// only die through `release` and may have a `Drop` hook, and no Colibri code runs between
+/// `quiesce` and the hand-over.
+fn keep_displaced(displaced: &mut Vec<Value>, old: Value, new_at: Option<usize>) {
+    let same_payload = new_at.is_some() && is_boxed_some(&old).and_then(addr_of) == new_at;
+    if !same_payload {
         displaced.push(old);
     }
 }
@@ -1426,7 +1613,7 @@ pub fn check_handle_param(program: &Program, ty: &Ty, v: &Value) -> Result<(), A
         path: "argument".to_string(),
         reason,
     };
-    let Some(want) = super::sync_handle_kind(program, ty) else {
+    let Some(want) = handle_kind(ty) else {
         return Err(fail(Reason::UnsupportedHandle(ty.render(&program.types))));
     };
     match v {
