@@ -13,22 +13,35 @@
 //!
 //! # How a loop's trip count is classified
 //!
-//! Each loop's bound is traced back to where it was made ([`trace`]), in the function itself:
+//! A loop's count is `end - start` (plus one for `..=` and `<=`), read from two values that are
+//! traced back to where they were made ([`Ctx::trace`]), in the function itself:
 //!
-//! * a literal (`0..4`, `while i < 8`) is a **constant**;
+//! * a literal (`0..4`, `while i < 8`, `let mut i = -50`) is a **constant**;
 //! * the result of a host function that the embedder named a source of frames or of events
 //!   ([`BudgetPolicy::frames_fns`], [`BudgetPolicy::events_fns`]: `module.name`), or the length of
 //!   a buffer when the policy says buffers are frame-long ([`BudgetPolicy::buffer_len`]), is that
-//!   **scale**; so is such a value plus or minus a literal, and times a literal;
-//! * anything else (a parameter, a field, a `while true` with a `break`, a bound that two paths
+//!   **scale**; so is such a value plus or minus a literal, and times a literal that is not
+//!   negative, and the literal part is kept (`0..frames() + 2` runs twice when there are no
+//!   frames);
+//! * anything else (a parameter, a field, a `while true` with a `break`, a value that two paths
 //!   made differently, an operation the tracer does not know) is **unknown**, and an unknown loop
 //!   runs [`BudgetPolicy::unknown_trip`] iterations in the estimate.
 //!
+//! The **start** must be known as well as the end: `for i in a..b` is charged `b - a`, which is
+//! more than `b` when `a` is negative, so a start that is not a constant (or the same multiple of
+//! the same scale as the end) makes the loop unknown. A counted `for` is charged once, at its
+//! entry, so its two values are all there is to read. A `while` is charged once per back edge,
+//! and its compare (`i < n` or `i <= n`) gives its count only when the compare runs on every
+//! trip, the counter `i` only ever counts up in the loop (every write of it is `i += k` with a
+//! literal `k >= 1`) and one such step runs on every trip, and the bound is not written by the
+//! loop after it is read: a `continue` before the step, a step on one branch, a step back or a
+//! bound the body raises all make the loop unknown.
+//!
 //! The tracer is deliberately small and conservative: it follows straight-line code backwards, and
-//! gives up (unknown) at the first join that a forward jump reaches, at an instruction it does not
-//! have a rule for, and where the loop body itself may write the register. An unknown loop makes
-//! the hint large, never small: a bound the tracer cannot read must not be mistaken for a small
-//! one. A start value is assumed not to be negative (`for i in a..b` runs at most `b` times).
+//! gives up (unknown) at the first join that a forward jump reaches (the instruction it starts at
+//! included), at an instruction it does not have a rule for, and where the loop body itself may
+//! write the register. An unknown loop makes the hint large, never small: a bound the tracer
+//! cannot read must not be mistaken for a small one.
 //!
 //! # From loops to the three numbers
 //!
@@ -48,9 +61,13 @@
 //! such a plugin passes the three overrides ([`BudgetPolicy::overrides`], `[realtime]` of
 //! `colibri.toml` in the `clap` package), which replace the derived numbers.
 //!
-//! The guarantee of 7.4.4 does not change: every number is finite, so a runaway loop spends the
-//! budget and faults. What the hints add is that the limit follows the work the call is entitled
-//! to instead of one limit for all.
+//! The guarantee of 7.4.4 does not change: the charge does not depend on the hints, and a finite
+//! budget is spent by a runaway loop, which then faults. What the hints add is that the limit
+//! follows the work the call is entitled to instead of one limit for all. Their size is the
+//! estimate's, though: every unknown loop multiplies by `unknown_trip` (times the safety
+//! multiple), so two unknown loops one inside the other give some `2^42` steps, a fault only after
+//! a very long time, and four saturate at `i64::MAX`, which is no limit at all. The build prints
+//! every entry's numbers (`colibri build-rt`); such a plugin needs the overrides.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -160,25 +177,54 @@ impl Cost {
     }
 }
 
-/// How many times a loop runs.
+/// How many times a loop runs at most: `c`, plus `m` times a scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Trip {
-    Const(u64),
-    /// `mult` times the scale.
-    Scaled(Scale, u64),
+struct Trip {
+    c: u64,
+    scaled: Option<(Scale, u64)>,
 }
 
 impl Trip {
+    fn constant(c: u64) -> Trip {
+        Trip { c, scaled: None }
+    }
+
+    /// The most iterations of a loop that counts up by at least one from `start` while it is
+    /// below `end` (at most `end` with `incl`): `end - start (+ 1)`, never below zero, or `None`
+    /// when the two values do not give a number (a start that is not known: it may be as low as
+    /// it likes).
+    fn between(start: Val, end: Val, incl: bool) -> Option<Trip> {
+        let excess = |hi: i64, lo: i64| {
+            let d = i128::from(hi) - i128::from(lo) + i128::from(incl);
+            u64::try_from(d.max(0)).unwrap_or(u64::MAX)
+        };
+        match (start, end) {
+            (Val::Const(s), Val::Const(e)) => Some(Trip::constant(excess(e, s))),
+            // `m * scale + c - s`, and the scale is never negative.
+            (Val::Const(s), Val::Scaled(scale, m, c)) => Some(Trip {
+                c: excess(c, s),
+                scaled: Some((scale, m)),
+            }),
+            // The same multiple of the same scale on both sides: the scale cancels.
+            (Val::Scaled(s1, m1, c1), Val::Scaled(s2, m2, c2)) if (s1, m1) == (s2, m2) => {
+                Some(Trip::constant(excess(c2, c1)))
+            }
+            _ => None,
+        }
+    }
+
     /// `self` times `body`, a linear form again: a product of two scales is bounded by the
     /// maximum of one of them.
     fn times(self, body: Cost, p: &BudgetPolicy) -> Cost {
-        match self {
-            Trip::Const(n) => Cost {
-                c: body.c.saturating_mul(n),
-                f: body.f.saturating_mul(n),
-                e: body.e.saturating_mul(n),
-            },
-            Trip::Scaled(Scale::Frames, m) => Cost {
+        let n = self.c;
+        let fixed = Cost {
+            c: body.c.saturating_mul(n),
+            f: body.f.saturating_mul(n),
+            e: body.e.saturating_mul(n),
+        };
+        let scaled = match self.scaled {
+            None => Cost::default(),
+            Some((Scale::Frames, m)) => Cost {
                 c: 0,
                 f: m.saturating_mul(
                     body.c
@@ -187,7 +233,7 @@ impl Trip {
                 ),
                 e: 0,
             },
-            Trip::Scaled(Scale::Events, m) => Cost {
+            Some((Scale::Events, m)) => Cost {
                 c: 0,
                 f: 0,
                 e: m.saturating_mul(
@@ -196,7 +242,8 @@ impl Trip {
                         .saturating_add(body.f.saturating_mul(p.max_frames)),
                 ),
             },
-        }
+        };
+        fixed.add(scaled)
     }
 }
 
@@ -204,7 +251,8 @@ impl Trip {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Val {
     Const(i64),
-    Scaled(Scale, u64),
+    /// `m` times the scale, plus `c`.
+    Scaled(Scale, u64, i64),
     Unknown,
 }
 
@@ -379,16 +427,15 @@ impl Ctx<'_, '_> {
         total
     }
 
-    /// The trip count of the loop whose back edge at `back` goes to `head`.
+    /// The trip count of the loop whose back edge at `back` goes to `head`: what the loop is
+    /// charged, at most. A counted `for` is charged `end - start` once, so both must be read; a
+    /// `while` is charged one per back edge, so it needs a counter that only counts up, by at
+    /// least one on every trip, from a start that is known, to a bound the body does not move,
+    /// and a test of the two that every trip makes.
     fn loop_trip(&self, head: usize, back: usize) -> Trip {
-        let unknown = Trip::Const(self.policy.unknown_trip);
-        let as_trip = |v: Val| match v {
-            Val::Const(c) => Trip::Const(c.max(0) as u64),
-            Val::Scaled(s, m) => Trip::Scaled(s, m),
-            Val::Unknown => unknown,
-        };
+        let unknown = Trip::constant(self.policy.unknown_trip);
         match self.an.code[back] {
-            Op::ForRangeNext { end, .. } | Op::ForRangeNextIncl { end, .. } => {
+            Op::ForRangeNext { .. } | Op::ForRangeNextIncl { .. } => {
                 // The guard is the one or two instructions before the head.
                 let Some(h) = [head.wrapping_sub(1), head.wrapping_sub(2)]
                     .into_iter()
@@ -396,14 +443,15 @@ impl Ctx<'_, '_> {
                 else {
                     return unknown;
                 };
-                let incl = u64::from(matches!(self.an.code[back], Op::ForRangeNextIncl { .. }));
-                match as_trip(self.trace(end, h, 0)) {
-                    Trip::Const(c) => Trip::Const(c.saturating_add(incl)),
-                    Trip::Scaled(s, m) => Trip::Scaled(s, m),
-                }
+                let (i, end, incl) = match self.an.code[h] {
+                    Op::JmpNotLtI { a, b, .. } => (a, b, false),
+                    Op::JmpNotLeI { a, b, .. } => (a, b, true),
+                    _ => return unknown,
+                };
+                Trip::between(self.trace(i, h, 0), self.trace(end, h, 0), incl).unwrap_or(unknown)
             }
             Op::Loop { .. } => {
-                // A `while`: the first fused compare in the loop that leaves it.
+                // A `while`: a fused compare in the loop that leaves it.
                 for pc in head..back {
                     if self.an.states[pc].is_none() {
                         continue;
@@ -425,24 +473,100 @@ impl Ctx<'_, '_> {
                         };
                         usize::try_from(t as i64 + 1 + i64::from(off)).is_ok_and(|to| to > back)
                     };
-                    match self.an.code[pc] {
-                        Op::JmpNotLtI { b, off, .. } | Op::JmpNotLeI { b, off, .. }
-                            if exits(i64::from(off)) =>
-                        {
-                            return as_trip(self.trace(b, pc, 0));
+                    let (a, bound, incl) = match self.an.code[pc] {
+                        Op::JmpNotLtI { a, b, off } if exits(i64::from(off)) => {
+                            (a, self.trace(b, pc, 0), false)
                         }
-                        Op::JmpNotLtIK { k, off, .. } | Op::JmpNotLeIK { k, off, .. }
-                            if exits(i64::from(off)) =>
-                        {
-                            return Trip::Const(i64::from(k).max(0) as u64);
+                        Op::JmpNotLeI { a, b, off } if exits(i64::from(off)) => {
+                            (a, self.trace(b, pc, 0), true)
                         }
-                        _ => {}
+                        Op::JmpNotLtIK { a, k, off } if exits(i64::from(off)) => {
+                            (a, Val::Const(i64::from(k)), false)
+                        }
+                        Op::JmpNotLeIK { a, k, off } if exits(i64::from(off)) => {
+                            (a, Val::Const(i64::from(k)), true)
+                        }
+                        _ => continue,
+                    };
+                    if !self.runs_every_trip(pc, head, back) || !self.counts_up(a, head, back) {
+                        continue;
+                    }
+                    let start = self.trace_entry(a, head, back);
+                    if let Some(trip) = Trip::between(start, bound, incl) {
+                        return trip;
                     }
                 }
                 unknown
             }
             _ => unknown,
         }
+    }
+
+    /// Whether every trip of the loop `head..=back` runs instruction `p`: no path from the head
+    /// to the back edge inside the loop goes around it (a path that leaves the loop ends the
+    /// trip, and is no trip).
+    fn runs_every_trip(&self, p: usize, head: usize, back: usize) -> bool {
+        if p == head {
+            return true;
+        }
+        let mut seen = vec![false; back + 1 - head];
+        let mut stack = vec![head];
+        while let Some(pc) = stack.pop() {
+            if pc == p || pc < head || pc > back || seen[pc - head] {
+                continue;
+            }
+            if pc == back {
+                return false;
+            }
+            seen[pc - head] = true;
+            if self.an.states[pc].is_none() {
+                continue;
+            }
+            let mut op = self.an.code[pc];
+            if let Some(slot) = op.jump_slot() {
+                let off = match slot {
+                    crate::bytecode::JumpSlot::Wide(o) => i64::from(*o),
+                    crate::bytecode::JumpSlot::Narrow(o) => i64::from(*o),
+                };
+                if let Ok(to) = usize::try_from(pc as i64 + 1 + off) {
+                    stack.push(to);
+                }
+            }
+            if !matches!(
+                op,
+                Op::Jmp { .. }
+                    | Op::Loop { .. }
+                    | Op::Return { .. }
+                    | Op::ReturnCopy { .. }
+                    | Op::ReturnUnit
+            ) {
+                stack.push(pc + 1);
+            }
+        }
+        true
+    }
+
+    /// Whether register `a` only counts up in the loop `head..=back` (every write of it is
+    /// `a += k` with a literal `k >= 1`) and one of those writes runs on every trip.
+    fn counts_up(&self, a: u16, head: usize, back: usize) -> bool {
+        let mut every_trip = false;
+        for pc in head..=back {
+            if self.an.states[pc].is_none() {
+                continue;
+            }
+            let op = self.an.code[pc];
+            match self.writes(&op, a) {
+                Writes::No => {}
+                Writes::Yes => match op {
+                    Op::AddIK { d, a: s, i } if d == a && s == a && i >= 1 => {
+                        every_trip |= self.runs_every_trip(pc, head, back);
+                    }
+                    _ => return false,
+                },
+                Writes::Unknown => return false,
+            }
+        }
+        every_trip
     }
 
     fn host_name(&self, site: u16) -> Option<String> {
@@ -456,24 +580,26 @@ impl Ctx<'_, '_> {
     /// What register `r` holds just before instruction `p` runs, from the straight-line code
     /// before it (see the module documentation for what it gives up on).
     fn trace(&self, r: u16, p: usize, depth: u8) -> Val {
+        self.trace_from(r, p, depth, None)
+    }
+
+    /// What register `r` holds when the loop `head..=back` is entered: [`Ctx::trace`] from the
+    /// head, past the loop's own back edge.
+    fn trace_entry(&self, r: u16, head: usize, back: usize) -> Val {
+        self.trace_from(r, head, 0, Some((head, back)))
+    }
+
+    /// [`Ctx::trace`]; the jumps into `p` from `skip` (a loop that starts at `p`) are not joins.
+    fn trace_from(&self, r: u16, p: usize, depth: u8, skip: Option<(usize, usize)>) -> Val {
         if depth > 8 {
             return Val::Unknown;
         }
         let mut q = p;
-        while q > 0 {
-            q -= 1;
-            if self.an.states[q].is_none() {
-                continue;
-            }
-            let op = self.an.code[q];
-            match self.writes(&op, r) {
-                Writes::No => {}
-                Writes::Unknown => return Val::Unknown,
-                Writes::Yes => return self.value_of(&op, q, depth),
-            }
-            // Leaving instruction `q` upwards crosses the label at `q`, if anything jumps there.
+        loop {
+            // Leaving instruction `q` upwards crosses the label at `q`, if anything jumps there
+            // (`p`'s own label too: a value read at a join may come from either path).
             for &(from, to) in self.jumps {
-                if to != q {
+                if to != q || (q == p && skip.is_some_and(|(lo, hi)| lo <= from && from <= hi)) {
                     continue;
                 }
                 if from < q {
@@ -487,15 +613,38 @@ impl Ctx<'_, '_> {
                     return Val::Unknown;
                 }
             }
+            if q == 0 {
+                return Val::Unknown;
+            }
+            q -= 1;
+            if self.an.states[q].is_none() {
+                continue;
+            }
+            let op = self.an.code[q];
+            match self.writes(&op, r) {
+                Writes::No => {}
+                Writes::Unknown => return Val::Unknown,
+                Writes::Yes => return self.value_of(&op, q, depth),
+            }
         }
-        Val::Unknown
     }
 
     fn value_of(&self, op: &Op, at: usize, depth: u8) -> Val {
-        let k = |v: Val, mul: i64| match v {
+        // `v * mul`, for a literal `mul`; a scale times a negative number is not one.
+        let times = |v: Val, mul: i64| match v {
             Val::Const(c) => c.checked_mul(mul).map_or(Val::Unknown, Val::Const),
-            Val::Scaled(s, m) if mul >= 0 => Val::Scaled(s, m.saturating_mul(mul as u64)),
+            Val::Scaled(s, m, c) if mul >= 0 => c.checked_mul(mul).map_or(Val::Unknown, |c| {
+                Val::Scaled(s, m.saturating_mul(mul as u64), c)
+            }),
             _ => Val::Unknown,
+        };
+        // `v + k`.
+        let plus = |v: Val, k: i64| match v {
+            Val::Const(c) => c.checked_add(k).map_or(Val::Unknown, Val::Const),
+            Val::Scaled(s, m, c) => c
+                .checked_add(k)
+                .map_or(Val::Unknown, |c| Val::Scaled(s, m, c)),
+            Val::Unknown => Val::Unknown,
         };
         match *op {
             Op::LoadInt { i, .. } => Val::Const(i64::from(i)),
@@ -504,51 +653,35 @@ impl Ctx<'_, '_> {
                 _ => Val::Unknown,
             },
             Op::Copy { s, .. } | Op::Move { s, .. } => self.trace(s, at, depth + 1),
-            Op::AddIK { a, i, .. } => match self.trace(a, at, depth + 1) {
-                Val::Const(c) => c.checked_add(i64::from(i)).map_or(Val::Unknown, Val::Const),
-                v => v,
-            },
-            Op::MulIK { a, i, .. } => k(self.trace(a, at, depth + 1), i64::from(i)),
+            Op::AddIK { a, i, .. } => plus(self.trace(a, at, depth + 1), i64::from(i)),
+            Op::MulIK { a, i, .. } => times(self.trace(a, at, depth + 1), i64::from(i)),
             Op::AddI { a, b, .. } => {
                 match (self.trace(a, at, depth + 1), self.trace(b, at, depth + 1)) {
-                    (Val::Const(x), Val::Const(y)) => {
-                        x.checked_add(y).map_or(Val::Unknown, Val::Const)
-                    }
-                    (Val::Scaled(s, m), Val::Const(_)) | (Val::Const(_), Val::Scaled(s, m)) => {
-                        Val::Scaled(s, m)
-                    }
-                    (Val::Scaled(s, m), Val::Scaled(t, n)) if s == t => {
-                        Val::Scaled(s, m.saturating_add(n))
-                    }
+                    (v, Val::Const(k)) | (Val::Const(k), v) => plus(v, k),
+                    (Val::Scaled(s, m, c), Val::Scaled(t, n, d)) if s == t => c
+                        .checked_add(d)
+                        .map_or(Val::Unknown, |c| Val::Scaled(s, m.saturating_add(n), c)),
                     _ => Val::Unknown,
                 }
             }
             Op::SubI { a, b, .. } => {
                 match (self.trace(a, at, depth + 1), self.trace(b, at, depth + 1)) {
-                    (Val::Const(x), Val::Const(y)) => {
-                        x.checked_sub(y).map_or(Val::Unknown, Val::Const)
-                    }
-                    (Val::Scaled(s, m), Val::Const(_)) => Val::Scaled(s, m),
+                    (v, Val::Const(k)) => k.checked_neg().map_or(Val::Unknown, |k| plus(v, k)),
                     _ => Val::Unknown,
                 }
             }
             Op::MulI { a, b, .. } => {
                 match (self.trace(a, at, depth + 1), self.trace(b, at, depth + 1)) {
-                    (Val::Const(x), Val::Const(y)) => {
-                        x.checked_mul(y).map_or(Val::Unknown, Val::Const)
-                    }
-                    (v @ Val::Scaled(..), Val::Const(c)) | (Val::Const(c), v @ Val::Scaled(..)) => {
-                        k(v, c)
-                    }
+                    (v, Val::Const(k)) | (Val::Const(k), v) => times(v, k),
                     _ => Val::Unknown,
                 }
             }
             Op::CallHost { site, .. } => match self.host_name(site) {
                 Some(name) if self.policy.frames_fns.contains(&name) => {
-                    Val::Scaled(Scale::Frames, 1)
+                    Val::Scaled(Scale::Frames, 1, 0)
                 }
                 Some(name) if self.policy.events_fns.contains(&name) => {
-                    Val::Scaled(Scale::Events, 1)
+                    Val::Scaled(Scale::Events, 1, 0)
                 }
                 _ => Val::Unknown,
             },
@@ -558,7 +691,7 @@ impl Ctx<'_, '_> {
             } => self
                 .policy
                 .buffer_len
-                .map_or(Val::Unknown, |s| Val::Scaled(s, 1)),
+                .map_or(Val::Unknown, |s| Val::Scaled(s, 1, 0)),
             _ => Val::Unknown,
         }
     }

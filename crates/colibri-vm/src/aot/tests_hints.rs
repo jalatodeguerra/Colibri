@@ -505,3 +505,152 @@ fn the_object_record_holds_the_hint_of_each_entry_and_the_policy_is_in_the_hash(
     let b = with(&|p| p.frames_fns = vec!["c.d".into(), "a.b".into()]);
     assert_eq!(a, b);
 }
+
+/// Loops whose bound alone does not give their count: a start below zero, a constant beyond a
+/// scaled bound, a counter that is not stepped on every trip, a bound the body moves. Each call
+/// below is legitimate (it ends), so the budget its hint gives must pay for it: an estimate that
+/// read only the bound would refuse every one of them with `BUDGET`.
+const UNDER: &str = r#"
+@realtime
+fn from_below() -> int {
+    let mut s = 0
+    for i in -1000..4 {
+        s += 1
+    }
+    return s
+}
+@realtime
+fn from_below_incl() -> int {
+    let mut s = 0
+    for i in -10..=frames() {
+        s += 1
+    }
+    return s
+}
+@realtime
+fn while_from_below() -> int {
+    let mut i = -50
+    let mut s = 0
+    while i < 4 {
+        i += 1
+        s += 1
+    }
+    return s
+}
+@realtime
+fn past_the_frames() -> int {
+    let mut s = 0
+    for i in 0..frames() + 2 {
+        s += 1
+    }
+    return s
+}
+@realtime
+fn while_past_the_events() -> int {
+    let mut e = 0
+    let mut s = 0
+    while e < events() + 3 {
+        e += 1
+        s += 1
+    }
+    return s
+}
+@realtime
+fn skips_its_step() -> int {
+    let mut i = 0
+    let mut s = 0
+    while i < 4 {
+        s += 1
+        if s % 3 != 0 {
+            continue
+        }
+        i += 1
+    }
+    return s
+}
+@realtime
+fn steps_on_one_branch() -> int {
+    let mut i = 0
+    let mut s = 0
+    while i < 4 {
+        s += 1
+        if s % 5 == 0 {
+            i += 1
+        }
+    }
+    return s
+}
+@realtime
+fn moves_its_bound() -> int {
+    let mut n = 4
+    let mut i = 0
+    while i < n {
+        if i < 10 {
+            n += 1
+        }
+        i += 1
+    }
+    return i
+}
+@realtime
+fn steps_back() -> int {
+    let mut i = 0
+    let mut s = 0
+    while i < 4 {
+        s += 1
+        i += 1
+        if s < 20 {
+            i -= 1
+        }
+    }
+    return s
+}
+"#;
+
+const UNDER_NAMES: [&str; 9] = [
+    "from_below",
+    "from_below_incl",
+    "while_from_below",
+    "past_the_frames",
+    "while_past_the_events",
+    "skips_its_step",
+    "steps_on_one_branch",
+    "moves_its_bound",
+    "steps_back",
+];
+
+#[test]
+fn a_loop_whose_bound_is_not_its_count_is_never_given_too_little() {
+    let x = Harness::build(&setup(policy(), true), UNDER, &UNDER_NAMES).expect("compiles");
+    let mut short = Vec::new();
+    for name in UNDER_NAMES {
+        for (frames, events) in [(0u32, 0u32), (0, 7), (5, 0), (64, 16)] {
+            let budget = hint(&x, name).for_call(frames, events);
+            let (out, io) = run(&x, name, &[], frames, events, budget);
+            if io.fault.code != FAULT_NONE || matches!(out, Outcome::Fault(_)) {
+                short.push(format!(
+                    "{name} {frames}/{events}: the hint {:?} gave {budget} (fault {})",
+                    hint(&x, name),
+                    io.fault.code
+                ));
+            }
+        }
+    }
+    assert!(short.is_empty(), "too little budget:\n{}", short.join("\n"));
+    // Where the count is known exactly, the estimate is that count, not the policy's allowance.
+    assert_eq!(hint(&x, "from_below"), h(1004, 0, 0));
+    assert_eq!(hint(&x, "from_below_incl"), h(11, 1, 0));
+    assert_eq!(hint(&x, "while_from_below"), h(54, 0, 0));
+    assert_eq!(hint(&x, "past_the_frames"), h(2, 1, 0));
+    assert_eq!(hint(&x, "while_past_the_events"), h(3, 0, 1));
+    // A counter that is not stepped on every trip, or a bound the body moves, gives no count.
+    let unknown = policy().unknown_trip;
+    for name in [
+        "skips_its_step",
+        "steps_on_one_branch",
+        "moves_its_bound",
+        "steps_back",
+    ] {
+        assert_eq!(hint(&x, name), h(unknown, 0, 0), "{name}");
+    }
+}
