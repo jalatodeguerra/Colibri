@@ -787,7 +787,7 @@ fn the_contract_adds_the_io_entries_after_the_core_ones() {
             .collect::<Vec<_>>(),
         want
     );
-    assert_eq!(io.len(), 11 + colibri_rt_abi::slot::NAMED.len());
+    assert_eq!(io.len(), 15 + colibri_rt_abi::slot::NAMED.len());
     assert_eq!(l.get("io.rt.slot.sin"), Some(0));
     assert_eq!(l.get("io.rt.slot.host"), Some(256));
     assert_eq!(

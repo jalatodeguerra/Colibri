@@ -6,18 +6,13 @@
 //! what an object records (`colibri_layout`) and what `activate` compares. [`Contract`] is the same
 //! numbers, picked out by name for the lowering.
 
-use colibri_core::layout::{Layout, LayoutError};
+use colibri_core::layout::Layout;
 use colibri_rt_abi::layout_numbers;
 
-/// The layout of the running binary with the `io.*` entries of [`colibri_rt_abi`] pushed after
-/// the core's, in the order [`layout_numbers`] gives.
-pub fn contract_layout() -> Result<Layout, LayoutError> {
-    let mut l = Layout::running()?.clone();
-    for (name, value) in layout_numbers() {
-        l.push(format!("io.{name}"), value)?;
-    }
-    Ok(l)
-}
+/// The layout of the running binary with the `io.*` entries of [`colibri_rt_abi`]: what an object
+/// records (`colibri_layout`) and what `activate` compares (it lives in [`crate::activate`], which
+/// the runner has without the compiler).
+pub use crate::activate::contract_layout;
 
 /// The numbers the lowering uses, as `i32` offsets and sizes (all of them are small).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

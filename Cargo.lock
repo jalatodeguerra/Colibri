@@ -358,6 +358,7 @@ dependencies = [
  "colibri-check",
  "colibri-core",
  "colibri-ffi-testlib",
+ "colibri-rt-abi",
  "colibri-syntax",
  "colibri-vm",
 ]
