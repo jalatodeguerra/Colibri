@@ -33,9 +33,9 @@
 //!   liveness analysis).
 //! * The budget (7.4.4, row 9): a counted `for` is charged once, at its entry, for its trip
 //!   count; a `while` is charged on every back edge. Row 9 emits the `for` charge in the guard's
-//!   lowering *before* the vector plan is consulted (`Em::emit`, `JmpNotLtI`), so that it
-//!   covers the vector and the scalar loop alike; nothing of the budget may go on the vector
-//!   loop's own back edge.
+//!   lowering, on the edge into the loop and ahead of the vector loop's test (`Em::emit`,
+//!   `JmpNotLtI`), so that it covers the vector and the scalar loop alike; nothing of the budget
+//!   may go on the vector loop's own back edge.
 //!
 //! **Decided not to do (for now):** `while` loops stay scalar (their per-back-edge charge, above,
 //! would need the vector loop to charge four per step, and a `for` is the language's idiom for a

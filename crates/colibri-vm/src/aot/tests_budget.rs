@@ -95,9 +95,33 @@ fn skipped(n: int) -> int {
     if n > 1000 { s = 1 }
     return s
 }
+fn odd_only(n: int) -> int {
+    let mut i = 0
+    let mut s = 0
+    while i < n {
+        i += 1
+        if i % 2 == 0 { continue }
+        s += 1
+    }
+    return s
+}
+fn grid(n: int) -> int {
+    let mut i = 0
+    let mut s = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            j += 1
+            if j == 2 { continue }
+            s += 1
+        }
+        i += 1
+    }
+    return s
+}
 "#;
 
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 15] = [
     "count_while",
     "count_loop",
     "sum_for",
@@ -111,6 +135,8 @@ const NAMES: [&str; 13] = [
     "gain",
     "gain_range",
     "skipped",
+    "odd_only",
+    "grid",
 ];
 
 fn harness(options: Options) -> Harness {
@@ -223,6 +249,44 @@ fn a_while_true_pays_one_step_per_back_edge() {
                 "n = {n}: {out:?}"
             );
         }
+    }
+}
+
+/// A `continue` goes round through the back edge and pays like a trip that ran to the end of the
+/// body; an inner `while` pays its own back edges every time it runs. `odd_only(n)` costs `n`,
+/// `grid(n)` costs `n` for the outer loop and `n` for each of its `n` runs of the inner one; one
+/// step short of the first inner run is the fault on the inner `while`'s line, one step short of
+/// the whole is the fault on the outer one's (its last back edge is the last charge).
+#[test]
+fn continue_edges_and_nested_whiles_pay_every_back_edge() {
+    let mut h = harness(Options::default());
+    let (outer, inner) = (line_of("grid", "    while i"), line_of("grid", "while j"));
+    for n in [0i64, 1, 2, 3, 10] {
+        let want = h.interpret("odd_only", &[int(n)]);
+        let (out, io) = run_with(&h, "odd_only", &[int(n)], n);
+        assert_eq!((out, io.budget), (want, 0), "odd_only({n})");
+        let cost = n + n * n;
+        let want = h.interpret("grid", &[int(n)]);
+        let (out, io) = run_with(&h, "grid", &[int(n)], cost);
+        assert_eq!((out, io.budget), (want, 0), "grid({n})");
+        if n == 0 {
+            continue;
+        }
+        let (out, io) = run_with(&h, "odd_only", &[int(n)], n - 1);
+        assert!(
+            is_budget_fault(&out, &io, "odd_only", line_of("odd_only", "    while")),
+            "odd_only({n}): {out:?}"
+        );
+        let (out, io) = run_with(&h, "grid", &[int(n)], n - 1);
+        assert!(
+            is_budget_fault(&out, &io, "grid", inner),
+            "grid({n}) inner: {out:?}"
+        );
+        let (out, io) = run_with(&h, "grid", &[int(n)], cost - 1);
+        assert!(
+            is_budget_fault(&out, &io, "grid", outer),
+            "grid({n}) outer: {out:?}"
+        );
     }
 }
 

@@ -146,6 +146,19 @@ fn edge_ints() -> Vec<i64> {
             v.push(-(k + d));
         }
     }
+    // Where a rounding to `f64` first would lose the bit that decides the rounding to `f32`
+    // (`int` to `f32` is one rounding, as `as f32`): just above half an `f32` step, and the tie
+    // itself (to even).
+    for k in [
+        (1i64 << 60) + (1 << 36),
+        (1i64 << 62) + (1 << 38),
+        (1i64 << 55) + (1 << 31),
+    ] {
+        for d in [-1, 0, 1] {
+            v.push(k + d);
+            v.push(-(k + d));
+        }
+    }
     v.sort_unstable();
     v.dedup();
     v
@@ -182,6 +195,18 @@ fn every_conversion_of_the_allow_list_is_the_interpreters() {
     // Both sides of every edge were reached.
     assert!(faulted > 1000, "{faulted}");
     assert!(passed > 1000, "{passed}");
+    // `int` to `f32` is one rounding: just above half an `f32` step rounds up, where a rounding
+    // to `f64` first would make it a tie and round it to even (down).
+    let x = (1i64 << 60) + (1 << 36) + 1;
+    assert_ne!(
+        x as f32,
+        (x as f64) as f32,
+        "the input rounds twice differently"
+    );
+    assert_eq!(
+        h.check("i2s", &[Arg::Int(x)]),
+        Outcome::Float(f64::from(x as f32).to_bits())
+    );
 }
 
 /// The edges, said out loud (not only as "the interpreter agrees"): truncation toward zero, the
@@ -589,6 +614,33 @@ fn a_panic_in_a_callee_unwinds_through_the_callers_naming_the_callee() {
         (o.code, o.function.as_str(), o.line),
         (FAULT_PANIC, "leaf", line_of("nine in the leaf"))
     );
+}
+
+/// A string literal has a compiled form only as the message of a `panic` or an `assert`: one that
+/// is a value is refused at its load, naming the function and the line (strings as values are
+/// M3); a message that is one of two literals is not one literal, and is refused at the `panic`.
+#[test]
+fn a_string_literal_that_is_not_a_message_is_refused() {
+    for (src, line, why) in [
+        (
+            "fn f(x: int) -> int {\n    let s = \"hello\"\n    return x\n}\n",
+            2,
+            "string literal",
+        ),
+        (
+            "fn f(x: int) -> int {\n    if x > 0 {\n        panic(if x > 5 { \"P: big\" } else { \"P: small\" })\n    }\n    return x\n}\n",
+            3,
+            "one kind",
+        ),
+    ] {
+        match Harness::try_new(src, &["f"]) {
+            Err(Error::Refused(r)) => {
+                assert_eq!((r.function.as_str(), r.line), ("f", line), "{src}: {r}");
+                assert!(r.reason.contains(why), "{src}: {r}");
+            }
+            other => panic!("{src}: {:?}", other.map(|_| ())),
+        }
+    }
 }
 
 /// `assert_eq` and `compare` show both values, which a fault record cannot carry: the compiler

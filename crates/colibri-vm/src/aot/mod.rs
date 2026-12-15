@@ -266,8 +266,9 @@ pub struct Options {
     pub runtime_stack: u64,
     /// Whether compiled loops charge `io.budget` (design 7.4.4): a decrement on every `while`
     /// back edge and one charge of the trip count at the entry of a counted `for`; exhaustion is
-    /// the `BUDGET` fault. On by default; `[realtime] budget = false` of `colibri.toml` turns it
-    /// off, and then no loop touches the block's budget.
+    /// the `BUDGET` fault. On by default; off, no loop touches the block's budget. The build
+    /// that sets it from `[realtime] budget` of `colibri.toml` is the `clap` package's (row 15):
+    /// nothing reads that key yet.
     pub budget: bool,
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have
     /// the scalar loop to compare with.
