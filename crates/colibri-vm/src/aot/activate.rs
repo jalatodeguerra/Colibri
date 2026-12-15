@@ -504,10 +504,10 @@ impl<'a> Walk<'a> {
         slot: SlotRef,
     ) -> Result<Value, ActivateError> {
         let mut v = v.clone();
-        if let Value::Buf(b) = &v {
-            if b.is_frozen() {
-                return Err(self.err(at, Reason::Buffer));
-            }
+        if let Value::Buf(b) = &v
+            && b.is_frozen()
+        {
+            return Err(self.err(at, Reason::Buffer));
         }
         // A frozen reference is replaced by the graph's own frozen copy, which is then checked
         // like any node.
@@ -823,16 +823,16 @@ impl<'a> Walk<'a> {
                 )),
             ));
         }
-        if let Some(set) = self.compiled {
-            if !set.contains(cls) {
-                return Err(self.err(
-                    at,
-                    Reason::Dyn(format!(
-                        "class `{}` has no compiled entries",
-                        self.program.types[cls.0 as usize].name
-                    )),
-                ));
-            }
+        if let Some(set) = self.compiled
+            && !set.contains(cls)
+        {
+            return Err(self.err(
+                at,
+                Reason::Dyn(format!(
+                    "class `{}` has no compiled entries",
+                    self.program.types[cls.0 as usize].name
+                )),
+            ));
         }
         self.node(at, parent, v, Kind::Dyn(*cls))
     }
@@ -1364,17 +1364,17 @@ fn finish(walk: Walk<'_>, const_table: Vec<Value>, class: TypeId, root_addr: usi
     for Patch { slot, value } in patches {
         match slot {
             SlotRef::Field(n, i) => {
-                if let Value::Obj(o) = &nodes[n].value {
-                    if let Ok(old) = o.set_field(i, value) {
-                        keep_displaced(&mut displaced, old);
-                    }
+                if let Value::Obj(o) = &nodes[n].value
+                    && let Ok(old) = o.set_field(i, value)
+                {
+                    keep_displaced(&mut displaced, old);
                 }
             }
             SlotRef::Elem(n, i) => {
-                if let Value::List(l) = &nodes[n].value {
-                    if let Ok(old) = l.write_back(i as i64, value) {
-                        keep_displaced(&mut displaced, old);
-                    }
+                if let Value::List(l) = &nodes[n].value
+                    && let Ok(old) = l.write_back(i as i64, value)
+                {
+                    keep_displaced(&mut displaced, old);
                 }
             }
             SlotRef::None => {}

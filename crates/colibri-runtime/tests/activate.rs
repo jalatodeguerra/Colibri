@@ -49,7 +49,8 @@ fn vm() -> (colibri::Vm, Slot) {
     (vm, slot)
 }
 
-/// Runs `f` (a function of the program that passes its object to `grab`) and returns the object.
+/// How many `Drop` hooks of `Proc` have run.
+#[cfg(aot_tier)]
 fn drops(vm: &mut colibri::Vm) -> i64 {
     vm.get_fn::<(), i64>("drops_seen")
         .unwrap()
@@ -57,6 +58,8 @@ fn drops(vm: &mut colibri::Vm) -> i64 {
         .unwrap()
 }
 
+/// Runs `f` (a function of the program that passes its object to `grab`) and returns the object.
+#[cfg(aot_tier)]
 fn grabbed(vm: &mut colibri::Vm, slot: &Slot, f: &str) -> colibri::Value {
     vm.get_fn::<(), ()>(f).unwrap().call(vm, ()).unwrap();
     // What the finished call left in the registers goes, so only the host's value holds the graph.
