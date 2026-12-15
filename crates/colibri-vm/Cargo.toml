@@ -69,6 +69,11 @@ aot = [
     "cranelift-codegen/x86",
     "cranelift-codegen/arm64",
 ]
+# What the fuzz target of the ahead-of-time compiler and its seeded test need beyond `aot`: the
+# harness of the differential tests (`aot::harness`) built outside the unit tests, which makes
+# code in an in-process JIT module (a test and fuzz configuration only; nothing shipped does).
+# `colibri_vm::aot::diff` is the door: generated programs run in the interpreter and compiled.
+aot-fuzz = ["aot", "dep:cranelift-jit"]
 # The native tier: a Cranelift JIT for hot chunks (`Machine::set_native`). `colibri-lang` turns it on
 # by default; a library user of `colibri-runtime` gets it only by asking, and a `Vm` runs it only
 # when asked (`VmBuilder::native`). Nothing of it is compiled in without the feature, or on a

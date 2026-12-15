@@ -98,6 +98,11 @@ pub mod gate;
 mod host;
 mod kinds;
 mod lower;
+// The harness of the differential tests, and what runs through it outside the unit tests: the
+// generated programs of the `aot-fuzz` feature (the fuzz target and the seeded test).
+#[cfg(any(test, feature = "aot-fuzz"))]
+#[allow(unsafe_code)]
+mod harness;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;
