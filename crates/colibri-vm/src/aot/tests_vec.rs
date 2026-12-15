@@ -789,7 +789,7 @@ fn widen_in(out: SliceMut[f32], a: Slice[float], g: float) {
             let mut results = Vec::new();
             for hh in [&h.0, &h.1] {
                 let mut mem: Vec<u8> = (0..400u32).map(|b| (b * 29 % 251) as u8).collect();
-                for c in mem.chunks_exact_mut(8).take(48) {
+                for c in mem.as_chunks_mut::<8>().0.iter_mut().take(48) {
                     c.copy_from_slice(&(f64::from(c[0]) * 0.25 - 7.0).to_le_bytes());
                 }
                 let base = mem.as_mut_ptr();

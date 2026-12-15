@@ -62,15 +62,19 @@ fn rust_mix64(out: &mut [f64], a: &[f64], b: &[f64], g: f64) {
 
 fn bits64(b: &colibri_core::buf::BufObj) -> Vec<u64> {
     b.to_bytes()
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
         .collect()
 }
 
 fn bits32(b: &colibri_core::buf::BufObj) -> Vec<u32> {
     b.to_bytes()
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect()
 }
 
