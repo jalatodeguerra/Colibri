@@ -389,6 +389,53 @@ fn grab_make() {
         assert!(line(&none, "total").ends_with("no budget"), "{none}");
     }
 
+    /// `@when(os == ..)` and `@when(arch == ..)` are decided for the object's target, not for
+    /// the system the build runs on: the pack holds the target's files and settings, and so the
+    /// program the host loads is the one that was compiled.
+    #[test]
+    fn the_program_is_chosen_for_the_target_of_the_object() {
+        let dir = Dir::new(
+            "target",
+            &[
+                (
+                    "prog.colibri",
+                    "@when(os == \"windows\")\nimport winmod as plat\n@when(os != \"windows\")\nimport othermod as plat\n\n@realtime\nfn f() -> int { return plat.k() }\n",
+                ),
+                ("winmod.colibri", "@realtime\npub fn k() -> int => 1\n"),
+                ("othermod.colibri", "@realtime\npub fn k() -> int => 2\n"),
+            ],
+        );
+        let packed = |target: &str| {
+            let out = dir.colibri(&[
+                "prog.colibri",
+                "--object",
+                "o",
+                "--pack",
+                "p",
+                "--fn",
+                "f",
+                "--target",
+                target,
+            ]);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            let pack = colibri_pack::Pack::from_bytes(&dir.read("p")).expect("a pack");
+            let files: Vec<String> = pack.files.iter().map(|f| f.path.clone()).collect();
+            (pack.cfg.os, pack.cfg.arch, files, hash_of(&out))
+        };
+        let (os, arch, files, windows) = packed("x86_64-pc-windows-msvc");
+        assert_eq!((os.as_str(), arch.as_str()), ("windows", "x86_64"));
+        assert!(files.iter().any(|f| f == "winmod.colibri"), "{files:?}");
+        assert!(!files.iter().any(|f| f == "othermod.colibri"), "{files:?}");
+        let (os, arch, files, arm) = packed("aarch64-unknown-linux-gnu");
+        assert_eq!((os.as_str(), arch.as_str()), ("linux", "aarch64"));
+        assert!(files.iter().any(|f| f == "othermod.colibri"), "{files:?}");
+        assert!(!files.iter().any(|f| f == "winmod.colibri"), "{files:?}");
+        let (_, arch, _, x86) = packed("x86_64-unknown-linux-gnu");
+        assert_eq!(arch, "x86_64");
+        // Another target is another program: three hashes.
+        assert!(windows != arm && arm != x86 && x86 != windows);
+    }
+
     #[cfg(target_os = "linux")]
     mod linked {
         use std::cell::RefCell;
