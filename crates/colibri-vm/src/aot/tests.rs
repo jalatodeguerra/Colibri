@@ -19,7 +19,7 @@ use super::{Error, Options, compile_with};
 use crate::host::HostImpl;
 
 pub(super) use super::harness::{
-    Arg, Harness, Observed, Outcome, Setup, host_env, jit_module, line_in, module_with, view_words,
+    Arg, Harness, Observed, Outcome, Setup, host_env, jit_module, line_in, module_with,
 };
 
 // ---- inputs ----
