@@ -1132,6 +1132,27 @@ impl<'a> FnInfo<'a> {
                 messages.insert((at, *k));
             }
         }
+        // A condition that needs temporaries (an element read, say) makes the bytecode load the
+        // text into a register of its own and move or copy it into the window of the call: the
+        // register it was loaded into is read as the message through the move.
+        loop {
+            let known = messages.len();
+            for pc in 0..self.code.len() {
+                let (Some(st), Op::Move { d, s } | Op::Copy { d, s }) =
+                    (&self.states[pc], self.code[pc])
+                else {
+                    continue;
+                };
+                if let Some(Slot::Is(Kind::Lit(k))) = st.get(usize::from(s))
+                    && messages.contains(&(d, *k))
+                {
+                    messages.insert((s, *k));
+                }
+            }
+            if messages.len() == known {
+                break;
+            }
+        }
         for pc in 0..self.code.len() {
             if let (Some(_), Op::LoadK { d, k }) = (&self.states[pc], self.code[pc])
                 && matches!(self.chunk.consts.get(k as usize), Some(CoValue::Str(_)))
