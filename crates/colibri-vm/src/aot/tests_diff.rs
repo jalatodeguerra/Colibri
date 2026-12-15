@@ -708,3 +708,126 @@ fn every_row_of_the_table_is_covered_or_waits_for_a_form() {
         "the tests of the `math` rows are not where the ledger says"
     );
 }
+
+// ---- the DSP shapes ----
+
+/// The four biquad shapes of `benchmarks/dsp/shapes.colibri` (design 7.3 and 7.5: state in
+/// locals, class fields in the loop, a per-sample method call, a call chain), the very text of the
+/// file with the one change compiled code needs: it reads no module-level `let`, so the state
+/// `s` is a parameter `st` of each shape, and a constructor builds it from a seed (the input, the
+/// coefficients and the oscillator's step vary with it; a spike of infinity every so often drives
+/// the filter to infinity and NaN, which both tiers must carry through the same bits).
+fn dsp_src() -> String {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../benchmarks/dsp/shapes.colibri"
+    );
+    let text = std::fs::read_to_string(path).expect("the DSP shapes are in the repository");
+    let (head, shapes) = text
+        .split_once("// (a) state hoisted")
+        .expect("the shapes start at (a)");
+    let mut shapes = format!("// (a) state hoisted{shapes}");
+    for f in ["bq_locals", "bq_fields", "bq_tick", "bq_chain"] {
+        let from = format!("fn {f}() {{");
+        assert!(
+            shapes.contains(&from),
+            "{f} is not as the transform expects"
+        );
+        shapes = shapes.replace(&from, &format!("fn {f}(st: St) {{"));
+    }
+    let shapes = shapes.replace("s.", "st.");
+    format!(
+        r#"{head}{shapes}
+fn make_st(seed: int) -> St {{
+    let mut xs: List[float] = []
+    for i in 0..48000 {{
+        let k = (i + seed) % 100
+        xs.push(if (i + seed) % 9973 == 0 {{ 1e300 * 1e300 }} else {{ 0.001 * float(k) - 0.02 * float(seed % 5) }})
+    }}
+    let g = 0.1 * float(seed % 7)
+    return St {{
+        f: Biquad {{ b0: 0.2 + g, a1: -0.5 + g }},
+        voice: Voice {{
+            osc: Osc {{ inc: 0.01 + 0.001 * float(seed % 5) }},
+            f: Biquad {{ b1: 0.4 - g, a2: 0.1 + g }},
+            gain: 0.5 + g,
+        }},
+        buf: xs,
+    }}
+}}
+"#
+    )
+}
+
+/// The shapes over 48,000 samples, compiled and interpreted, with three seeds: the filtered
+/// buffer, the filter's state and the oscillator's phase are compared as bits after every call (the
+/// calls repeat on the same graph), and again when the activated graph is handed back.
+#[test]
+fn the_dsp_shapes_run_the_same_over_48000_samples() {
+    let src = dsp_src();
+    let roots = ["bq_locals", "bq_fields", "bq_tick", "bq_chain"];
+    let mut calls = 0;
+    for seed in [1u64, 2, 5] {
+        let mut spec = Spec::new(&roots, &["make_st"]);
+        spec.activate = Some("make_st");
+        spec.repeat = 2;
+        spec.seed = seed;
+        let r = run_program(&src, &spec, Setup::default());
+        r.assert_clean("the DSP shapes");
+        assert_eq!(r.faults, 0, "a shape faulted");
+        assert_eq!(r.calls, 4 * 2, "{r:?}");
+        calls += r.calls;
+    }
+    eprintln!("{calls} calls of 48000 samples");
+}
+
+/// The positive control of the DSP run: with the operands of `SubF` swapped the filters are not
+/// the interpreter's, and the runner says so on the first call.
+#[test]
+fn the_dsp_run_reports_swapped_operands() {
+    let src = dsp_src();
+    let roots = ["bq_locals", "bq_fields"];
+    let mut spec = Spec::new(&roots, &["make_st"]);
+    spec.activate = Some("make_st");
+    spec.options.mutation = Mutation::SwapSubF;
+    let r = run_program(&src, &spec, Setup::default());
+    assert!(r.mismatch_count >= 2, "{r:?}");
+}
+
+// ---- the examples ----
+
+/// The `.colibri` files of the repository that use `@realtime`, under `dir` (relative to the
+/// repository root).
+fn realtime_files(dir: &std::path::Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            realtime_files(&path, out);
+        } else if path.extension().is_some_and(|x| x == "colibri")
+            && std::fs::read_to_string(&path).is_ok_and(|t| t.contains("@realtime"))
+        {
+            out.push(path.display().to_string());
+        }
+    }
+}
+
+/// The examples that are `@realtime`: none of `examples/` and `packages/` is today (the gain and
+/// the synthesizer of the design are `clap` plugins, which need the `clap` package of row 15). A
+/// file that becomes one fails here until it is a program of the corpus, with its roots and
+/// constructors, run like the DSP shapes.
+#[test]
+fn the_realtime_examples_are_the_ones_the_corpus_runs() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    for d in ["examples", "packages"] {
+        realtime_files(&root.join(d), &mut found);
+    }
+    let run: [&str; 0] = [];
+    assert_eq!(
+        found, run,
+        "an example uses @realtime: add it to the corpus (tests_diff.rs)"
+    );
+}

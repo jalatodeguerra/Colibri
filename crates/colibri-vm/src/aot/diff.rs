@@ -118,6 +118,8 @@ pub(super) struct Spec<'a> {
     pub loose: bool,
     /// At most this many calls of each function in each variant of its arguments.
     pub cap: usize,
+    /// Each combination of inputs is called this many times in a row (the state accumulates).
+    pub repeat: usize,
     /// The seed of the constructors that take one, of the buffers' data and of the sample of
     /// the calls when the inputs are more than `cap`.
     pub seed: u64,
@@ -133,6 +135,7 @@ impl<'a> Spec<'a> {
             activate: None,
             loose: false,
             cap: 400,
+            repeat: 1,
             seed: 0,
             options: crate::aot::Options::default(),
         }
@@ -883,7 +886,11 @@ pub(super) fn run_in(h: &mut Harness, spec: &Spec<'_>) -> Report {
                     continue;
                 }
             };
-            for scalars in combos(&kinds, cap, seed) {
+            let calls: Vec<Vec<Arg>> = combos(&kinds, cap, seed)
+                .into_iter()
+                .flat_map(|c| std::iter::repeat_n(c, spec.repeat.max(1)))
+                .collect();
+            for scalars in calls {
                 let faulted = one_call(h, spec, name, &scalars, &kinds, &session, &mut r);
                 if faulted {
                     fa += 1;
