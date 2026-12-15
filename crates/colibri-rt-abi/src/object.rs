@@ -16,7 +16,7 @@
 //!
 //! # The format (version [`OBJECT_ABI`], every integer little-endian)
 //!
-//! Header, [`HEADER_SIZE`] (88) bytes:
+//! Header, [`HEADER_SIZE`] (96) bytes:
 //!
 //! | offset | size | field |
 //! |---|---|---|
@@ -32,6 +32,7 @@
 //! | 64 | 8 | `stack_bound`: the static stack bound of the entries, in bytes (7.4.8) |
 //! | 72 | 8 | `largest_frame`: the largest frame of any function, in bytes |
 //! | 80 | 4+4 | `literals`: offset and count (format 2) |
+//! | 88 | 4+4 | `plan`: offset and length of the activation plan (format 3) |
 //!
 //! An entry ([`ENTRY_SIZE`], 16 bytes): `key: u64` (what the embedder keys it by, the `TypeId` of a
 //! class for `clap.Processor`), `role: u32` (what the embedder calls it: `process`, `reset`, ...),
@@ -54,6 +55,15 @@
 //! empty table. Format 2 added it (format 1 had a header of 80 bytes and no table); a reader
 //! refuses another version, so an object and a runtime of different formats never meet.
 //!
+//! The **activation plan** (format 3) is what `activate` needs to check a processor graph without
+//! the program or the compiler: for every class its name and the expectation of each field, the
+//! sync handle kinds, the table of implementations of interfaces, and the const table (real-time
+//! design 8.3). It is a blob of its own whose format `colibri-vm` owns (`activate::plan`; this
+//! crate has no types of the checker), so the runner of a plugin, which is built without the
+//! compiler, reads it with the same code as the tests do. This crate checks only that it lies
+//! inside the record; the decoder in `colibri-vm` checks everything in it (no length it reads is
+//! trusted before it is compared with what is left).
+//!
 //! The reader here is safe over a byte slice and checks every offset and length, the order of the
 //! functions and that every entry names one of them, so that a damaged or hostile blob is an
 //! error and never a panic or a wrong lookup; the one `unsafe` is [`ObjectView::from_ptr`], which
@@ -73,11 +83,11 @@ pub const SYM_PROGRAM_HASH: &str = "colibri_program_hash";
 pub const EXPORTED_SYMBOLS: [&str; 4] = [SYM_OBJECT, SYM_LAYOUT, SYM_LAYOUT_HASH, SYM_PROGRAM_HASH];
 
 /// The version of the format of the blob.
-pub const OBJECT_ABI: u32 = 2;
+pub const OBJECT_ABI: u32 = 3;
 /// The first eight bytes of the blob.
 pub const MAGIC: [u8; 8] = *b"COLIBRIO";
 /// The size of the header.
-pub const HEADER_SIZE: usize = 88;
+pub const HEADER_SIZE: usize = 96;
 /// The size of an entry.
 pub const ENTRY_SIZE: usize = 16;
 /// The size of a function record.
@@ -178,6 +188,7 @@ impl<'a> ObjectView<'a> {
             return Err(ObjectError::Malformed("the program hash is not 32 bytes"));
         }
         v.range(48, ENTRY_SIZE, "entries")?;
+        v.range(88, 1, "activation plan")?;
         let (lit_off, lit_n) = v.range(80, LITERAL_SIZE, "literals")?;
         for i in 0..lit_n {
             let at = lit_off + i * LITERAL_SIZE;
@@ -334,6 +345,16 @@ impl<'a> ObjectView<'a> {
         (0..self.literal_count()).filter_map(|i| self.literal(i))
     }
 
+    /// The activation plan: the bytes `activate::plan` of `colibri-vm` decodes (`parse` checked
+    /// that they lie inside the record).
+    pub fn plan(&self) -> &'a [u8] {
+        let (off, n) = (
+            u32_at(self.bytes, 88) as usize,
+            u32_at(self.bytes, 92) as usize,
+        );
+        &self.bytes[off..off + n]
+    }
+
     pub fn entry_count(&self) -> usize {
         u32_at(self.bytes, 52) as usize
     }
@@ -444,6 +465,8 @@ mod build {
         pub largest_frame: u64,
         /// The messages of `panic` and `assert`, by the index the fault's `aux` carries.
         pub literals: &'a [String],
+        /// The activation plan (format 3), opaque to this crate.
+        pub plan: &'a [u8],
     }
 
     fn align(v: &mut Vec<u8>, to: usize) {
@@ -530,6 +553,9 @@ mod build {
             put32(&mut b, rec + 4, len32(text.len())?);
         }
         align(&mut b, 8);
+        let plan_off = at(&b)?;
+        b.extend_from_slice(parts.plan);
+        align(&mut b, 8);
         let total = b.len() as u64;
         b[..8].copy_from_slice(&MAGIC);
         put32(&mut b, 8, OBJECT_ABI);
@@ -548,6 +574,8 @@ mod build {
         b[72..80].copy_from_slice(&parts.largest_frame.to_le_bytes());
         put32(&mut b, 80, literals_off);
         put32(&mut b, 84, len32(parts.literals.len())?);
+        put32(&mut b, 88, plan_off);
+        put32(&mut b, 92, len32(parts.plan.len())?);
         Ok((b, slots))
     }
 }
@@ -606,6 +634,7 @@ mod tests {
                 "".to_string(),
                 "Béta ≠ α".to_string(),
             ],
+            plan: b"plan-bytes",
         })
         .unwrap()
     }
@@ -619,6 +648,7 @@ mod tests {
         assert_eq!(v.layout_bytes(), b"layout-bytes");
         assert_eq!(v.program_hash(), &[0xab; 32]);
         assert_eq!((v.stack_bound(), v.largest_frame()), (1234, 64));
+        assert_eq!(v.plan(), b"plan-bytes");
         // The literals read back in order, the empty one and the non-ASCII one included.
         assert_eq!(v.literal_count(), 3);
         assert_eq!(
@@ -685,7 +715,7 @@ mod tests {
             Err(ObjectError::Malformed(_))
         ));
         // Every field that holds an offset or a count, set to something huge.
-        for at in (32..64).step_by(4).chain([80, 84]) {
+        for at in (32..64).step_by(4).chain([80, 84, 88, 92]) {
             let mut bad = blob.clone();
             bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(ObjectView::parse(&bad).is_err(), "field at {at}");
@@ -728,6 +758,78 @@ mod tests {
         );
     }
 
+    /// Every accessor of a view, so that a view `parse` accepted is shown never to panic.
+    fn touch_all(v: &ObjectView<'_>) {
+        let _ = (
+            v.abi(),
+            v.io_abi(),
+            v.layout_hash(),
+            v.stack_bound(),
+            v.largest_frame(),
+        );
+        let _ = (
+            v.layout_bytes().len(),
+            v.program_hash().len(),
+            v.plan().len(),
+        );
+        assert_eq!(v.literals().count(), v.literal_count());
+        let _ = v.entries().count();
+        for f in v.fns() {
+            let _ = (f.name.len(), f.frame, f.code, f.lines().count());
+            assert!(v.function(f.fn_id).is_some());
+        }
+        for i in 0..v.fn_count() {
+            let _ = v.code_slot_offset(i);
+        }
+        for e in v.entries() {
+            assert!(v.entry(e.key, e.role).is_some());
+        }
+    }
+
+    #[test]
+    fn a_truncated_or_corrupted_record_is_an_error_or_a_view_that_never_panics() {
+        let (blob, _) = sample();
+        // Every prefix: `total_len` is not the slice's, or the header is not there.
+        for n in 0..blob.len() {
+            assert!(ObjectView::parse(&blob[..n]).is_err(), "prefix of {n}");
+        }
+        // Every byte, replaced by each of four values, one at a time: either refused, or a view
+        // whose every accessor is safe (the bytes of a table that `parse` did not look at, such
+        // as padding and the text of a name, may change without making the record invalid).
+        let mut refused = 0usize;
+        for at in 0..blob.len() {
+            for with in [0x00u8, 0x01, 0x80, 0xff] {
+                let mut bad = blob.clone();
+                bad[at] = with;
+                match ObjectView::parse(&bad) {
+                    Ok(v) => touch_all(&v),
+                    Err(_) => refused += 1,
+                }
+            }
+        }
+        assert!(
+            refused > blob.len(),
+            "the checks refuse most header damage: {refused}"
+        );
+        // The same with a length or an offset set to a boundary value in every table field.
+        for at in (8..HEADER_SIZE).step_by(4) {
+            for with in [
+                0u32,
+                1,
+                u32::MAX - 1,
+                u32::MAX,
+                blob.len() as u32,
+                blob.len() as u32 + 1,
+            ] {
+                let mut bad = blob.clone();
+                bad[at..at + 4].copy_from_slice(&with.to_le_bytes());
+                if let Ok(v) = ObjectView::parse(&bad) {
+                    touch_all(&v);
+                }
+            }
+        }
+    }
+
     #[test]
     fn functions_out_of_order_are_refused_by_the_writer() {
         let f = |id| BlobFn {
@@ -745,6 +847,7 @@ mod tests {
             stack_bound: 0,
             largest_frame: 0,
             literals: &[],
+            plan: &[],
         });
         assert!(r.is_err());
         // An entry must name one of the functions.
@@ -764,6 +867,7 @@ mod tests {
                 stack_bound: 0,
                 largest_frame: 0,
                 literals: &[],
+                plan: &[],
             })
         };
         assert!(build(&[entry(9), entry(5)]).is_ok());

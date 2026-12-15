@@ -167,15 +167,31 @@ pub struct TransportBlock {
     pub sig_den: u32,
 }
 
-/// One entry of the table of module values that are not literal-foldable.
+/// One entry of the table of module values that are not literal-foldable (design 3.6, 7.3, 8.3):
+/// `IoBlock::consts` points at an array of these, one per value the compiled call graph reads
+/// through the table, numbered in the order of the object's const table (the activation plan).
+/// Compiled code reads only `payload`, at the offset the layout contract gives (`io.const.payload`,
+/// at index `i`: `consts + i * io.const.size`), as the type the checker gave the value; `kind` is
+/// for the Rust layer and for tools.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConstEntry {
-    /// INT, FLOAT, BOOL or OBJ.
+    /// [`CONST_INT`], [`CONST_FLOAT`], [`CONST_BOOL`] or [`CONST_OBJ`].
     pub kind: u32,
-    /// The value's bits, or the pointer of a graph-owned frozen object.
+    /// The value's bits (`int`: the `i64`; `float`: `f64::to_bits`; `bool`: 0 or 1), or the
+    /// address of an object or list of the instance's private frozen copies (which the instance
+    /// owns: the entry holds no reference).
     pub payload: u64,
 }
+
+/// [`ConstEntry::kind`] of an `int`.
+pub const CONST_INT: u32 = 0;
+/// [`ConstEntry::kind`] of a `float`.
+pub const CONST_FLOAT: u32 = 1;
+/// [`ConstEntry::kind`] of a `bool`.
+pub const CONST_BOOL: u32 = 2;
+/// [`ConstEntry::kind`] of a class object or a list (a private frozen copy).
+pub const CONST_OBJ: u32 = 3;
 
 /// The function-pointer table of the runtime functions compiled code may call (7.4.5): `fns[slot]`
 /// for the slot numbers of [`slot`], which [`IOBLOCK_ABI`] fixes, and `n` entries in all. Compiled
@@ -435,7 +451,7 @@ pub struct RtShim {
 /// compiled code uses, then the slot numbers: `(name, value)` in a fixed order. The names are the
 /// part after `io.`.
 pub fn layout_numbers() -> impl Iterator<Item = (&'static str, u64)> {
-    let base: [(&'static str, u64); 11] = [
+    let base: [(&'static str, u64); 15] = [
         ("abi", IOBLOCK_ABI as u64),
         ("size", size_of::<IoBlock>() as u64),
         ("budget", offset_of!(IoBlock, budget) as u64),
@@ -447,17 +463,27 @@ pub fn layout_numbers() -> impl Iterator<Item = (&'static str, u64)> {
         ("fault.line", offset_of!(Fault, line) as u64),
         ("fault.aux", offset_of!(Fault, aux) as u64),
         ("rt.size", size_of::<RtTable>() as u64),
+        ("consts", offset_of!(IoBlock, consts) as u64),
+        ("const.size", size_of::<ConstEntry>() as u64),
+        ("const.kind", offset_of!(ConstEntry, kind) as u64),
+        ("const.payload", offset_of!(ConstEntry, payload) as u64),
     ];
     base.into_iter()
         .chain(slot::NAMED.iter().map(|(n, v)| (*n, u64::from(*v))))
 }
 
-// The sizes the design's 64-bit layout has; a change here is a change of `IOBLOCK_ABI`.
+// The sizes the design's 64-bit layout has; a change here is a change of `IOBLOCK_ABI`. On a
+// 32-bit target (the web build of the runtime, which reads the object record to refuse it) the
+// block has other sizes and nothing compiled runs: `activate` compares the layout numbers and
+// refuses.
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<Fault>() == 24);
     assert!(offset_of!(Fault, aux) == 16);
     assert!(size_of::<usize>() == 8);
     assert!(offset_of!(IoBlock, abi) == 0);
+    assert!(size_of::<ConstEntry>() == 16);
+    assert!(offset_of!(ConstEntry, payload) == 8);
     assert!(offset_of!(IoBlock, fault) + size_of::<Fault>() == size_of::<IoBlock>());
 };
 
@@ -540,10 +566,15 @@ mod tests {
     #[test]
     fn the_layout_numbers_name_the_block_and_every_slot() {
         let all: std::vec::Vec<_> = layout_numbers().collect();
-        assert_eq!(all.len(), 11 + slot::NAMED.len());
+        assert_eq!(all.len(), 15 + slot::NAMED.len());
         let get = |n: &str| all.iter().find(|(m, _)| *m == n).map(|(_, v)| *v);
         assert_eq!(get("rt"), Some(offset_of!(IoBlock, rt) as u64));
         assert_eq!(get("rt.fns"), Some(offset_of!(RtTable, fns) as u64));
+        assert_eq!(get("consts"), Some(offset_of!(IoBlock, consts) as u64));
+        assert_eq!(
+            (get("const.size"), get("const.payload")),
+            (Some(16), Some(8))
+        );
         assert_eq!(get("rt.slot.gcd"), Some(26));
         assert_eq!(get("rt.slot.host"), Some(256));
     }
