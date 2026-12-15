@@ -2131,3 +2131,67 @@ fn a_shared_handle_made_for_a_copy_that_fails_lets_go_of_its_graph() {
     assert_eq!(Arc::strong_count(&inner), 2);
     dispose(vec![root]);
 }
+
+// ---- `Value::Sync` handles ----
+
+fn sync_parts(v: &Value) -> Vec<Rc<crate::sync::SyncHandle>> {
+    let Value::Tuple(t) = v else {
+        panic!("not a tuple: {v:?}")
+    };
+    t.iter()
+        .map(|x| match x {
+            Value::Sync(h) => Rc::clone(h),
+            other => panic!("not a handle: {other:?}"),
+        })
+        .collect()
+}
+
+/// A handle crosses as a handle on the same cell: what the receiver stores, the sender loads,
+/// and a handle that the message reaches twice is one handle on the other side.
+#[test]
+fn a_sync_handle_crosses_as_a_handle_on_the_same_cell() {
+    use crate::sync::{AtomicCell, KIND_INT, SyncHandle};
+    let mut core = core();
+    let cell = AtomicCell::new(5);
+    let a = SyncHandle::atomic(KIND_INT, Arc::clone(&cell)).unwrap();
+    let b = SyncHandle::atomic(KIND_INT, Arc::clone(&cell)).unwrap();
+    let root = Value::tuple(vec![
+        Value::Sync(Rc::clone(&a)),
+        Value::Sync(Rc::clone(&a)),
+        Value::Sync(b),
+    ]);
+    let copy = round_trip(&mut core, &root);
+    let got = sync_parts(&copy);
+    assert!(got.iter().all(|h| h.kind() == KIND_INT));
+    assert!(got.iter().all(|h| h.same_payload(&a)));
+    // One payload and one kind: one handle on the receiving side.
+    assert!(Rc::ptr_eq(&got[0], &got[1]) && Rc::ptr_eq(&got[0], &got[2]));
+    got[0].store(&Value::Int(9)).unwrap();
+    assert!(matches!(a.load(), Ok(Value::Int(9))));
+    // `cell`, `a`, `b` and the one handle that crossed.
+    assert_eq!(Arc::strong_count(&cell), 4);
+    drop((got, copy));
+    assert_eq!(Arc::strong_count(&cell), 3);
+    dispose(vec![root]);
+}
+
+/// A host may hand out one cell as an `Atomic[int]` and as an `Atomic[bool]`. Crossing in one
+/// message, each keeps its kind: merged by their common payload, the receiver would load an
+/// `int` where its type says `bool`.
+#[test]
+fn two_kinds_over_one_cell_cross_as_two_handles() {
+    use crate::sync::{AtomicCell, KIND_BOOL, KIND_INT, SyncHandle};
+    let mut core = core();
+    let cell = AtomicCell::new(1);
+    let n = SyncHandle::atomic(KIND_INT, Arc::clone(&cell)).unwrap();
+    let flag = SyncHandle::atomic(KIND_BOOL, Arc::clone(&cell)).unwrap();
+    let root = Value::tuple(vec![Value::Sync(n), Value::Sync(flag)]);
+    let copy = round_trip(&mut core, &root);
+    let got = sync_parts(&copy);
+    assert_eq!(got[0].kind(), KIND_INT);
+    assert_eq!(got[1].kind(), KIND_BOOL);
+    assert!(matches!(got[0].load(), Ok(Value::Int(1))));
+    assert!(matches!(got[1].load(), Ok(Value::Bool(true))));
+    assert!(got[0].same_payload(&got[1]));
+    dispose(vec![root, copy]);
+}

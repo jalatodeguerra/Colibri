@@ -346,3 +346,48 @@ fn the_payload_is_freed_with_the_last_owner() {
     drop(h);
     assert!(weak.upgrade().is_none());
 }
+
+/// A `bool` cell that a host filled with bits other than 0 and 1 loads as `true`, and
+/// `compare_exchange` agrees with `load`: `compare_exchange(true, false)` swaps it (a retry loop
+/// on such a cell would otherwise spin for ever), `compare_exchange(false, ..)` does not. An
+/// `int` cell still compares bit for bit.
+#[test]
+fn compare_exchange_of_a_bool_agrees_with_load() {
+    let cell = AtomicCell::new(2);
+    let b = SyncHandle::atomic(KIND_BOOL, Arc::clone(&cell)).unwrap();
+    assert!(matches!(b.load(), Ok(Value::Bool(true))));
+    assert_eq!(
+        b.compare_exchange(&Value::Bool(false), &Value::Bool(true)),
+        Ok(false)
+    );
+    assert_eq!(cell.bits.load(Ordering::Acquire), 2);
+    assert_eq!(
+        b.compare_exchange(&Value::Bool(true), &Value::Bool(false)),
+        Ok(true)
+    );
+    assert_eq!(cell.bits.load(Ordering::Acquire), 0);
+    assert!(matches!(b.load(), Ok(Value::Bool(false))));
+
+    let i = SyncHandle::atomic(KIND_INT, AtomicCell::new(2)).unwrap();
+    assert_eq!(
+        i.compare_exchange(&Value::Int(1), &Value::Int(0)),
+        Ok(false)
+    );
+    assert!(matches!(i.load(), Ok(Value::Int(2))));
+}
+
+/// The checker writes the kind of an `Atomic[T](v)` as a number into the program; it is the
+/// number of this module.
+#[test]
+fn the_checker_names_the_kinds_of_this_module() {
+    use colibri_check::types::{IntTy, Ty, atomic_kind_code};
+    assert_eq!(atomic_kind_code(&Ty::Bool).map(u32::from), Some(KIND_BOOL));
+    assert_eq!(
+        atomic_kind_code(&Ty::Int(IntTy::I64)).map(u32::from),
+        Some(KIND_INT)
+    );
+    assert_eq!(
+        atomic_kind_code(&Ty::Float).map(u32::from),
+        Some(KIND_FLOAT)
+    );
+}

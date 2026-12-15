@@ -103,12 +103,26 @@ impl AtomicCell {
 }
 
 /// The payload of `ParamValues`: `len` atomic words of `f64` bits.
+///
+/// `len` and `cells` are private: the bounds check of `ParamValues.get` (and of compiled code)
+/// trusts them, and a host that holds the only `Arc` could otherwise change them through
+/// `Arc::get_mut` before it hands the array to a script.
+///
+/// ```compile_fail
+/// let mut a = colibri_core::sync::AtomicArray::new(1);
+/// std::sync::Arc::get_mut(&mut a).unwrap().len = 1000;
+/// ```
+///
+/// ```compile_fail
+/// let mut a = colibri_core::sync::AtomicArray::new(1);
+/// std::sync::Arc::get_mut(&mut a).unwrap().cells = std::ptr::null();
+/// ```
 #[repr(C)]
 pub struct AtomicArray {
     /// The number of cells.
-    pub len: u64,
+    len: u64,
     /// The first cell: the start of `store`'s block (the block never moves or grows).
-    pub cells: *const AtomicU64,
+    cells: *const AtomicU64,
     /// The block that `cells` points into, owned by the payload and freed with it.
     store: Vec<AtomicU64>,
 }
@@ -119,7 +133,7 @@ pub struct AtomicArray {
 // `Sync`.
 unsafe impl Send for AtomicArray {}
 // SAFETY: as for `Send`: only atomic accesses reach the cells, and `len` and `cells` are never
-// written after construction.
+// written after construction (they are private, and nothing in this module writes them).
 unsafe impl Sync for AtomicArray {}
 
 impl fmt::Debug for AtomicArray {
@@ -366,7 +380,15 @@ impl SyncHandle {
     }
 
     /// `a.compare_exchange(expected, new)` of an `Atomic[int]` or `Atomic[bool]`: whether the
-    /// cell held `expected` (bit for bit) and now holds `new`.
+    /// cell held `expected` and now holds `new`.
+    ///
+    /// An `int` is compared bit for bit. A `bool` is compared as `load` reads it: a cell that a
+    /// host filled with bits other than 0 and 1 holds `true` (see [`from_bits`]), and
+    /// `compare_exchange(true, v)` swaps it. A strong exchange of the canonical bits would fail
+    /// on such a cell for ever while `load` says `true` (a retry loop would spin), so a failure
+    /// that saw another `true` retries with the bits it saw. It retries only while the cell holds
+    /// a `true` that is not 1 and changes between two attempts; a cell that holds 0 or 1, the
+    /// only bits a script or [`to_bits`] writes, takes one attempt.
     #[inline]
     pub fn compare_exchange(&self, expected: &Value, new: &Value) -> Result<bool, SyncError> {
         if self.kind == KIND_FLOAT {
@@ -374,10 +396,16 @@ impl SyncHandle {
         }
         let e = to_bits(self.kind, expected).ok_or(SyncError::IllTyped)?;
         let n = to_bits(self.kind, new).ok_or(SyncError::IllTyped)?;
-        Ok(self
-            .word()?
-            .compare_exchange(e, n, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok())
+        let word = self.word()?;
+        let mut current = e;
+        loop {
+            match word.compare_exchange(current, n, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(true),
+                // Another `true` (only a `bool` can see one: `e` is 1 and `seen` nonzero).
+                Err(seen) if self.kind == KIND_BOOL && e != 0 && seen != 0 => current = seen,
+                Err(_) => return Ok(false),
+            }
+        }
     }
 
     /// `p.get(id)`: parameter `id` (an acquire load).
@@ -473,10 +501,25 @@ impl CrossesAsIs for SyncCross {
         }
     }
 
+    /// The payload's address plus the kind: two handles of one kind over one payload are one
+    /// handle, but a host may hand out one cell as an `Atomic[int]` and as an `Atomic[bool]`,
+    /// and those must stay two handles of their own kinds (merged, the receiver would get an
+    /// `Atomic[int]` where its type says `Atomic[bool]`). Payloads are at least
+    /// `PAYLOAD_ALIGN` apart and every kind is below it, so no sum is another payload's.
     fn address(&self) -> usize {
-        self.owner.payload() as usize
+        self.owner.payload() as usize + self.kind as usize
     }
 }
+
+/// The least alignment (and so the least distance between two live payloads) of a payload.
+const PAYLOAD_ALIGN: usize = 8;
+const _: () = {
+    assert!(std::mem::align_of::<AtomicCell>() >= PAYLOAD_ALIGN);
+    assert!(std::mem::align_of::<AtomicArray>() >= PAYLOAD_ALIGN);
+    assert!(std::mem::size_of::<AtomicCell>() >= PAYLOAD_ALIGN);
+    assert!(std::mem::size_of::<AtomicArray>() >= PAYLOAD_ALIGN);
+    assert!((KIND_PARAMS as usize) < PAYLOAD_ALIGN);
+};
 
 #[cfg(test)]
 mod tests;
