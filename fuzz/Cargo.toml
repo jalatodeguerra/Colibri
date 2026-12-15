@@ -14,9 +14,10 @@ description = "cargo-fuzz targets for Colibri (run nightly in CI, see .github/wo
 # (Colibri leaks reference cycles by design, and the fake stacks of threads that run coroutines stay
 # mapped; fuzz.yml says more). `seeds/` is rebuilt from the goldens by `seed.sh`; a crash lands in `artifacts/<target>/`.
 #
-# `run_tasks` starts from `seeds-run_tasks/`, and `native_diff` (which needs `--features native`
-# on `cargo fuzz`, and takes no dictionary: its input is the choices of a program generator) from
-# `seeds-native_diff/`. The format targets (`json_decode`, `toml_decode`, `httpd`, `cbi`,
+# `aot_diff` (which needs `--features aot`) starts from `seeds-aot_diff/`, `run_tasks` from
+# `seeds-run_tasks/`, and `native_diff` (which needs `--features native` on `cargo fuzz`) from
+# `seeds-native_diff/`; none of the three takes a dictionary, their input is the choices of a
+# program generator. The format targets (`json_decode`, `toml_decode`, `httpd`, `cbi`,
 # `ws_frames`) start from `seeds-<target>/` and take `<name>.dict` (`json.dict`, `toml.dict`,
 # `httpd.dict`, `cbi.dict`; `ws_frames` none), made by `seed_formats.py`.
 #
@@ -26,6 +27,8 @@ description = "cargo-fuzz targets for Colibri (run nightly in CI, see .github/wo
 
 [features]
 native = ["colibri-vm/native", "colibri-vm/native-test-env"]
+# The compiler of `@realtime` code and the harness of its differential tests, for `aot_diff`.
+aot = ["colibri-vm/aot-fuzz"]
 
 [package.metadata]
 cargo-fuzz = true
@@ -85,6 +88,14 @@ test = false
 doc = false
 bench = false
 required-features = ["native"]
+
+[[bin]]
+name = "aot_diff"
+path = "fuzz_targets/aot_diff.rs"
+test = false
+doc = false
+bench = false
+required-features = ["aot"]
 
 [[bin]]
 name = "json_decode"
