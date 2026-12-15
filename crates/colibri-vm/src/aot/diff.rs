@@ -164,16 +164,44 @@ pub(super) struct Report {
     pub per_fn: Vec<(String, usize, usize)>,
     /// The roots that give a reference: compiled, not called (see [`run_in`]).
     pub not_called: Vec<String>,
+    /// How many disagreements there were of each [`Miss`].
+    pub by_kind: [usize; 5],
+}
+
+/// What a disagreement was about (the positive controls check that the comparison they aim at
+/// is the one that saw the defect).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Miss {
+    /// The result, or one side faulted and the other did not.
+    Result,
+    /// Both faulted, with another code, function or line.
+    Fault,
+    /// Both faulted alike, with another `aux`.
+    Aux,
+    /// The state left by a call, or handed back by `deactivate`.
+    State,
+    /// The program or its arguments could not be run.
+    Other,
 }
 
 const MAX_KEPT: usize = 12;
 
 impl Report {
     pub(super) fn mismatch(&mut self, text: String) {
+        self.miss(Miss::Other, text);
+    }
+
+    pub(super) fn miss(&mut self, kind: Miss, text: String) {
+        self.by_kind[kind as usize] += 1;
         self.mismatch_count += 1;
         if self.mismatches.len() < MAX_KEPT {
             self.mismatches.push(text);
         }
+    }
+
+    /// How many disagreements were of `kind`.
+    pub(super) fn count(&self, kind: Miss) -> usize {
+        self.by_kind[kind as usize]
     }
 
     /// Panics with the disagreements, if there are any.
@@ -735,11 +763,15 @@ fn one_call(
     let (want, message) = h.interpret_detail(name, &args_a);
     let (got, io) = h.run_compiled(name, &args_b);
     r.calls += 1;
-    let at = |r: &mut Report, why: String| {
-        r.mismatch(format!("{name}({}): {why}", describe(&args_a)));
+    let at = |r: &mut Report, kind: Miss, why: String| {
+        r.miss(kind, format!("{name}({}): {why}", describe(&args_a)));
     };
     if !same_outcome(&got, &want, spec.loose) {
-        at(r, format!("compiled {got:?}, interpreter {want:?}"));
+        let kind = match (&got, &want) {
+            (Outcome::Fault(_), Outcome::Fault(_)) => Miss::Fault,
+            _ => Miss::Result,
+        };
+        at(r, kind, format!("compiled {got:?}, interpreter {want:?}"));
         return matches!(want, Outcome::Fault(_)) || matches!(got, Outcome::Fault(_));
     }
     if let (Outcome::Fault(o), Some(message)) = (&want, &message) {
@@ -748,6 +780,7 @@ fn one_call(
         if f.code != o.code {
             at(
                 r,
+                Miss::Fault,
                 format!(
                     "fault code {} against {}",
                     fault_name(f.code),
@@ -759,6 +792,7 @@ fn one_call(
         if *fname != o.function || f.line != o.line {
             at(
                 r,
+                Miss::Fault,
                 format!(
                     "fault at {fname}:{} against {}:{}",
                     f.line, o.function, o.line
@@ -769,15 +803,17 @@ fn one_call(
             Ok(aux) if aux == f.aux => {}
             Ok(aux) => at(
                 r,
+                Miss::Aux,
                 format!("fault aux {:#x} against {aux:#x} ({message})", f.aux),
             ),
-            Err(e) => at(r, e),
+            Err(e) => at(r, Miss::Aux, e),
         }
         return true;
     }
     if io.fault.code != FAULT_NONE {
         at(
             r,
+            Miss::Result,
             format!(
                 "the block has the fault {} on a call that returned",
                 fault_name(io.fault.code)
@@ -787,7 +823,11 @@ fn one_call(
     let (sa, sb) = (state_of(&s.a, spec.loose), state_of(&s.b, spec.loose));
     r.states += usize::from(!sa.is_empty());
     if sa != sb {
-        at(r, "the state the call left differs".to_string());
+        at(
+            r,
+            Miss::State,
+            "the state the call left differs".to_string(),
+        );
     }
     false
 }
@@ -918,9 +958,10 @@ pub(super) fn run_in(h: &mut Harness, spec: &Spec<'_>) -> Report {
             }
             // The state after `deactivate` is the interpreter's replay's (7.6).
             if !session.finish(h, spec.loose) {
-                r.mismatch(format!(
-                    "{name}: the state handed back by deactivate differs"
-                ));
+                r.miss(
+                    Miss::State,
+                    format!("{name}: the state handed back by deactivate differs"),
+                );
             }
         }
         r.per_fn.push((name.to_string(), fa, ok));

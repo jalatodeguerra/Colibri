@@ -13,7 +13,7 @@
 use colibri_check::hir::MathFn;
 
 use super::Options;
-use super::diff::{Report, Spec, run_generated, run_generated_with, run_program};
+use super::diff::{Miss, Report, Spec, run_generated, run_generated_with, run_program};
 use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
 use super::{tests, tests_activate, tests_buf, tests_const, tests_num, tests_sync, tests_vec};
@@ -547,30 +547,52 @@ fn every_program_of_the_corpus_runs_the_same_compiled() {
 fn the_runner_reports_a_defect_of_the_lowering() {
     let programs = corpus();
     let find = |name: &str| programs.iter().find(|p| p.name == name).expect("a program");
-    let control = |name: &str, mutation: Mutation| -> usize {
+    let control = |name: &str, mutation: Mutation| -> Report {
         let options = Options {
             mutation,
             ..Options::default()
         };
-        find(name).run_with(1, options).mismatch_count
+        find(name).run_with(1, options)
     };
-    for (name, m) in [
-        ("scalars", Mutation::SwapSubF),
-        ("scalars", Mutation::LtAsLe),
-        ("class fields and methods", Mutation::SkipFieldStore),
-        ("class fields and methods", Mutation::NoFrozenCheck),
-        ("an activated processor", Mutation::SkipFieldStore),
+    // Each with the comparison that must see it.
+    for (name, m, kind) in [
+        ("scalars", Mutation::SwapSubF, Miss::Result),
+        ("scalars", Mutation::LtAsLe, Miss::Result),
+        (
+            "class fields and methods",
+            Mutation::SkipFieldStore,
+            Miss::State,
+        ),
+        // The frozen variant: the interpreter faults, compiled code returns.
+        (
+            "class fields and methods",
+            Mutation::NoFrozenCheck,
+            Miss::Result,
+        ),
+        (
+            "an activated processor",
+            Mutation::SkipFieldStore,
+            Miss::State,
+        ),
         // The fault record beyond its code: the `aux` (the index of a literal, the index and
         // length of a bounds fault) and the line.
-        ("panic and assert", Mutation::WrongAux),
-        ("buffers", Mutation::WrongAux),
-        ("scalars", Mutation::WrongLine),
-        ("vector loops", Mutation::SwapSubF),
+        ("panic and assert", Mutation::WrongAux, Miss::Aux),
+        ("buffers", Mutation::WrongAux, Miss::Aux),
+        ("scalars", Mutation::WrongLine, Miss::Fault),
+        ("vector loops", Mutation::SwapSubF, Miss::State),
     ] {
-        assert_eq!(control(name, Mutation::None), 0, "{name}: clean without it");
-        let seen = control(name, m);
-        eprintln!("{m:?} in {name}: {seen} disagreements");
-        assert!(seen > 0, "{name}: the runner did not see {m:?}");
+        assert_eq!(
+            control(name, Mutation::None).mismatch_count,
+            0,
+            "{name}: clean without it"
+        );
+        let r = control(name, m);
+        eprintln!(
+            "{m:?} in {name}: {} disagreements, {} of them {kind:?}",
+            r.mismatch_count,
+            r.count(kind)
+        );
+        assert!(r.count(kind) > 0, "{name}: the runner did not see {m:?}");
     }
 }
 
@@ -955,14 +977,14 @@ fn generated_programs_run_the_same_compiled() {
 #[test]
 fn generated_programs_report_a_defect_of_the_lowering() {
     let n = env_u64("COLIBRI_AOT_FUZZ_CONTROLS", 120);
-    for mutation in [
-        Mutation::SwapSubF,
-        Mutation::LtAsLe,
+    for (mutation, kind) in [
+        (Mutation::SwapSubF, Miss::Result),
+        (Mutation::LtAsLe, Miss::Result),
         // The state after a call, the frozen variant, the fault record's `aux` and line.
-        Mutation::SkipFieldStore,
-        Mutation::NoFrozenCheck,
-        Mutation::WrongAux,
-        Mutation::WrongLine,
+        (Mutation::SkipFieldStore, Miss::State),
+        (Mutation::NoFrozenCheck, Miss::Result),
+        (Mutation::WrongAux, Miss::Aux),
+        (Mutation::WrongLine, Miss::Fault),
     ] {
         let mut seen = Vec::new();
         for seed in 0..n {
@@ -971,7 +993,7 @@ fn generated_programs_report_a_defect_of_the_lowering() {
                 mutation,
                 ..Options::default()
             };
-            if run_generated_with(&g, seed, options).mismatch_count > 0 {
+            if run_generated_with(&g, seed, options).count(kind) > 0 {
                 seen.push(seed);
                 // One is the control; `COLIBRI_AOT_FUZZ_CONTROLS` counts them all.
                 if n == 120 {
@@ -981,7 +1003,7 @@ fn generated_programs_report_a_defect_of_the_lowering() {
         }
         assert!(
             !seen.is_empty(),
-            "{mutation:?}: no generated program of {n} saw it"
+            "{mutation:?}: no generated program of {n} saw it ({kind:?})"
         );
         eprintln!(
             "{mutation:?}: seen by {} programs, first seed {}",
