@@ -33,11 +33,17 @@
 //! | 72 | 8 | `largest_frame`: the largest frame of any function, in bytes |
 //! | 80 | 4+4 | `literals`: offset and count (format 2) |
 //! | 88 | 4+4 | `plan`: offset and length of the activation plan (format 3) |
+//! | 96 | 4+4 | `options`: offset and length ([`OPTIONS_LEN`](crate::hash::OPTIONS_LEN), 48) of the build options the object was made with, as [`BuildOptions::encode`](crate::hash::BuildOptions::encode) writes them (format 4) |
 //!
-//! An entry ([`ENTRY_SIZE`], 16 bytes): `key: u64` (what the embedder keys it by, the `TypeId` of a
+//! An entry ([`ENTRY_SIZE`], 40 bytes): `key: u64` (what the embedder keys it by, the `TypeId` of a
 //! class for `clap.Processor`), `role: u32` (what the embedder calls it: `process`, `reset`, ...),
-//! `fn_id: u32`, which names one of the functions below. The table is in the order the build
-//! gave.
+//! `fn_id: u32`, which names one of the functions below, and the entry's loop budget hint
+//! ([`BudgetHint`](crate::BudgetHint), format 4): `base`, `per_frame` and `per_event`, each a
+//! `u64`. The table is in the order the build gave.
+//!
+//! The **program hash** at offset 40 is [`crate::hash::program_hash`] of the pack, the `colibri`
+//! version, the layout hash and the options of this record: [`ObjectView::check_program`] recomputes it from what the
+//! runner has (a [`ProgramId`](crate::hash::ProgramId)) and refuses an object that does not match.
 //!
 //! A function ([`FN_SIZE`], 32 bytes), in strictly ascending `fn_id` order: `code: u64` (the address of the function,
 //! written by the linker), `fn_id: u32`, `line_count: u32`, `name_off: u32`, `name_len: u32`,
@@ -71,6 +77,9 @@
 
 use core::fmt;
 
+use crate::BudgetHint;
+use crate::hash::{BuildOptions, HashMismatch, OPTIONS_LEN, ProgramId, check_program_hash};
+
 /// The symbol of the blob.
 pub const SYM_OBJECT: &str = "colibri_object";
 /// The symbol of the layout numbers (the bytes `Layout::to_bytes` makes).
@@ -83,13 +92,16 @@ pub const SYM_PROGRAM_HASH: &str = "colibri_program_hash";
 pub const EXPORTED_SYMBOLS: [&str; 4] = [SYM_OBJECT, SYM_LAYOUT, SYM_LAYOUT_HASH, SYM_PROGRAM_HASH];
 
 /// The version of the format of the blob.
-pub const OBJECT_ABI: u32 = 3;
+///
+/// 4: the build options the object was made with (header offset 96), and a loop budget hint in
+/// every entry (row 15).
+pub const OBJECT_ABI: u32 = 4;
 /// The first eight bytes of the blob.
 pub const MAGIC: [u8; 8] = *b"COLIBRIO";
 /// The size of the header.
-pub const HEADER_SIZE: usize = 96;
+pub const HEADER_SIZE: usize = 104;
 /// The size of an entry.
-pub const ENTRY_SIZE: usize = 16;
+pub const ENTRY_SIZE: usize = 40;
 /// The size of a function record.
 pub const FN_SIZE: usize = 32;
 /// The size of a literal's record.
@@ -127,6 +139,8 @@ pub struct Entry {
     pub key: u64,
     pub role: u32,
     pub fn_id: u32,
+    /// The loop budget of one call of this entry (design 7.4.4).
+    pub budget: BudgetHint,
 }
 
 /// One compiled function of the object.
@@ -189,6 +203,10 @@ impl<'a> ObjectView<'a> {
         }
         v.range(48, ENTRY_SIZE, "entries")?;
         v.range(88, 1, "activation plan")?;
+        let (_, options_len) = v.range(96, 1, "build options")?;
+        if options_len != OPTIONS_LEN {
+            return Err(ObjectError::Malformed("the build options are not 48 bytes"));
+        }
         let (lit_off, lit_n) = v.range(80, LITERAL_SIZE, "literals")?;
         for i in 0..lit_n {
             let at = lit_off + i * LITERAL_SIZE;
@@ -313,6 +331,37 @@ impl<'a> ObjectView<'a> {
             .unwrap_or(&[0; PROGRAM_HASH_LEN])
     }
 
+    /// The build options the object was made with, as the 48 bytes the hash covers
+    /// (`parse` checked the length).
+    pub fn options_bytes(&self) -> &'a [u8] {
+        let (off, n) = (
+            u32_at(self.bytes, 96) as usize,
+            u32_at(self.bytes, 100) as usize,
+        );
+        &self.bytes[off..off + n]
+    }
+
+    /// The build options, decoded; `None` if they are not in a format this crate reads.
+    pub fn options(&self) -> Option<BuildOptions> {
+        BuildOptions::decode(self.options_bytes())
+    }
+
+    /// Checks the recorded program hash against the one computed from `id` (the pack, version and
+    /// layout this runner has) and this record's own options. `allow_hook_mode` is for the
+    /// test host of the sanitizer: a production runner passes `false`.
+    pub fn check_program(
+        &self,
+        id: &ProgramId<'_>,
+        allow_hook_mode: bool,
+    ) -> Result<(), HashMismatch> {
+        check_program_hash(
+            self.program_hash(),
+            self.options_bytes(),
+            id,
+            allow_hook_mode,
+        )
+    }
+
     /// The static stack bound of the entries, in bytes.
     pub fn stack_bound(&self) -> u64 {
         u64_at(self.bytes, 64)
@@ -369,6 +418,11 @@ impl<'a> ObjectView<'a> {
                 key: u64_at(bytes, at),
                 role: u32_at(bytes, at + 8),
                 fn_id: u32_at(bytes, at + 12),
+                budget: BudgetHint {
+                    base: u64_at(bytes, at + 16),
+                    per_frame: u64_at(bytes, at + 24),
+                    per_event: u64_at(bytes, at + 32),
+                },
             }
         })
     }
@@ -440,7 +494,8 @@ mod build {
     use alloc::vec::Vec;
 
     use super::{
-        ENTRY_SIZE, Entry, FN_SIZE, HEADER_SIZE, LITERAL_SIZE, MAGIC, OBJECT_ABI, PROGRAM_HASH_LEN,
+        ENTRY_SIZE, Entry, FN_SIZE, HEADER_SIZE, LITERAL_SIZE, MAGIC, OBJECT_ABI, OPTIONS_LEN,
+        PROGRAM_HASH_LEN,
     };
 
     /// One function of the blob.
@@ -463,6 +518,8 @@ mod build {
         pub fns: &'a [BlobFn],
         pub stack_bound: u64,
         pub largest_frame: u64,
+        /// The build options, [`BuildOptions::encode`](crate::hash::BuildOptions::encode).
+        pub options: &'a [u8; OPTIONS_LEN],
         /// The messages of `panic` and `assert`, by the index the fault's `aux` carries.
         pub literals: &'a [String],
         /// The activation plan (format 3), opaque to this crate.
@@ -504,11 +561,17 @@ mod build {
         let hash_off = at(&b)?;
         b.extend_from_slice(parts.program_hash.as_slice());
         align(&mut b, 8);
+        let options_off = at(&b)?;
+        b.extend_from_slice(parts.options);
+        align(&mut b, 8);
         let entries_off = at(&b)?;
         for e in parts.entries {
             b.extend_from_slice(&e.key.to_le_bytes());
             b.extend_from_slice(&e.role.to_le_bytes());
             b.extend_from_slice(&e.fn_id.to_le_bytes());
+            b.extend_from_slice(&e.budget.base.to_le_bytes());
+            b.extend_from_slice(&e.budget.per_frame.to_le_bytes());
+            b.extend_from_slice(&e.budget.per_event.to_le_bytes());
         }
         debug_assert_eq!(
             b.len(),
@@ -576,6 +639,8 @@ mod build {
         put32(&mut b, 84, len32(parts.literals.len())?);
         put32(&mut b, 88, plan_off);
         put32(&mut b, 92, len32(parts.plan.len())?);
+        put32(&mut b, 96, options_off);
+        put32(&mut b, 100, len32(parts.options.len())?);
         Ok((b, slots))
     }
 }
@@ -587,6 +652,14 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+    use crate::hash::{BuildOptions, program_hash};
+
+    const OPTIONS: [u8; OPTIONS_LEN] = {
+        let mut o = [0u8; OPTIONS_LEN];
+        o[0] = 1;
+        o[1] = 3;
+        o
+    };
 
     fn sample() -> (Vec<u8>, Vec<usize>) {
         let fns = vec![
@@ -614,11 +687,17 @@ mod tests {
                 key: 0xdead_beef_0000_0001,
                 role: 1,
                 fn_id: 7,
+                budget: BudgetHint {
+                    base: 1000,
+                    per_frame: 11,
+                    per_event: 222,
+                },
             },
             Entry {
                 key: 0xdead_beef_0000_0001,
                 role: 2,
                 fn_id: 40,
+                budget: BudgetHint::UNLIMITED,
             },
         ];
         build_blob(&BlobParts {
@@ -629,6 +708,7 @@ mod tests {
             fns: &fns,
             stack_bound: 1234,
             largest_frame: 64,
+            options: &OPTIONS,
             literals: &[
                 "negative".to_string(),
                 "".to_string(),
@@ -659,6 +739,20 @@ mod tests {
         assert_eq!(v.literal(3), None);
         assert_eq!(v.entries().count(), 2);
         assert_eq!(v.entry(0xdead_beef_0000_0001, 2).unwrap().fn_id, 40);
+        // The budget hints are the entries' own, and the options are the 48 bytes given.
+        assert_eq!(
+            v.entry(0xdead_beef_0000_0001, 1).unwrap().budget,
+            BudgetHint {
+                base: 1000,
+                per_frame: 11,
+                per_event: 222
+            }
+        );
+        assert_eq!(
+            v.entry(0xdead_beef_0000_0001, 2).unwrap().budget,
+            BudgetHint::UNLIMITED
+        );
+        assert_eq!(v.options_bytes(), &OPTIONS);
         assert!(v.entry(0xdead_beef_0000_0001, 3).is_none());
         let a = v.function(2).unwrap();
         assert_eq!((a.name, a.frame), ("alpha", 48));
@@ -715,7 +809,7 @@ mod tests {
             Err(ObjectError::Malformed(_))
         ));
         // Every field that holds an offset or a count, set to something huge.
-        for at in (32..64).step_by(4).chain([80, 84, 88, 92]) {
+        for at in (32..64).step_by(4).chain([80, 84, 88, 92, 96, 100]) {
             let mut bad = blob.clone();
             bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(ObjectView::parse(&bad).is_err(), "field at {at}");
@@ -831,6 +925,86 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_is_base_plus_frames_and_events_and_never_below_base() {
+        let h = BudgetHint {
+            base: 100,
+            per_frame: 3,
+            per_event: 50,
+        };
+        assert_eq!(h.for_call(0, 0), 100);
+        // An event-only part (`frames == 0`) is not given a budget of zero (7.4.4).
+        assert_eq!(h.for_call(0, 1024), 100 + 50 * 1024);
+        assert_eq!(h.for_call(512, 0), 100 + 3 * 512);
+        assert_eq!(h.for_call(512, 2), 100 + 3 * 512 + 100);
+        // Saturating, never negative, never under `base`.
+        let big = BudgetHint {
+            base: u64::MAX,
+            per_frame: u64::MAX,
+            per_event: u64::MAX,
+        };
+        assert_eq!(big.for_call(u32::MAX, u32::MAX), i64::MAX);
+        assert_eq!(BudgetHint::UNLIMITED.for_call(u32::MAX, u32::MAX), i64::MAX);
+        for frames in [0, 1, 4096, u32::MAX] {
+            for events in [0, 1, 1024, u32::MAX] {
+                assert!(h.for_call(frames, events) >= 100);
+            }
+        }
+    }
+
+    #[test]
+    fn the_record_checks_its_program_hash_against_the_pack_it_is_given() {
+        let options = BuildOptions {
+            budget: true,
+            vectorize: true,
+            tsan: false,
+            rt_audit: false,
+            runtime_stack: 0,
+            policy: [0; 32],
+        };
+        let mut hash = program_hash(b"pack", "1.2.3", 77, &options);
+        let build = |hash: &[u8; 32], opts: &[u8; OPTIONS_LEN]| {
+            build_blob(&BlobParts {
+                layout_hash: 77,
+                layout: b"x",
+                program_hash: hash,
+                entries: &[],
+                fns: &[],
+                stack_bound: 0,
+                largest_frame: 0,
+                options: opts,
+                literals: &[],
+                plan: &[],
+            })
+            .unwrap()
+            .0
+        };
+        let blob = build(&hash, &options.encode());
+        let v = ObjectView::parse(&blob).unwrap();
+        assert_eq!(v.options(), Some(options));
+        let id = crate::hash::ProgramId {
+            pack: b"pack",
+            version: "1.2.3",
+            layout_hash: 77,
+        };
+        assert_eq!(v.check_program(&id, false), Ok(()));
+        let stale = crate::hash::ProgramId {
+            pack: b"pack2",
+            ..id
+        };
+        assert_eq!(
+            v.check_program(&stale, false),
+            Err(crate::hash::HashMismatch::Differs)
+        );
+        // A recorded hash that is not the pack's.
+        hash[0] ^= 1;
+        let blob = build(&hash, &options.encode());
+        assert_eq!(
+            ObjectView::parse(&blob).unwrap().check_program(&id, false),
+            Err(crate::hash::HashMismatch::Differs)
+        );
+    }
+
+    #[test]
     fn functions_out_of_order_are_refused_by_the_writer() {
         let f = |id| BlobFn {
             fn_id: id,
@@ -846,6 +1020,7 @@ mod tests {
             fns: &[f(5), f(5)],
             stack_bound: 0,
             largest_frame: 0,
+            options: &OPTIONS,
             literals: &[],
             plan: &[],
         });
@@ -855,6 +1030,7 @@ mod tests {
             key: 1,
             role: 1,
             fn_id,
+            budget: BudgetHint::default(),
         };
         let fns = [f(5), f(9)];
         let build = |entries: &[Entry]| {
@@ -866,6 +1042,7 @@ mod tests {
                 fns: &fns,
                 stack_bound: 0,
                 largest_frame: 0,
+                options: &OPTIONS,
                 literals: &[],
                 plan: &[],
             })
