@@ -21,7 +21,7 @@ use colibri_check::types::{IntTy, Ty, TypeId};
 use colibri_core::buf::ElemKind;
 use colibri_core::value::Value as CoValue;
 
-use crate::bytecode::{AnchorKind, BufKind, Chunk, Op, Site};
+use crate::bytecode::{AnchorKind, BufKind, Chunk, Op, Site, SyncKind};
 
 pub(super) type Reg = u16;
 
@@ -51,10 +51,53 @@ pub(super) enum Kind {
     Obj(TypeId),
     /// A reference to a list of this element kind: the address of the `ListObj`.
     List(Box<Kind>),
+    /// A reference to a `Value::Sync` handle (`Atomic[T]` or `ParamValues`): the address of the
+    /// `SyncHandle`, read from a field or an element like the address of a class object. It is a
+    /// leaf of the graph: the only things compiled code does with it are the atomic accesses of
+    /// [`Handle`] (7.4.6 and 7.4.9).
+    Sync(Handle),
     /// A string literal, by its index in the constants of the function: no machine value. It is
     /// the message of a `panic` or an `assert` (the only place a string has a compiled form,
     /// design 6.2), which the compiler turns into the index of the object's table of literals.
     Lit(u32),
+}
+
+/// Which handle a [`Kind::Sync`] is: the `T` of an `Atomic[T]`, or a `ParamValues`. The numbers
+/// are the handle kinds of the layout contract (`sync.kind.*`), see [`Handle::code`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Handle {
+    /// `Atomic[bool]`: a cell holding 0 or 1 (any nonzero word reads as `true`).
+    Bool,
+    /// `Atomic[int]`.
+    Int,
+    /// `Atomic[float]`: the cell holds the bits.
+    Float,
+    /// `ParamValues`.
+    Params,
+}
+
+impl Handle {
+    /// The handle kind number the core gives it (`colibri_core::sync::KIND_*`, the layout's
+    /// `sync.kind.*`): what the activate-time walk (design 8.3) compares with the `kind` word of
+    /// the handle it finds in a field of this type.
+    pub(super) fn code(self) -> u32 {
+        match self {
+            Handle::Bool => colibri_core::sync::KIND_BOOL,
+            Handle::Int => colibri_core::sync::KIND_INT,
+            Handle::Float => colibri_core::sync::KIND_FLOAT,
+            Handle::Params => colibri_core::sync::KIND_PARAMS,
+        }
+    }
+
+    /// The kind of the value an `Atomic[T]` holds (`None` for a `ParamValues`).
+    fn value(self) -> Option<Kind> {
+        match self {
+            Handle::Bool => Some(Kind::Bool),
+            Handle::Int => Some(Kind::Int),
+            Handle::Float => Some(Kind::Float),
+            Handle::Params => None,
+        }
+    }
 }
 
 impl fmt::Display for Kind {
@@ -69,6 +112,10 @@ impl fmt::Display for Kind {
             Kind::Obj(t) => write!(f, "a class object (type {})", t.0),
             Kind::List(e) => write!(f, "a list of {e}"),
             Kind::Lit(_) => f.write_str("a string literal"),
+            Kind::Sync(Handle::Bool) => f.write_str("an `Atomic[bool]`"),
+            Kind::Sync(Handle::Int) => f.write_str("an `Atomic[int]`"),
+            Kind::Sync(Handle::Float) => f.write_str("an `Atomic[float]`"),
+            Kind::Sync(Handle::Params) => f.write_str("a `ParamValues`"),
         }
     }
 }
@@ -119,13 +166,18 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
         }
         // A `Value::Sync` handle, not a class object: `ParamValues` has no type arguments and
         // would otherwise pass as `Kind::Obj`, a `ClassObj` that it is not.
-        Ty::Adt(colibri_check::types::ATOMIC_TYPE | colibri_check::types::PARAM_VALUES_TYPE, _) => {
-            return Err(format!(
-                "`{}` has no compiled form yet: the `Atomic` and `ParamValues` handles are \
-                 lowered in part 2 of row 7c",
-                ty.render(&p.types)
-            ));
-        }
+        Ty::Adt(colibri_check::types::ATOMIC_TYPE, args) => match args.as_slice() {
+            [Ty::Bool] => Kind::Sync(Handle::Bool),
+            [Ty::Int(IntTy::I64)] => Kind::Sync(Handle::Int),
+            [Ty::Float] => Kind::Sync(Handle::Float),
+            _ => {
+                return Err(format!(
+                    "`{}` is not an `Atomic` of a `bool`, an `int` or a `float`",
+                    ty.render(&p.types)
+                ));
+            }
+        },
+        Ty::Adt(colibri_check::types::PARAM_VALUES_TYPE, _) => Kind::Sync(Handle::Params),
         Ty::Adt(id, args) if args.is_empty() => match &p.types[id.0 as usize].kind {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
             TypeDefKind::HostClass => {
@@ -537,6 +589,76 @@ impl<'a> FnInfo<'a> {
         }
     }
 
+    /// The kinds an [`Op::Sync`] needs and the one it gives (design 8.4): the handle in `h` says
+    /// the type of the value, so a mismatch of the bytecode is a refusal, not a guess. A `Store`
+    /// and a `set` give nothing (`x` is the handle's own register).
+    fn sync_effect(
+        &self,
+        st: &[Slot],
+        kind: SyncKind,
+        x: Reg,
+        h: Reg,
+        a: Reg,
+        defs: &mut Vec<(Reg, Kind)>,
+    ) -> Result<(), String> {
+        let Kind::Sync(handle) = *rd(st, h)? else {
+            return Err(format!("{kind:?} of {}", rd(st, h)?));
+        };
+        let value = handle.value();
+        let atomic = |what: &str| {
+            value
+                .clone()
+                .ok_or_else(|| format!("{what} of {}", Kind::Sync(handle)))
+        };
+        let table = |what: &str| {
+            if handle == Handle::Params {
+                Ok(())
+            } else {
+                Err(format!("{what} of {}", Kind::Sync(handle)))
+            }
+        };
+        match kind {
+            SyncKind::Load => defs.push((x, atomic("`load`")?)),
+            SyncKind::Store => need(st, a, &atomic("`store`")?)?,
+            SyncKind::Swap => {
+                let v = atomic("`swap`")?;
+                need(st, a, &v)?;
+                defs.push((x, v));
+            }
+            SyncKind::FetchAdd => {
+                if handle != Handle::Int {
+                    return Err(format!("`fetch_add` of {}", Kind::Sync(handle)));
+                }
+                need(st, a, &Kind::Int)?;
+                defs.push((x, Kind::Int));
+            }
+            SyncKind::CompareExchange => {
+                if !matches!(handle, Handle::Int | Handle::Bool) {
+                    return Err(format!("`compare_exchange` of {}", Kind::Sync(handle)));
+                }
+                let v = atomic("`compare_exchange`")?;
+                need(st, a, &v)?;
+                need(st, a + 1, &v)?;
+                defs.push((x, Kind::Bool));
+            }
+            SyncKind::ParamGet => {
+                table("`get`")?;
+                need(st, a, &Kind::Int)?;
+                defs.push((x, Kind::Float));
+            }
+            SyncKind::ParamSet => {
+                table("`set`")?;
+                need(st, a, &Kind::Int)?;
+                need(st, a + 1, &Kind::Float)?;
+            }
+            SyncKind::ParamLen => {
+                table("`len`")?;
+                defs.push((x, Kind::Int));
+            }
+        }
+        Ok(())
+    }
+
     fn effect(&self, pc: usize, st: &[Slot]) -> Result<Eff, String> {
         use Kind::{Bool, Float, Int, Unit};
         let op = self.code[pc];
@@ -793,6 +915,7 @@ impl<'a> FnInfo<'a> {
                     }
                 }
             }
+            Op::Sync { kind, x, h, a } => self.sync_effect(st, kind, x, h, a, &mut defs)?,
             Op::Builtin { d, base, site } => {
                 let (b, argc) = super::host::builtin_site(&self.chunk, site)?;
                 let want = bulk_params(b, st, base)?;

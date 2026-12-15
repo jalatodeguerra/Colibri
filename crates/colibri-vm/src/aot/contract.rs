@@ -53,6 +53,18 @@ pub struct Contract {
     pub buf_len: i32,
     /// `buf.frozen`: the byte that is set on a `const` buffer and on the copy a `Shared` gives.
     pub buf_frozen: i32,
+    /// `sync.handle.payload`: the word of a `SyncHandle` that holds the address of its payload (an
+    /// `AtomicCell` or an `AtomicArray`, `Arc::as_ptr`, not the `ArcInner`). Fixed for the life
+    /// of the handle.
+    pub sync_payload: i32,
+    /// `sync.atomic_cell.bits`: the 8-byte atomic word of an `AtomicCell`.
+    pub sync_cell_bits: i32,
+    /// `sync.atomic_array.len`: the 8-byte number of cells of an `AtomicArray` (never written
+    /// after the array is made).
+    pub sync_array_len: i32,
+    /// `sync.atomic_array.cells`: the word of an `AtomicArray` that points at its first cell (an
+    /// 8-byte atomic word; the cells never move).
+    pub sync_array_cells: i32,
     /// `io.budget`: the loop budget of the call (an `i64`).
     pub io_budget: i32,
     pub io_fault: i32,
@@ -140,6 +152,43 @@ impl Contract {
                 ));
             }
         }
+        // The atomic accesses of the handles are 8 bytes wide and must be naturally aligned (a
+        // misaligned atomic traps): the payloads are 8-aligned (`sync.rs` asserts it), so their
+        // offsets must be multiples of 8 and inside the payload.
+        let (bits, cell_size) = (get("sync.atomic_cell.bits")?, get("sync.atomic_cell.size")?);
+        if bits % 8 != 0 || bits.checked_add(8).is_none_or(|end| end > cell_size) {
+            return Err(format!(
+                "`sync.atomic_cell.bits` is {bits} in a cell of {cell_size} bytes: compiled code \
+                 reads an aligned 8-byte word"
+            ));
+        }
+        for name in [
+            "sync.handle.payload",
+            "sync.atomic_array.len",
+            "sync.atomic_array.cells",
+        ] {
+            let at = get(name)?;
+            if at % 8 != 0 {
+                return Err(format!(
+                    "`{name}` is {at}: compiled code reads an aligned word"
+                ));
+            }
+        }
+        // The handle kinds are the numbers of the core: the activate-time walk compares them
+        // with the kind that the type of a field needs (`Handle::code`).
+        for (name, kind) in [
+            ("sync.kind.bool", colibri_core::sync::KIND_BOOL),
+            ("sync.kind.int", colibri_core::sync::KIND_INT),
+            ("sync.kind.float", colibri_core::sync::KIND_FLOAT),
+            ("sync.kind.params", colibri_core::sync::KIND_PARAMS),
+        ] {
+            let got = get(name)?;
+            if got != u64::from(kind) {
+                return Err(format!(
+                    "`{name}` is {got} in the layout, {kind} in colibri-core"
+                ));
+            }
+        }
         let slot_of = |name: &str| -> Result<u32, String> {
             let full = format!("rt.slot.{name}");
             let n = get(&format!("io.{full}"))?;
@@ -184,6 +233,10 @@ impl Contract {
             buf_ptr: off("buf.ptr")?,
             buf_len: off("buf.len")?,
             buf_frozen: off("buf.frozen")?,
+            sync_payload: off("sync.handle.payload")?,
+            sync_cell_bits: off("sync.atomic_cell.bits")?,
+            sync_array_len: off("sync.atomic_array.len")?,
+            sync_array_cells: off("sync.atomic_array.cells")?,
             io_budget: off("io.budget")?,
             io_fault: off("io.fault")?,
             io_fault_code: off("io.fault.code")?,

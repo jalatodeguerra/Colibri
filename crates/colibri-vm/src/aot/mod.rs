@@ -49,9 +49,23 @@
 //! `panic("literal")`: their messages are the object's table of literals, and the `aux` of the
 //! fault is the index.
 //!
+//! `Atomic[T]` and `ParamValues` (row 7c, part 2): a handle is a kind of its own ([`kinds::Kind::Sync`],
+//! one machine word: the address of the `SyncHandle`, read from a field, a list element or a
+//! parameter like the address of a class object). Every `Op::Sync` is inline Cranelift with no
+//! symbol, libcall or table slot: one readonly load of the handle's `payload` word, then an atomic
+//! access of the cell word (`sync.atomic_cell.bits`) or, for a `ParamValues`, the bounds compare
+//! (`FAULT_BOUNDS`, `aux` as for a list) and the access at `cells + 8 * id`. The orderings are
+//! core's at least: Cranelift's atomics are sequentially consistent (`ldar`/`stlr`/`ldaxr`+`stlxr`
+//! on aarch64, `mov`+`mfence`, `xchg` and `lock` forms on x86-64), which imply the acquire, release
+//! and acquire-release of `colibri_core::sync`. `fetch_add` wraps; a float is a bit cast;
+//! `Atomic[bool].compare_exchange` is the interpreter's retry loop. Compiled code never reads a
+//! handle's `kind` word (the checker typed every access): the activate-time walk compares it with
+//! [`sync_handle_kind`] of the field's type (row 12). Thread-sanitizer hooks for these accesses
+//! are row 14.
+//!
 //! Not yet (M2 and later): `Dyn` calls, `defer`, `for x in list` holds, `f32` and the narrow
 //! integer types (and `u64`) as values of their own, `const` folding and the const table, string
-//! values (the messages of a `panic` and an `assert` are the only strings), and the `Sync` lowering.
+//! values (the messages of a `panic` and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
 
 pub mod contract;
 mod emit;
@@ -77,6 +91,9 @@ mod tests_num;
 mod tests_obj;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_sync;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_vec;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -99,6 +116,20 @@ pub use emit::{Emitted, EntrySpec, Exports, ObjectSpec, Target, emit_object};
 pub use host::MATH_HOST_FNS;
 use kinds::FnInfo;
 pub use kinds::Refusal;
+
+/// The handle kind number (the layout contract's `sync.kind.*`: `colibri_core::sync::KIND_BOOL`,
+/// `KIND_INT`, `KIND_FLOAT`, `KIND_PARAMS`) that a field, parameter or element of type `ty` must
+/// hold, or `None` when `ty` is not an `Atomic[bool]`, `Atomic[int]`, `Atomic[float]` or a
+/// `ParamValues`. Compiled code does not read the `kind` word of a handle (the checker typed
+/// every access); the activate-time walk (design 8.3) compares it with this number for every
+/// handle it finds, so that a host that put an `Atomic[bool]` where the program says
+/// `Atomic[int]` is refused instead of being read as the wrong type.
+pub fn sync_handle_kind(program: &Program, ty: &colibri_check::types::Ty) -> Option<u32> {
+    match kinds::kind_of(program, ty) {
+        Ok(kinds::Kind::Sync(h)) => Some(h.code()),
+        _ => None,
+    }
+}
 
 use crate::compile::{CompileEnv, compile_body};
 
