@@ -139,6 +139,9 @@ mod tests_obj;
 mod tests_sync;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_tsan;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_vec;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -357,6 +360,17 @@ pub struct Options {
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have
     /// the scalar loop to compare with.
     pub vectorize: bool,
+    /// Hook mode for ThreadSanitizer (design 7.6, row 14): every compiled function calls
+    /// `__tsan_func_entry` (with its return address) first and `__tsan_func_exit` before every
+    /// return, and every load and store of heap memory is preceded by `__tsan_read<N>` or
+    /// `__tsan_write<N>` on its address, all through the extra `RtTable` slots `slot::TSAN_*`
+    /// (never a symbol: the object still has none). TSan cannot see uninstrumented machine code,
+    /// so without the hooks a "clean" run proves nothing. **A test configuration only**: a
+    /// production table has those slots null, so the object this makes is not for it; the
+    /// recorded program hash of such an object differs ([`Options::bind_program_hash`]) and
+    /// `activate` refuses it against a production pack. Off, the machine code is byte for byte
+    /// what it was before the option existed (`tests_tsan`). See the module documentation.
+    pub tsan: bool,
     /// The linkage of the compiled functions: `Export` (the default, what an in-process module
     /// looks them up by) or `Local` (an object, which exports its tables only: [`emit_object`]
     /// sets it).
@@ -374,6 +388,32 @@ pub struct Options {
     pub mutation: lower::Mutation,
 }
 
+/// What a hook-mode object's recorded program hash is masked with (see
+/// [`Options::bind_program_hash`]): 32 bytes, none zero.
+const TSAN_HASH_MASK: [u8; 32] = [
+    0x54, 0x53, 0x41, 0x4e, 0x3a, 0x68, 0x6f, 0x6f, 0x6b, 0x73, 0x3a, 0x72, 0x6f, 0x77, 0x31, 0x34,
+    0xa5, 0x5a, 0xc3, 0x3c, 0x96, 0x69, 0xf0, 0x0f, 0x81, 0x18, 0xe7, 0x7e, 0xb4, 0x4b, 0xd2, 0x2d,
+];
+
+impl Options {
+    /// The program hash an object made with these options records, from the hash the build
+    /// computed for the program (design 7.2). The options that change the machine code without
+    /// changing the program are part of the identity of the object: a production object records
+    /// `program_hash` as it is, and a hook-mode object ([`Options::tsan`]) records it masked, so
+    /// the two can never be mistaken for each other (the comparison at `activate` fails) and no
+    /// hook-mode object matches the hash of a pack built for production. The mask is a bijection
+    /// (xor with a fixed pattern of non-zero bytes), so it differs in every byte.
+    pub fn bind_program_hash(&self, program_hash: &[u8; 32]) -> [u8; 32] {
+        let mut h = *program_hash;
+        if self.tsan {
+            for (b, m) in h.iter_mut().zip(TSAN_HASH_MASK) {
+                *b ^= m;
+            }
+        }
+        h
+    }
+}
+
 impl Default for Options {
     fn default() -> Options {
         Options {
@@ -381,6 +421,7 @@ impl Default for Options {
             runtime_stack: RUNTIME_STACK,
             budget: true,
             vectorize: true,
+            tsan: false,
             function_linkage: Linkage::Export,
             capture_unwind: false,
             #[cfg(test)]
@@ -398,9 +439,22 @@ pub fn build_table(
     compiled: &Compiled,
     shim_of: &dyn Fn(&str) -> Option<colibri_rt_abi::RtShim>,
 ) -> Result<colibri_rt_abi::rt::RtTableBuf, colibri_rt_abi::rt::TableError> {
+    build_table_with(compiled, shim_of, None)
+}
+
+/// [`build_table`] with the TSan slots filled from `hooks`, for the table of an object made in
+/// hook mode ([`Options::tsan`]); `None` leaves them null, which is what a production table has.
+pub fn build_table_with(
+    compiled: &Compiled,
+    shim_of: &dyn Fn(&str) -> Option<colibri_rt_abi::RtShim>,
+    hooks: Option<&colibri_rt_abi::rt::TsanHooks>,
+) -> Result<colibri_rt_abi::rt::RtTableBuf, colibri_rt_abi::rt::TableError> {
     use colibri_rt_abi::rt::{RtTableBuilder, TableError};
     let mut b = RtTableBuilder::new();
     b.with_math().with_buffers();
+    if let Some(h) = hooks {
+        b.with_tsan(h);
+    }
     for s in &compiled.shims {
         let shim = shim_of(&s.name).ok_or_else(|| TableError::Missing(s.name.clone()))?;
         b.host(s.slot - slot::HOST, &s.name, &shim, &s.params, s.ret)?;
@@ -554,6 +608,7 @@ fn stack_report(
     frames: &BTreeMap<FnId, u64>,
     roots: &[FnId],
     runtime_stack: u64,
+    tsan: bool,
 ) -> StackReport {
     // Post-order over the acyclic graph, so that every callee has its bound before its caller.
     let mut bound: HashMap<FnId, u64> = HashMap::new();
@@ -573,7 +628,11 @@ fn stack_report(
                 .map(|c| bound[c])
                 .max()
                 .unwrap_or(0)
-                .max(if ans[&f].uses_table { runtime_stack } else { 0 });
+                .max(if ans[&f].uses_table || tsan {
+                    runtime_stack
+                } else {
+                    0
+                });
             bound.insert(f, frames[&f] + below);
             path.pop();
         }
@@ -739,6 +798,8 @@ pub fn compile_with<M: Module>(
             }
             em.vectorize = options.vectorize;
             em.budget = options.budget;
+            em.tsan = options.tsan;
+            em.tsan_entry();
             #[cfg(test)]
             {
                 em.vector_probe = options.vector_probe;
@@ -782,7 +843,7 @@ pub fn compile_with<M: Module>(
     }
     fault_lines.sort_unstable();
     fault_lines.dedup();
-    let stack = stack_report(&ans, &frames, roots, options.runtime_stack);
+    let stack = stack_report(&ans, &frames, roots, options.runtime_stack, options.tsan);
     for (r, bound) in &stack.roots {
         if *bound > options.stack_limit {
             return Err(Error::Stack {

@@ -103,6 +103,14 @@ pub struct Slots {
     pub buf_scale: u32,
     pub buf_add_from: u32,
     pub buf_scale_from: u32,
+    /// The TSan hooks (`rt.slot.tsan_*`, row 14): used only by an object made with
+    /// `Options::tsan`.
+    pub tsan_func_entry: u32,
+    pub tsan_func_exit: u32,
+    /// `__tsan_read1`, `2`, `4`, `8`, `16`.
+    pub tsan_read: [u32; 5],
+    /// `__tsan_write1`, `2`, `4`, `8`, `16`.
+    pub tsan_write: [u32; 5],
     /// The first slot of the host shims of a program.
     pub host: u32,
 }
@@ -215,6 +223,22 @@ impl Contract {
             buf_scale: slot_of("buf_scale")?,
             buf_add_from: slot_of("buf_add_from")?,
             buf_scale_from: slot_of("buf_scale_from")?,
+            tsan_func_entry: slot_of("tsan_func_entry")?,
+            tsan_func_exit: slot_of("tsan_func_exit")?,
+            tsan_read: [
+                slot_of("tsan_read1")?,
+                slot_of("tsan_read2")?,
+                slot_of("tsan_read4")?,
+                slot_of("tsan_read8")?,
+                slot_of("tsan_read16")?,
+            ],
+            tsan_write: [
+                slot_of("tsan_write1")?,
+                slot_of("tsan_write2")?,
+                slot_of("tsan_write4")?,
+                slot_of("tsan_write8")?,
+                slot_of("tsan_write16")?,
+            ],
             host: slot_of("host")?,
         };
         Ok(Contract {

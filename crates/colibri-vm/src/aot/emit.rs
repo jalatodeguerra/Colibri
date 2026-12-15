@@ -299,10 +299,11 @@ pub fn emit_object(
         })
         .collect();
     let plan = Plan::from_program(prog, &compiled.consts).encode();
+    let recorded_hash = options.bind_program_hash(spec.program_hash);
     let (blob, slots) = build_blob(&BlobParts {
         layout_hash,
         layout: &layout_bytes,
-        program_hash: spec.program_hash,
+        program_hash: &recorded_hash,
         entries: &entries,
         fns: &fns,
         stack_bound: compiled.stack.bound,
@@ -334,7 +335,7 @@ pub fn emit_object(
         &mut module,
         SYM_PROGRAM_HASH,
         export,
-        spec.program_hash,
+        &recorded_hash,
         8,
         &[],
     )?;
