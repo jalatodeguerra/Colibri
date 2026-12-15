@@ -13,7 +13,7 @@ use super::Options;
 use super::tests::{Arg, Harness, Outcome, Setup};
 use super::tests_buf::{bf32, bf32_plain, bf64, bf64_plain, count, faults, same_elements};
 
-const LOOPS: &str = r#"
+pub(super) const LOOPS: &str = r#"
 fn gain64(b: Buffer[float], g: float) { for i in 0..b.len() { b[i] = b[i] * g } }
 fn gain32(b: SliceMut[f32], g: float) { for i in 0..b.len() { b[i] = f32(float(b[i]) * g) } }
 fn mix32(out: SliceMut[f32], a: Slice[f32], b: Slice[f32], g: float) {
@@ -62,8 +62,8 @@ fn last(out: SliceMut[float], a: Slice[float]) -> float {
     }
     return t
 }
-fn channels(out: SliceMut[float], a: Slice[float], g: float, times: int) {
-    for c in 0..times {
+fn channels(out: SliceMut[float], a: Slice[float], g: float, trips: int) {
+    for c in 0..trips {
         for i in 0..out.len() { out[i] = a[i] * g + out[i] }
     }
 }
@@ -71,7 +71,7 @@ fn channels(out: SliceMut[float], a: Slice[float], g: float, times: int) {
 
 /// The functions of [`LOOPS`]: each has one loop of the idiom (`channels` has an outer loop too,
 /// which is not).
-const NAMES: [&str; 21] = [
+pub(super) const NAMES: [&str; 21] = [
     "gain64", "gain32", "mix32", "mix64", "arith", "unary", "minmax", "minmax2", "min2", "max2",
     "copy32", "copy64", "widen", "narrow", "fill64", "const32", "range", "range32", "count_n",
     "last", "channels",

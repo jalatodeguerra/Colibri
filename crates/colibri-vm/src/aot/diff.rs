@@ -18,10 +18,14 @@
 //! (`crate::activate`: the ownership walk, the private frozen copies, the const table), the
 //! interpreter's an ordinary one, and the two are compared again after `deactivate`.
 //!
-//! Where a result is unspecified across tiers it is compared by class ([`Spec::loose`], design
-//! 7.5 on the bulk kernels and the vector loops: the payload of a NaN that results from two NaNs of
-//! different payloads is the hardware's choice, and the operands of a commutative operation may be
-//! swapped). Nothing else is.
+//! Where a result is unspecified across tiers it is compared by class ([`Spec::loose`]): the bulk
+//! kernels of buffers (design 7.5, lever 1) are Rust code of the runtime and of `colibri-core`,
+//! and when an element and the factor are both NaNs, which payload `x * k` keeps is the choice of
+//! the code rustc made (the operands of a commutative operation may be swapped). Only programs
+//! that run `scale`, `add_from` or `scale_from` are compared so, and then every NaN of the run is
+//! one pattern (the element read back later carries it into results and fields). Everything else,
+//! the vector loops of the compiler included (the same operation per lane, in the order of the
+//! scalar loop), is compared bit for bit.
 //!
 //! Built for the unit tests and, with the `aot-fuzz` feature, for the fuzz target
 //! ([`run_generated`]).
@@ -149,7 +153,8 @@ pub(super) struct Report {
     pub calls: usize,
     /// Of them, calls that faulted (in both tiers, the same fault).
     pub faults: usize,
-    /// Calls whose state was compared after the call (those that did not fault).
+    /// Calls whose state was compared after the call: those that did not fault and were given
+    /// a reference (a call of scalars only leaves no state of its own).
     pub states: usize,
     /// Every disagreement, with the call that made it (the first `MAX_KEPT`).
     pub mismatches: Vec<String>,
@@ -157,6 +162,8 @@ pub(super) struct Report {
     pub mismatch_count: usize,
     /// Per function: how many of its calls faulted and how many did not.
     pub per_fn: Vec<(String, usize, usize)>,
+    /// The roots that give a reference: compiled, not called (see [`run_in`]).
+    pub not_called: Vec<String>,
 }
 
 const MAX_KEPT: usize = 12;
@@ -777,8 +784,9 @@ fn one_call(
             ),
         );
     }
-    r.states += 1;
-    if state_of(&s.a, spec.loose) != state_of(&s.b, spec.loose) {
+    let (sa, sb) = (state_of(&s.a, spec.loose), state_of(&s.b, spec.loose));
+    r.states += usize::from(!sa.is_empty());
+    if sa != sb {
         at(r, "the state the call left differs".to_string());
     }
     false
@@ -849,6 +857,7 @@ pub(super) fn run_in(h: &mut Harness, spec: &Spec<'_>) -> Report {
         // the harness compares what a call returns, and a reference is not a value of it.
         let ret = &h.program.fns[h.fn_id(name).0 as usize].sig.ret;
         if !matches!(ret, Ty::Unit | Ty::Int(IntTy::I64) | Ty::Float | Ty::Bool) {
+            r.not_called.push(name.to_string());
             continue;
         }
         let kinds = kinds_of(h, name, spec.makers);
@@ -940,12 +949,24 @@ pub(super) fn run_program(src: &str, spec: &Spec<'_>, mut setup: Setup) -> Repor
 /// its arguments. A panic of the harness (a program that does not check, or one with a fault the
 /// harness has no code for) is a disagreement of the report, with its text.
 pub(super) fn run_generated(g: &super::diff_gen::Generated, seed: u64) -> Report {
+    run_generated_with(g, seed, crate::aot::Options::default())
+}
+
+/// [`run_generated`] with the compiler's options (the positive controls give a mutation).
+pub(super) fn run_generated_with(
+    g: &super::diff_gen::Generated,
+    seed: u64,
+    options: crate::aot::Options,
+) -> Report {
     let roots: Vec<&str> = g.roots.iter().map(String::as_str).collect();
     let mut spec = Spec::new(&roots, &g.makers);
     spec.cap = 16;
     spec.seed = seed;
-    // Sums of elements and bulk kernels: NaN against NaN, see the module documentation.
-    spec.loose = true;
+    spec.options = options;
+    // A program that reads the const table runs on an activated graph.
+    spec.activate = g.activate;
+    // The bulk kernels: NaN against NaN, see the module documentation.
+    spec.loose = g.loose;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_program(&g.src, &spec, Setup::default())
     }))

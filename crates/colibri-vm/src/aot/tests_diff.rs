@@ -13,10 +13,10 @@
 use colibri_check::hir::MathFn;
 
 use super::Options;
-use super::diff::{Report, Spec, run_generated, run_program};
+use super::diff::{Report, Spec, run_generated, run_generated_with, run_program};
 use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
-use super::{tests, tests_activate, tests_buf, tests_const, tests_num, tests_sync};
+use super::{tests, tests_activate, tests_buf, tests_const, tests_num, tests_sync, tests_vec};
 
 /// A program of the corpus.
 struct Prog {
@@ -30,7 +30,8 @@ struct Prog {
     activate: Option<&'static str>,
     /// Compiled against the host of `tests::shims` (functions with C-ABI shims).
     host: bool,
-    /// NaN against NaN is equal (bulk kernels and sums of buffer elements, see `diff.rs`).
+    /// NaN against NaN is equal: the program runs a bulk kernel that combines two floats (see
+    /// `diff.rs`).
     loose: bool,
 }
 
@@ -432,15 +433,13 @@ fn corpus() -> Vec<Prog> {
             &[
                 "rw", "get", "put", "len_of", "len_i", "put_i", "get_i", "swap01",
             ],
-        )
-        .loose(),
+        ),
         Prog::new(
             "narrow buffers",
             &["buffer_narrow_element_types"],
             tests_buf::NARROW,
             &tests_buf::NARROW_FNS[..12],
-        )
-        .loose(),
+        ),
         Prog::new(
             "bulk operations",
             &["buffer_bulk_operations", "slice_bulk_operations"],
@@ -453,8 +452,10 @@ fn corpus() -> Vec<Prog> {
             &["slice_index_read_write_len", "slice_narrow_element_types"],
             tests_buf::SLICES,
             &tests_buf::SLICE_FNS,
-        )
-        .loose(),
+        ),
+        // The loops of the idiom vectorizer (design 7.5, lever 2: "the differential tests include
+        // it"), vectorized: with views of 8 elements, of none, and aliased (the overlap check).
+        Prog::new("vector loops", &[], tests_vec::LOOPS, &tests_vec::NAMES),
         Prog::new(
             "buffers in a field and a list",
             &["buffer_in_a_field_and_a_list"],
@@ -513,7 +514,21 @@ fn every_program_of_the_corpus_runs_the_same_compiled() {
     for p in corpus() {
         let r = p.run(1);
         r.assert_clean(p.name);
-        assert!(r.calls > 0, "{}: no call was made", p.name);
+        // Every root is called, but for the ones that give a reference (compiled as the callees
+        // of others, not compared by themselves).
+        for root in &p.roots {
+            assert!(
+                r.per_fn.iter().any(|(f, fa, ok)| f == root && fa + ok > 0)
+                    || r.not_called.contains(root),
+                "{}: {root} was not called",
+                p.name
+            );
+        }
+        assert!(
+            r.not_called.len() < p.roots.len(),
+            "{}: no root was called",
+            p.name
+        );
         calls += r.calls;
         eprintln!(
             "{:<40} {:>6} calls {:>6} faulted {:>6} states",
@@ -545,6 +560,12 @@ fn the_runner_reports_a_defect_of_the_lowering() {
         ("class fields and methods", Mutation::SkipFieldStore),
         ("class fields and methods", Mutation::NoFrozenCheck),
         ("an activated processor", Mutation::SkipFieldStore),
+        // The fault record beyond its code: the `aux` (the index of a literal, the index and
+        // length of a bounds fault) and the line.
+        ("panic and assert", Mutation::WrongAux),
+        ("buffers", Mutation::WrongAux),
+        ("scalars", Mutation::WrongLine),
+        ("vector loops", Mutation::SwapSubF),
     ] {
         assert_eq!(control(name, Mutation::None), 0, "{name}: clean without it");
         let seen = control(name, m);
@@ -652,6 +673,16 @@ const ELSEWHERE: [&str; 2] = [
 fn every_row_of_the_table_is_covered_or_waits_for_a_form() {
     let rows = table_rows();
     assert!(rows.len() > 80, "{} rows read", rows.len());
+    for (i, (id, since)) in rows.iter().enumerate() {
+        assert!(
+            !id.is_empty() && !since.is_empty(),
+            "row {i} of the table has no id or no since (the line scan of `table_rows` lost it)"
+        );
+        assert!(
+            rows[..i].iter().all(|(r, _)| r != id),
+            "row {id} is in the table twice"
+        );
+    }
     let programs = corpus();
     let covered: Vec<&str> = programs
         .iter()
@@ -836,9 +867,16 @@ fn the_realtime_examples_are_the_ones_the_corpus_runs() {
 
 /// Runs the program of `seed`: its roots over a few edge inputs each. Nothing is written to
 /// stderr here; a failure carries the seed and the program.
-fn run_seed(seed: u64) -> (Report, String, Vec<u8>) {
+fn run_seed(seed: u64) -> (Report, String, Vec<u8>, bool, bool) {
     let (g, rng) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
-    (run_generated(&g, seed), g.src, rng.recorded().to_vec())
+    let r = run_generated(&g, seed);
+    (
+        r,
+        g.src,
+        rng.recorded().to_vec(),
+        g.activate.is_some(),
+        g.loose,
+    )
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -865,8 +903,11 @@ fn generated_programs_run_the_same_compiled() {
     let dump = std::env::var("COLIBRI_AOT_FUZZ_DUMP").is_ok();
     let seeds_dir = std::env::var("COLIBRI_AOT_FUZZ_SEEDS").ok();
     let (mut calls, mut faults, mut states, mut bad) = (0, 0, 0, 0);
+    let (mut activated, mut loose) = (0, 0);
     for seed in first..first + iters {
-        let (r, src, bytes) = run_seed(seed);
+        let (r, src, bytes, g_activated, g_loose) = run_seed(seed);
+        activated += usize::from(g_activated);
+        loose += usize::from(g_loose);
         if dump {
             eprintln!("--- seed {seed}\n{src}");
         }
@@ -886,8 +927,19 @@ fn generated_programs_run_the_same_compiled() {
             );
         }
     }
-    eprintln!("{iters} programs, {calls} calls, {faults} faulted, {states} states compared");
+    eprintln!(
+        "{iters} programs ({activated} activated, {loose} with NaNs compared by class), {calls} \
+         calls, {faults} faulted, {states} states compared"
+    );
     assert_eq!(bad, 0, "{bad} programs disagree (the seeds are above)");
+    if iters >= 100 {
+        // Programs on an activated graph (the const table), and most compared bit for bit.
+        assert!(activated > 0, "no generated program read the const table");
+        assert!(
+            loose * 2 < iters as usize,
+            "{loose} of {iters} compared NaNs by class"
+        );
+    }
     // Not a run that faults everywhere or nowhere: both sides of the comparisons are reached.
     assert!(faults * 10 > calls, "{faults} of {calls} calls faulted");
     assert!(
@@ -897,25 +949,44 @@ fn generated_programs_run_the_same_compiled() {
 }
 
 /// The positive control of the generator: a defect of the lowering is seen by the generated
-/// programs too, within a handful of them, so a generator that stopped reaching the operation
-/// (or the comparison) would fail here and not pass silently.
+/// programs too, within the programs of a test run (the seeds of
+/// [`generated_programs_run_the_same_compiled`]), so a generator that stopped reaching the
+/// operation (or the comparison) would fail here and not pass silently.
 #[test]
 fn generated_programs_report_a_defect_of_the_lowering() {
-    for mutation in [Mutation::SwapSubF, Mutation::LtAsLe] {
-        let mut seen = 0;
-        for seed in 0..40 {
+    let n = env_u64("COLIBRI_AOT_FUZZ_CONTROLS", 120);
+    for mutation in [
+        Mutation::SwapSubF,
+        Mutation::LtAsLe,
+        // The state after a call, the frozen variant, the fault record's `aux` and line.
+        Mutation::SkipFieldStore,
+        Mutation::NoFrozenCheck,
+        Mutation::WrongAux,
+        Mutation::WrongLine,
+    ] {
+        let mut seen = Vec::new();
+        for seed in 0..n {
             let (g, _) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
-            let roots: Vec<&str> = g.roots.iter().map(String::as_str).collect();
-            let mut spec = Spec::new(&roots, &g.makers);
-            spec.cap = 16;
-            spec.seed = seed;
-            spec.loose = true;
-            spec.options.mutation = mutation;
-            if run_program(&g.src, &spec, Setup::default()).mismatch_count > 0 {
-                seen += 1;
+            let options = Options {
+                mutation,
+                ..Options::default()
+            };
+            if run_generated_with(&g, seed, options).mismatch_count > 0 {
+                seen.push(seed);
+                // One is the control; `COLIBRI_AOT_FUZZ_CONTROLS` counts them all.
+                if n == 120 {
+                    break;
+                }
             }
         }
-        assert!(seen > 0, "{mutation:?}: no generated program saw it");
-        eprintln!("{mutation:?}: seen by {seen} of 40 programs");
+        assert!(
+            !seen.is_empty(),
+            "{mutation:?}: no generated program of {n} saw it"
+        );
+        eprintln!(
+            "{mutation:?}: seen by {} programs, first seed {}",
+            seen.len(),
+            seen[0]
+        );
     }
 }

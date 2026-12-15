@@ -205,6 +205,10 @@ pub enum Mutation {
     SkipFieldStore,
     /// A write to a frozen object is not refused.
     NoFrozenCheck,
+    /// The `aux` of every fault record is one more than it should be.
+    WrongAux,
+    /// The line of every fault record is the next one.
+    WrongLine,
 }
 
 impl<'a, 'b> Em<'a, 'b> {
@@ -386,6 +390,12 @@ impl<'a, 'b> Em<'a, 'b> {
                 [index, len] => self.bounds_aux(index, len),
                 _ => self.b.ins().iconst(I64, i64::from(aux_const)),
             };
+            #[cfg(test)]
+            let (aux, line) = match self.mutation {
+                Mutation::WrongAux => (self.b.ins().iadd_imm_s(aux, 1), line),
+                Mutation::WrongLine => (aux, line + 1),
+                _ => (aux, line),
+            };
             let ct = self.ct;
             let fn_id = self.b.ins().iconst(I32, i64::from(self.an.id.0));
             let line_v = self.b.ins().iconst(I32, i64::from(line));
@@ -410,6 +420,8 @@ impl<'a, 'b> Em<'a, 'b> {
         let late: Vec<(u32, Block)> = self.late_blocks.iter().map(|(k, v)| (*k, *v)).collect();
         for (line, blk) in &late {
             self.b.switch_to_block(*blk);
+            #[cfg(test)]
+            let line = &(*line + u32::from(self.mutation == Mutation::WrongLine));
             let ct = self.ct;
             let fn_id = self.b.ins().iconst(I32, i64::from(self.an.id.0));
             let line_v = self.b.ins().iconst(I32, i64::from(*line));

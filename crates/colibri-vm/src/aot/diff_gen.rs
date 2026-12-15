@@ -11,7 +11,9 @@
 //! zero, `+` that may overflow, `int(float)` that may be out of range, narrowing conversions), the
 //! numeric methods and the math functions, element reads and writes with indices that may be out
 //! of bounds, field and list writes, the bulk operations of buffers (lengths that may differ),
-//! the handles' operations, `assert` and `panic` with literals, and calls. Every loop is bounded
+//! the handles' operations, `assert` and `panic` with literals, module values (folded `const`s,
+//! and the lists and values of the const table, which an activated graph's table gives compiled
+//! code), and calls. Every loop is bounded
 //! by a literal or by the length of a buffer or list the runner made, so that a program ends; the
 //! calls, the faults and the state they leave are what the runner compares.
 //!
@@ -182,6 +184,12 @@ pub struct Generated {
     pub src: String,
     pub roots: Vec<String>,
     pub makers: Vec<&'static str>,
+    /// The constructor of the root to activate: a program that reads the const table runs on
+    /// an activated graph (`diff::Spec::activate`).
+    pub activate: Option<&'static str>,
+    /// The program runs a bulk kernel that combines two floats (`scale`, `add_from`,
+    /// `scale_from`): its NaNs are compared by class (`diff::Spec::loose`).
+    pub loose: bool,
 }
 
 const PRELUDE: &str = r#"
@@ -191,6 +199,13 @@ class Rack {
     level: Atomic[float], hits: Atomic[int], pv: ParamValues,
 }
 fn mk_cell() -> Cell { return Cell { v: 1.5, n: 3, on: true } }
+const GAIN = 0.5
+const STEPS = 3
+fn seven() -> int { return 7 }
+const TABLE = [0.5, -0.25, 1.5, 0.0]
+const IDS = [1, -2, 3]
+let SCALE = 0.75
+let COUNT = seven() * 2
 fn mk_rack() -> Rack {
     return Rack {
         xs: [1.0, 2.0, 3.0], ns: [4, 5, 6], c: Cell { v: 0.5, n: 2, on: false }, k: 0.25,
@@ -256,6 +271,12 @@ struct Gen {
     me: String,
     /// What it returns.
     ret: Option<T>,
+    /// The program may read the const table (decided once per program).
+    consts: bool,
+    /// It did.
+    read_table: bool,
+    /// It runs a bulk kernel that combines two floats.
+    loose: bool,
 }
 
 impl Gen {
@@ -384,7 +405,7 @@ impl Gen {
     }
 
     fn int_leaf(&mut self) -> String {
-        match self.rng.below(8) {
+        match self.rng.below(10) {
             0..=2 => match self.pick_var(T::Int) {
                 Some(v) => v,
                 None => format!("({})", self.rng.pick(&INT_LITS)),
@@ -403,7 +424,28 @@ impl Gen {
                     None => "8".to_string(),
                 }
             }
+            8 => "STEPS".to_string(),
+            9 if self.consts => {
+                self.read_table = true;
+                match self.rng.below(4) {
+                    0 => "COUNT".to_string(),
+                    1 => "TABLE.len()".to_string(),
+                    _ => format!("IDS[{}]", self.const_index()),
+                }
+            }
             _ => format!("({})", self.rng.pick(&INT_LITS)),
+        }
+    }
+
+    /// An index into the const lists (`IDS` has 3 elements, `TABLE` 4): mostly in bounds.
+    fn const_index(&mut self) -> String {
+        match self.rng.below(6) {
+            0..=3 => format!("{}", self.rng.below(4)),
+            4 => "4".to_string(),
+            _ => match self.pick_var(T::Int) {
+                Some(v) => format!("{v} % 4"),
+                None => "2".to_string(),
+            },
         }
     }
 
@@ -471,7 +513,7 @@ impl Gen {
     }
 
     fn float_leaf(&mut self) -> String {
-        match self.rng.below(8) {
+        match self.rng.below(10) {
             0..=2 => match self.pick_var(T::Float) {
                 Some(v) => v,
                 None => format!("({})", self.rng.pick(&FLOAT_LITS)),
@@ -488,6 +530,15 @@ impl Gen {
                 match racks.first() {
                     Some(r) => format!("{r}.k"),
                     None => "0.25".to_string(),
+                }
+            }
+            8 => "GAIN".to_string(),
+            9 if self.consts => {
+                self.read_table = true;
+                if self.rng.chance(30) {
+                    "SCALE".to_string()
+                } else {
+                    format!("TABLE[{}]", self.const_index())
                 }
             }
             _ => format!("({})", self.rng.pick(&FLOAT_LITS)),
@@ -914,7 +965,9 @@ impl Gen {
         };
         let s = src[self.rng.below(src.len() as u64) as usize].clone();
         let k = self.float_leaf();
-        match self.rng.below(5) {
+        let op = self.rng.below(5);
+        self.loose |= matches!(op, 1 | 3 | 4);
+        match op {
             0 => line!(self, "{d}.fill({k})"),
             1 => line!(self, "{d}.scale({k})"),
             2 => line!(self, "{d}.copy_from({s})"),
@@ -1012,7 +1065,13 @@ pub fn program(rng: Rng) -> (Generated, Rng) {
         loops: 0,
         me: String::new(),
         ret: None,
+        consts: false,
+        read_table: false,
+        loose: false,
     };
+    // The const table needs an activated graph, which has no frozen variant (`diff::run_in`):
+    // a part of the programs only.
+    g.consts = g.rng.chance(30);
     let n = 2 + g.rng.below(4) as usize;
     for i in 0..n {
         g.function(i);
@@ -1022,6 +1081,8 @@ pub fn program(rng: Rng) -> (Generated, Rng) {
             src: format!("{PRELUDE}{}", g.out),
             roots: g.fns.iter().map(|f| f.name.clone()).collect(),
             makers: vec!["mk_cell", "mk_rack"],
+            activate: g.read_table.then_some("mk_rack"),
+            loose: g.loose,
         },
         g.rng,
     )
