@@ -45,6 +45,7 @@ mod native;
 mod patterns;
 mod places;
 mod profile;
+mod quiesce;
 mod rc;
 mod run;
 mod safepoint;
@@ -64,6 +65,7 @@ pub use embed::SessionUndo;
 pub use fiber::VmFiber;
 pub use host::{HostClassHooks, HostFault, HostImpl};
 pub use load::EntryPart;
+pub use quiesce::{QuiesceError, QuiesceReport};
 
 /// Runs the probe of the layout of `Value` that the native tier relies on now, if nothing has:
 /// the first native compile in the process otherwise does it, on whatever thread compiles. Returns
