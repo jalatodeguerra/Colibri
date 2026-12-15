@@ -51,6 +51,10 @@ pub(super) enum Kind {
     Obj(TypeId),
     /// A reference to a list of this element kind: the address of the `ListObj`.
     List(Box<Kind>),
+    /// A string literal, by its index in the constants of the function: no machine value. It is
+    /// the message of a `panic` or an `assert` (the only place a string has a compiled form,
+    /// design 6.2), which the compiler turns into the index of the object's table of literals.
+    Lit(u32),
 }
 
 impl fmt::Display for Kind {
@@ -64,6 +68,7 @@ impl fmt::Display for Kind {
             Kind::Buf(e) => write!(f, "a buffer of {}", e.name()),
             Kind::Obj(t) => write!(f, "a class object (type {})", t.0),
             Kind::List(e) => write!(f, "a list of {e}"),
+            Kind::Lit(_) => f.write_str("a string literal"),
         }
     }
 }
@@ -467,6 +472,55 @@ impl<'a> FnInfo<'a> {
             .unwrap_or(0)
     }
 
+    /// Whether the guard at `h` opens a counted `for` loop over a range (`JmpNotLtI`, or
+    /// `JmpNotLeI` for `a..=b`, that jumps past a `ForRangeNext` of the same registers whose back
+    /// edge goes to the loop's head, the instruction after the guard, or past the `Step` that
+    /// opens it): `Some(inclusive)`. What the bytecode compiler makes of `for i in a..b` and
+    /// nothing else: an `if` or a `while` has no such back edge.
+    pub fn counted_for(&self, h: usize) -> Option<bool> {
+        let (a, b, off, inclusive) = match self.code[h] {
+            Op::JmpNotLtI { a, b, off } => (a, b, off, false),
+            Op::JmpNotLeI { a, b, off } => (a, b, off, true),
+            _ => return None,
+        };
+        let exit = usize::try_from(h as i64 + 1 + i64::from(off)).ok()?;
+        let last = exit.checked_sub(1)?;
+        let (i, end, back) = match (self.code.get(last)?, inclusive) {
+            (Op::ForRangeNext { i, end, off, .. }, false)
+            | (Op::ForRangeNextIncl { i, end, off, .. }, true) => (*i, *end, *off),
+            _ => return None,
+        };
+        // `resolve_back_edges` lands a back edge past the `Step` at the head. The vectorizer
+        // takes the same two places, so every loop it takes is a counted one (its charge is the
+        // guard's).
+        let to = last as i64 + 1 + i64::from(back);
+        (i == a && end == b && (to == h as i64 + 1 || to == h as i64 + 2)).then_some(inclusive)
+    }
+
+    /// The text of the string constant `k`.
+    pub fn literal_text(&self, k: u32) -> Option<&str> {
+        match self.chunk.consts.get(k as usize) {
+            Some(CoValue::Str(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The message of the `panic` or `assert` at `pc`: the string literal in its argument window.
+    pub fn message_at(&self, pc: usize) -> Option<&str> {
+        let Op::Intrinsic { base, site, .. } = self.code[pc] else {
+            return None;
+        };
+        let at = match super::host::intrinsic_call(&self.chunk, site).ok()? {
+            super::host::IntrinsicCall::Panic => base,
+            super::host::IntrinsicCall::Assert => base + 1,
+            _ => return None,
+        };
+        match self.states[pc].as_ref()?.get(usize::from(at))? {
+            Slot::Is(Kind::Lit(k)) => self.literal_text(*k),
+            _ => None,
+        }
+    }
+
     /// The literal a `TestLit` tests against.
     pub fn test_lit(&self, site: u16) -> Result<&Lit, String> {
         match self.chunk.sites.get(usize::from(site)) {
@@ -500,7 +554,7 @@ impl<'a> FnInfo<'a> {
         }
         match op {
             Op::Step { .. } | Op::Mark | Op::CheckHooks | Op::FoldHooks => {}
-            // A back edge: the budget is not charged yet (row 9).
+            // A back edge: the lowering charges the budget (`Em::charge`).
             Op::Loop { off, .. } => succs = vec![jt(i64::from(off))],
             Op::DropCheck { r } | Op::Drop { r } | Op::DropInert { r } => defs.push((r, Unit)),
             Op::DropN { r, n } => {
@@ -516,6 +570,7 @@ impl<'a> FnInfo<'a> {
                 Some(CoValue::Float(_)) => defs.push((d, Float)),
                 Some(CoValue::F32(_)) => defs.push((d, Kind::F32)),
                 Some(CoValue::Bool(_)) => defs.push((d, Bool)),
+                Some(CoValue::Str(_)) => defs.push((d, Kind::Lit(k))),
                 Some(other) => {
                     return Err(format!(
                         "a constant of a kind with no compiled form: {other:?}"
@@ -689,6 +744,12 @@ impl<'a> FnInfo<'a> {
                 let call = super::host::intrinsic_call(&self.chunk, site)?;
                 let (params, ret) = call.signature();
                 for (k, want) in params.iter().enumerate() {
+                    // A message is a string literal, whichever one.
+                    if matches!(want, Kind::Lit(_))
+                        && matches!(rd(st, base + k as u16)?, Kind::Lit(_))
+                    {
+                        continue;
+                    }
                     need(st, base + k as u16, want)?;
                 }
                 // The intrinsic consumes its arguments (scalars: nothing to release).
@@ -696,6 +757,10 @@ impl<'a> FnInfo<'a> {
                     defs.push((base + k, Unit));
                 }
                 defs.push((d, ret));
+                // A panic does not return.
+                if matches!(call, super::host::IntrinsicCall::Panic) {
+                    succs = vec![];
+                }
             }
             Op::Coerce { d, s, site } => {
                 if !matches!(
@@ -862,6 +927,37 @@ impl<'a> FnInfo<'a> {
                 }
             }
             self.effs[pc] = Some(eff);
+        }
+        // A string literal has a compiled form only as the message of a `panic` or an `assert`
+        // (a string is a value of M3): every load of one must be read there, from the register
+        // it was loaded into.
+        let mut messages: BTreeSet<(Reg, u32)> = BTreeSet::new();
+        for pc in 0..self.code.len() {
+            let (Some(st), Op::Intrinsic { base, site, .. }) = (&self.states[pc], self.code[pc])
+            else {
+                continue;
+            };
+            let at = match super::host::intrinsic_call(&self.chunk, site) {
+                Ok(super::host::IntrinsicCall::Panic) => base,
+                Ok(super::host::IntrinsicCall::Assert) => base + 1,
+                _ => continue,
+            };
+            if let Some(Slot::Is(Kind::Lit(k))) = st.get(usize::from(at)) {
+                messages.insert((at, *k));
+            }
+        }
+        for pc in 0..self.code.len() {
+            if let (Some(_), Op::LoadK { d, k }) = (&self.states[pc], self.code[pc])
+                && matches!(self.chunk.consts.get(k as usize), Some(CoValue::Str(_)))
+                && !messages.contains(&(d, k))
+            {
+                return Err(self.refusal(
+                    pc,
+                    "a string literal that is not the message of a `panic` or an `assert` (strings \
+                     as values have no compiled form yet, M3)"
+                        .into(),
+                ));
+            }
         }
         for pc in 0..self.code.len() {
             if self.states[pc].is_none() {

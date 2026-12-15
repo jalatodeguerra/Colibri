@@ -252,9 +252,9 @@ pub(super) fn math_fn_index(f: MathFn) -> usize {
 }
 
 /// A numeric method (`x.floor()`, `a.min(b)`) that compiled code lowers, with the kinds of its
-/// operands (the receiver first) and of its result. The methods of a `float` and of an `int`
-/// that need no allocation and no panic message beyond a fault code: the rest (`checked_*`,
-/// `saturating_*`, `pow`, the narrow integer types and `f32`) wait for their own rows.
+/// operands (the receiver first) and of its result: every method of a `float` and of an `int` that
+/// the `@realtime` pass admits (design 6.2: all but `checked_*`, whose success is a boxed
+/// `Option`). The narrow integer types and `f32` as values of their own are M2.
 #[derive(Clone, Debug)]
 pub(super) struct NumCall {
     pub m: NumMethod,
@@ -285,9 +285,14 @@ pub(super) fn num_call(chunk: &Chunk, site: u16) -> Result<NumCall, String> {
             M::Min | M::Max | M::WrappingAdd | M::WrappingSub | M::WrappingMul,
         ) => (vec![Int, Int], Int),
         (Num::Int(IntTy::I64), M::Clamp) => (vec![Int, Int, Int], Int),
+        (Num::Int(IntTy::I64), M::SaturatingAdd | M::SaturatingSub | M::SaturatingMul | M::Pow) => {
+            (vec![Int, Int], Int)
+        }
         _ => {
             return Err(format!(
-                "the method {m:?} on {num:?} has no compiled form yet (row 9: `NumMethod`)"
+                "the method {m:?} on {num:?} has no compiled form: `checked_*` is refused by the \
+                 `@realtime` pass, and `f32` and the narrow integer types as values of their own \
+                 are M2"
             ));
         }
     };
@@ -302,11 +307,15 @@ pub(super) fn num_call(chunk: &Chunk, site: u16) -> Result<NumCall, String> {
     })
 }
 
-/// What an `Intrinsic` instruction is, for the compiler: a numeric method or a conversion.
+/// What an `Intrinsic` instruction is, for the compiler: a numeric method, a conversion, or the
+/// two that end in a fault record: `panic("literal")` and `assert(cond, "literal")` (the message
+/// is the string literal in the argument window).
 #[derive(Clone, Debug)]
 pub(super) enum IntrinsicCall {
     Num(NumCall),
     Convert(ConvCall),
+    Panic,
+    Assert,
 }
 
 impl IntrinsicCall {
@@ -315,6 +324,8 @@ impl IntrinsicCall {
         match self {
             IntrinsicCall::Num(n) => (n.params.clone(), n.ret.clone()),
             IntrinsicCall::Convert(c) => (vec![c.param.clone()], c.ret.clone()),
+            IntrinsicCall::Panic => (vec![Kind::Lit(0)], Kind::Unit),
+            IntrinsicCall::Assert => (vec![Kind::Bool, Kind::Lit(0)], Kind::Unit),
         }
     }
 }
@@ -331,27 +342,55 @@ pub(super) fn intrinsic_call(chunk: &Chunk, site: u16) -> Result<IntrinsicCall, 
             }
             convert_call(*from, *to).map(IntrinsicCall::Convert)
         }
+        Some(Site::Intrinsic {
+            which: Intrinsic::Panic,
+            argc,
+        }) => {
+            if *argc != 1 {
+                return Err(format!("a `panic` with {argc} arguments"));
+            }
+            Ok(IntrinsicCall::Panic)
+        }
+        Some(Site::Intrinsic {
+            which: Intrinsic::Assert,
+            argc,
+        }) => {
+            if *argc != 2 {
+                return Err(format!("an `assert` with {argc} arguments"));
+            }
+            Ok(IntrinsicCall::Assert)
+        }
         _ => num_call(chunk, site).map(IntrinsicCall::Num),
     }
 }
 
-/// How a conversion `to(x)` is lowered. Only the conversions that the element types of the
-/// buffers need, and `int` to `float` (what `float(i)` of an index is): the rest of the
-/// conversions (a `float` to an `int`, the narrow integer types as values, `u64`) are row 9 and
-/// M2 of the plan.
+/// How a conversion `to(x)` is lowered: every one the allow-list admits (design 6.2: `Convert`),
+/// between `int`, `float`, `f32` and the integer types that are not `u64`. Every integer is an
+/// `i64` in a register (a narrow one holds its value, sign- or zero-extended: the element of a
+/// buffer of `i32` or `u8`), so a conversion to an integer type is a range check and no
+/// instruction. `u64` has its own `Value` and no kind of its own: it waits for the narrow types
+/// as values (M2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Conv {
-    /// The same value (`int(x)` of an `int`, `float(x)` of a `float`, `f32(x)` of an `f32`).
+    /// The same value (`int(x)` of an `int`, `float(x)` of a `float`, `f32(x)` of an `f32`, an
+    /// integer to a type that holds all of its range).
     Same,
     /// An `f32` becomes a `float` (exact: `fpromote`).
     F32ToFloat,
     /// A `float` is rounded to an `f32` (`fdemote`, round to nearest even, as `as f32`).
     FloatToF32,
-    /// An `int` becomes the nearest `float` (`fcvt_from_sint`, as `as f64`).
+    /// An integer becomes the nearest `float` (`fcvt_from_sint`, as `as f64`).
     IntToFloat,
-    /// An `int` is checked to fit `i32` or `u8` (the value stays an `int` in a register): the
+    /// An integer becomes the nearest `f32` (`fcvt_from_sint`, one rounding, as `as f32`).
+    IntToF32,
+    /// An integer is checked to fit the type (the value stays an `i64` in a register): the
     /// `CONVERT` fault otherwise.
-    IntToNarrow(IntTy),
+    IntToInt(IntTy),
+    /// A `float` is truncated toward zero into the type; `nan` and a value outside it are the
+    /// `CONVERT` fault.
+    FloatToInt(IntTy),
+    /// The same from an `f32` (widened first, exactly).
+    F32ToInt(IntTy),
 }
 
 /// A conversion that compiled code lowers.
@@ -362,21 +401,35 @@ pub(super) struct ConvCall {
     pub ret: Kind,
 }
 
+/// Whether integer type `ty` has a value in a register (every one but `u64`).
+fn int_in_register(ty: IntTy) -> bool {
+    ty != IntTy::U64
+}
+
 fn convert_call(from: Num, to: Num) -> Result<ConvCall, String> {
     use Kind::{Float, Int};
     let (how, param, ret) = match (from, to) {
         (Num::Float, Num::Float) => (Conv::Same, Float, Float),
         (Num::F32, Num::F32) => (Conv::Same, Kind::F32, Kind::F32),
-        (Num::Int(IntTy::I64), Num::Int(IntTy::I64)) => (Conv::Same, Int, Int),
         (Num::F32, Num::Float) => (Conv::F32ToFloat, Kind::F32, Float),
         (Num::Float, Num::F32) => (Conv::FloatToF32, Float, Kind::F32),
-        (Num::Int(IntTy::I64), Num::Float) => (Conv::IntToFloat, Int, Float),
-        (Num::Int(IntTy::I64), Num::Int(ty @ (IntTy::I32 | IntTy::U8))) => {
-            (Conv::IntToNarrow(ty), Int, Int)
+        (Num::Int(a), Num::Float) if int_in_register(a) => (Conv::IntToFloat, Int, Float),
+        (Num::Int(a), Num::F32) if int_in_register(a) => (Conv::IntToF32, Int, Kind::F32),
+        (Num::Int(a), Num::Int(b)) if int_in_register(a) && int_in_register(b) => {
+            // Every value of `a` is a value of `b`: nothing to check.
+            let how = if a.min() >= b.min() && a.max() <= b.max() {
+                Conv::Same
+            } else {
+                Conv::IntToInt(b)
+            };
+            (how, Int, Int)
         }
+        (Num::Float, Num::Int(b)) if int_in_register(b) => (Conv::FloatToInt(b), Float, Int),
+        (Num::F32, Num::Int(b)) if int_in_register(b) => (Conv::F32ToInt(b), Kind::F32, Int),
         _ => {
             return Err(format!(
-                "the conversion from `{}` to `{}` has no compiled form yet (row 9: `Convert`)",
+                "the conversion from `{}` to `{}` has no compiled form: `u64` has no kind of its \
+                 own yet (M2)",
                 from.name(),
                 to.name()
             ));

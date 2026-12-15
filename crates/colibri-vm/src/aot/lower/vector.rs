@@ -425,7 +425,10 @@ impl Builder<'_> {
                         self.map.remove(&base);
                         self.put(d, r);
                     }
-                    IntrinsicCall::Num(_) => return None,
+                    // A fault in the body: the scalar loop's.
+                    IntrinsicCall::Num(_) | IntrinsicCall::Panic | IntrinsicCall::Assert => {
+                        return None;
+                    }
                 }
             }
             Op::Buf { kind, x, b, i } => {
