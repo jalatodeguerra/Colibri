@@ -316,12 +316,18 @@ mod imp {
             })
         })?;
 
-        write_file(&args.object, |f| f.write_all(&emitted.bytes))?;
-        write_file(&args.pack, |f| {
+        // Both files are written in full under other names before either is moved into place,
+        // so that a failure does not leave a new object beside an old pack.
+        let object_tmp = stage(&args.object, |f| f.write_all(&emitted.bytes))?;
+        let pack_tmp = stage(&args.pack, |f| {
             let mut out = std::io::BufWriter::new(f);
             pack.write_to(&mut out, 0).map_err(std::io::Error::other)?;
             out.flush()
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&object_tmp);
         })?;
+        commit(&[(&object_tmp, &args.object), (&pack_tmp, &args.pack)])?;
 
         let c = &emitted.compiled;
         eprintln!(
@@ -433,23 +439,35 @@ mod imp {
                 .is_some_and(|(a, b)| a == b)
     }
 
-    /// Writes `out` through a file made new beside it and moved into place, so that a failure
-    /// leaves nothing half-written and a file that is being read is not written into.
-    fn write_file(
+    /// Writes a file made new beside `out` (nothing is written into `out` itself, which may be
+    /// open), and gives its name; on a failure it is removed.
+    fn stage(
         out: &Path,
         write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
-    ) -> Result<(), ExitCode> {
+    ) -> Result<PathBuf, ExitCode> {
         let cannot = |e: std::io::Error| fail(format!("cannot write `{}`: {e}", out.display()));
         let (mut file, tmp) = buildcmd::create_temp(out).map_err(cannot)?;
         let result = write(&mut file)
             .and_then(|()| file.sync_all())
             .map_err(cannot);
         drop(file);
-        let result = result.and_then(|()| fs::rename(&tmp, out).map_err(cannot));
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
         }
-        result
+        result.map(|()| tmp)
+    }
+
+    /// Moves each staged file into place; on a failure the ones not moved yet are removed.
+    fn commit(files: &[(&Path, &Path)]) -> Result<(), ExitCode> {
+        for (i, (tmp, out)) in files.iter().enumerate() {
+            if let Err(e) = fs::rename(tmp, out) {
+                for (rest, _) in &files[i..] {
+                    let _ = fs::remove_file(rest);
+                }
+                return Err(fail(format!("cannot write `{}`: {e}", out.display())));
+            }
+        }
+        Ok(())
     }
 }
 
