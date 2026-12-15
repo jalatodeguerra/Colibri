@@ -18,9 +18,9 @@ use colibri_core::release::Release;
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::rt::RtTableBuf;
 use colibri_rt_abi::{
-    FAULT_BOUNDS, FAULT_CONVERT, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST,
-    FAULT_INTRINSIC, FAULT_NONE, FAULT_OVERFLOW, FAULT_SHIM_PANIC, Fault, IoBlock, RtShim, ShimTy,
-    fault_name,
+    FAULT_ASSERT, FAULT_BOUNDS, FAULT_CONVERT, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST,
+    FAULT_INTRINSIC, FAULT_NONE, FAULT_OVERFLOW, FAULT_PANIC, FAULT_SHIM_PANIC, Fault, IoBlock,
+    RtShim, ShimTy, fault_name,
 };
 use colibri_syntax::{SourceMap, Span};
 
@@ -286,6 +286,24 @@ impl Harness {
             .unwrap_or_else(|| panic!("no function {name}"))
     }
 
+    /// The message of the panic the interpreter makes on `args`, if it does.
+    pub(super) fn interpret_message(&mut self, name: &str, args: &[Arg]) -> Option<String> {
+        let id = self.fn_id(name);
+        let vals = args
+            .iter()
+            .map(|a| match a {
+                Arg::Int(i) => CoValue::Int(*i),
+                Arg::Float(f) => CoValue::Float(*f),
+                Arg::Bool(b) => CoValue::Bool(*b),
+                other => panic!("an argument the message tests do not use: {other:?}"),
+            })
+            .collect();
+        self.machine
+            .call(&mut self.fiber, id, vals)
+            .err()
+            .map(|p| p.message)
+    }
+
     /// Runs the function in the interpreter.
     pub fn interpret(&mut self, name: &str, args: &[Arg]) -> Outcome {
         let id = self.fn_id(name);
@@ -535,17 +553,26 @@ fn define_trampoline(module: &mut JITModule, target: FuncId, name: &str) -> Func
     id
 }
 
-/// The fault code of an interpreter panic message.
+/// The fault code of an interpreter panic message. The interpreter's `panic("m")` and failed
+/// `assert(c, "m")` both panic with just `m`: a test names its messages after the fault it stands
+/// for, `"P: ..."` for a `panic` and `"A: ..."` for an `assert`.
 fn fault_code_of(message: &str) -> u32 {
-    if message == FROZEN_MESSAGE {
+    if message.starts_with("P: ") {
+        FAULT_PANIC
+    } else if message.starts_with("A: ") {
+        FAULT_ASSERT
+    } else if message == FROZEN_MESSAGE {
         FAULT_FROZEN_WRITE
     } else if message == "integer overflow" {
         FAULT_OVERFLOW
     } else if message == "division by zero" || message == "modulo by zero" {
         FAULT_DIV_ZERO
-    } else if message.contains("is empty") || message.contains("must have the same length") {
+    } else if message.contains("is empty")
+        || message.contains("must have the same length")
+        || message.contains("negative exponent")
+    {
         FAULT_INTRINSIC
-    } else if message.contains("does not fit in") {
+    } else if message.contains("does not fit in") || message.contains("cannot convert `nan`") {
         FAULT_CONVERT
     } else if message.contains("out of bounds") {
         FAULT_BOUNDS
@@ -3121,8 +3148,33 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
             "call_host_function_scalar",
             "a_realtime_host_function_is_a_call_through_the_table_with_the_interpreters_result",
         ),
+        // Row 9: the conversions, the faults, the budget.
+        (
+            "convert_int_to_float",
+            "every_conversion_of_the_allow_list_is_the_interpreters",
+        ),
+        (
+            "convert_float_to_int",
+            "float_to_int_truncates_toward_zero_and_faults_at_the_edges",
+        ),
+        (
+            "panic_with_a_literal_not_taken",
+            "a_passing_assert_and_a_panic_not_taken_change_nothing",
+        ),
+        (
+            "assert_with_a_literal_message",
+            "a_passing_assert_and_a_panic_not_taken_change_nothing",
+        ),
+        (
+            "num_method_saturating_and_pow",
+            "pow_is_the_interpreters_with_its_two_faults",
+        ),
     ];
-    let files = [include_str!("tests.rs"), include_str!("tests_buf.rs")];
+    let files = [
+        include_str!("tests.rs"),
+        include_str!("tests_buf.rs"),
+        include_str!("tests_num.rs"),
+    ];
     for (row, test) in covered {
         let found = files.iter().any(|file| {
             file.find(&format!("\nfn {test}() {{"))
@@ -3134,16 +3186,12 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         );
     }
     let waits = [
-        // 7 part 2 and 9: the const table, `Convert`, the rest of `NumMethod`, `assert`, `panic`.
+        // 7 part 2: the const table.
         "let_of_a_reference_type",
-        "convert_int_to_float",
-        "convert_float_to_int",
         // `math` host functions: `colibri-std/tests/math_compiled.rs` (the compiler lowers them by
         // name, which only the runtime's program has).
         "math_module_functions",
         "math_module_functions_that_check_their_arguments",
-        "panic_with_a_literal_not_taken",
-        "assert_with_a_literal_message",
         "f32_widens_to_float",
         // 7c part 2: `Atomic` and `ParamValues` (the interpreter runs them; `Op::Sync` is not lowered).
         "atomic_load_store_swap",

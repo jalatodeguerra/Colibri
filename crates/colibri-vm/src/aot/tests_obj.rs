@@ -327,6 +327,82 @@ fn the_record_in_the_object_says_what_the_compiler_made() {
     }
 }
 
+/// A program with `panic` and `assert` messages (one text twice), a counted loop, a `while` and a
+/// conversion: the object's table of literals is what the compiler numbered, on every target.
+const FAULTY: &str = r#"
+fn guard(x: int) -> int {
+    assert(x != 1, "A: first message")
+    if x < 0 { panic("P: second message") }
+    return x
+}
+fn again(x: int) -> int {
+    if x == 0 { panic("P: second message") }
+    assert(x < 100, "A: héllo, wörld")
+    return x
+}
+fn quiet(x: int) -> int { return x + 1 }
+fn run(n: int, x: float) -> int {
+    let mut i = 0
+    while i < n { i += 1 }
+    for j in 0..n { i += quiet(j) }
+    return i + int(x)
+}
+"#;
+
+#[test]
+fn the_record_carries_the_table_of_panic_and_assert_messages() {
+    let h = Harness::new(FAULTY, &["run", "again", "quiet", "guard"]);
+    let want = ["A: first message", "P: second message", "A: héllo, wörld"];
+    assert_eq!(h.compiled.literals, want);
+    for target in Target::ALL {
+        let e = emit(
+            &h,
+            target,
+            &["run", "again", "quiet", "guard"],
+            Exports::Hidden,
+        );
+        assert_eq!(e.compiled.literals, want);
+        let file = object::File::parse(&*e.bytes).unwrap();
+        let blob = blob_of(&file);
+        let v = ObjectView::parse(&blob).unwrap();
+        assert_eq!(v.abi(), colibri_rt_abi::object::OBJECT_ABI);
+        assert_eq!(v.literal_count(), 3);
+        assert_eq!(
+            v.literals().collect::<Vec<_>>(),
+            want,
+            "{}",
+            target.triple()
+        );
+        assert_eq!(v.literal(1), Some("P: second message"));
+        assert_eq!(v.literal(3), None);
+        // The fault lines of a function with a `panic`, an `assert`, a loop's charge and a
+        // conversion are in its table: the budget fault of `run` is on the `while`'s line.
+        let run = v.function(h.fn_id("run").0).unwrap();
+        let while_line = FAULTY
+            .lines()
+            .position(|l| l.contains("while i < n"))
+            .unwrap() as u32
+            + 1;
+        let for_line = FAULTY.lines().position(|l| l.contains("for j in")).unwrap() as u32 + 1;
+        let convert_line = FAULTY.lines().position(|l| l.contains("int(x)")).unwrap() as u32 + 1;
+        let lines: BTreeSet<u32> = run.lines().collect();
+        for line in [while_line, for_line, convert_line] {
+            assert!(
+                lines.contains(&line),
+                "{}: line {line} in {lines:?}",
+                target.triple()
+            );
+        }
+    }
+    // A program with no message has an empty table, and the record is a record all the same.
+    let quiet = Harness::new("fn q(x: int) -> int { return x + 1 }", &["q"]);
+    let e = emit(&quiet, Target::X86_64LinuxGnu, &["q"], Exports::Hidden);
+    let file = object::File::parse(&*e.bytes).unwrap();
+    let blob = blob_of(&file);
+    let v = ObjectView::parse(&blob).unwrap();
+    assert_eq!((v.literal_count(), v.literals().count()), (0, 0));
+}
+
 #[test]
 fn the_code_slots_of_the_record_are_relocations_against_the_functions() {
     let h = structure_harness();
@@ -1361,7 +1437,8 @@ mod linux {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use colibri_rt_abi::{
-        FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_NONE, FAULT_OVERFLOW, FAULT_SHIM_PANIC, IoBlock,
+        FAULT_BOUNDS, FAULT_CONVERT, FAULT_DIV_ZERO, FAULT_NONE, FAULT_OVERFLOW, FAULT_SHIM_PANIC,
+        IoBlock,
     };
 
     use super::super::tests::{Arg, Harness, Outcome, contents};
@@ -1766,6 +1843,120 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
                 .lines()
                 .any(|l| l == io2.fault.line)
         );
+    }
+
+    /// The faults of row 9 from the linked object's code: a budget that runs out, a failed
+    /// conversion, a `panic` and an `assert`, with the function and the line of the record, and
+    /// the message the `aux` indexes in the object's own table of literals.
+    #[test]
+    fn a_linked_object_faults_with_the_budget_the_conversions_and_the_messages() {
+        let roots = ["run", "again", "quiet", "guard"];
+        let mut h = Harness::new(FAULTY, &roots);
+        let e = emit(&h, HOST, &roots, Exports::Dynamic);
+        let dir = Dir::new();
+        let Some(so) = link(&e.bytes, &dir) else {
+            return;
+        };
+        let lib = Lib::open(&so);
+        let p = lib.sym(SYM_OBJECT).expect("colibri_object is exported");
+        // SAFETY: the record of the loaded library, which outlives the view.
+        let view = unsafe { ObjectView::from_ptr(p) }.expect("the record parses");
+        assert_eq!(view.literals().collect::<Vec<_>>(), h.compiled.literals);
+        let code_of = |h: &Harness, f: &str| view.function(h.fn_id(f).0).unwrap().code as *const u8;
+        let line =
+            |needle: &str| FAULTY.lines().position(|l| l.contains(needle)).unwrap() as u32 + 1;
+        // The three tiers agree on the results and on the faults of the forms of the language.
+        for x in [-3i64, 0, 1, 2, 5, 99, 100, 101] {
+            for f in ["again", "guard", "quiet"] {
+                check3(&mut h, &view, f, &|_| vec![Arg::Int(x)]);
+            }
+        }
+        for n in [0i64, 1, 4] {
+            for x in [0.0, -7.9, 3.5, 1e30, f64::NAN] {
+                check3(&mut h, &view, "run", &|_| vec![Arg::Int(n), Arg::Float(x)]);
+            }
+        }
+        // A panic and an assert name their message through the table of the library.
+        for (f, x, code, at) in [
+            (
+                "again",
+                0i64,
+                colibri_rt_abi::FAULT_PANIC,
+                line("if x == 0"),
+            ),
+            (
+                "again",
+                100,
+                colibri_rt_abi::FAULT_ASSERT,
+                line("assert(x < 100"),
+            ),
+            (
+                "guard",
+                1,
+                colibri_rt_abi::FAULT_ASSERT,
+                line("assert(x != 1"),
+            ),
+            ("guard", -2, colibri_rt_abi::FAULT_PANIC, line("if x < 0")),
+        ] {
+            let (_, io) = h.run_compiled_at(f, &[Arg::Int(x)], Some(code_of(&h, f)));
+            assert_eq!((io.fault.code, io.fault.line), (code, at), "{f}({x})");
+            let msg = view
+                .literal(io.fault.aux as usize)
+                .expect("an index of the table");
+            let interpreted = h.interpret_message(f, &[Arg::Int(x)]).expect("a panic");
+            assert_eq!(msg, interpreted, "{f}({x})");
+        }
+        // A conversion that fails, and the budget of the loops, from the object's code.
+        let (out, io) = h.run_compiled_at(
+            "run",
+            &[Arg::Int(0), Arg::Float(f64::NAN)],
+            Some(code_of(&h, "run")),
+        );
+        assert!(
+            matches!(out, Outcome::Fault(ref o) if o.code == FAULT_CONVERT),
+            "{out:?}"
+        );
+        assert_eq!(io.fault.line, line("int(x)"));
+        let call = h.prepare_at(
+            "run",
+            &[Arg::Int(6), Arg::Float(0.0)],
+            Some(code_of(&h, "run")),
+        );
+        // `while` pays 6; the `for` charges 6 more at its entry; the budget of 11 is one short.
+        for (budget, left, fault_line) in [
+            (12i64, Some(0i64), 0u32),
+            (11, None, line("for j in")),
+            (5, None, line("while i < n")),
+        ] {
+            let mut io = h.new_io();
+            io.budget = budget;
+            let out = h.run_prepared(&call, &mut io);
+            match left {
+                Some(left) => {
+                    assert_eq!(
+                        (io.fault.code, io.budget),
+                        (FAULT_NONE, left),
+                        "budget {budget}"
+                    );
+                    assert!(matches!(out, Outcome::Int(_)), "{out:?}");
+                }
+                None => {
+                    assert_eq!(
+                        io.fault.code,
+                        colibri_rt_abi::FAULT_BUDGET,
+                        "budget {budget}"
+                    );
+                    assert_eq!(io.fault.line, fault_line, "budget {budget}");
+                    assert_eq!(io.fault.fn_id, h.fn_id("run").0);
+                    assert!(
+                        view.function(io.fault.fn_id)
+                            .unwrap()
+                            .lines()
+                            .any(|l| l == io.fault.line)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

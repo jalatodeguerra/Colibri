@@ -1313,8 +1313,8 @@ fn what_buffers_still_cannot_do_compiled_is_refused() {
     assert!(m.contains("f32"), "{m}");
     let m = r("fn f(b: Buffer[float]) -> Buffer[float] { return b }\n");
     assert!(m.contains("as a result"), "{m}");
-    let m = r("fn f(x: float) -> int { return int(x) }\n");
-    assert!(m.contains("Convert"), "{m}");
+    let m = r("fn f(x: float) -> int {\n    let y = u64(x)\n    return 1\n}\n");
+    assert!(m.contains("f: line 2") && m.contains("u64"), "{m}");
 }
 
 /// The buffer's offsets and the kernels' slots come from the layout, and a layout that numbers
