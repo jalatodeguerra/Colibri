@@ -18,8 +18,9 @@ on:
       - "fuzz/**"
       # The generator of the `native_diff` target.
       - "crates/colibri-vm/tests/native_gen/**"
-      # The generator and the runner of the `aot_diff` target.
+      # The generator, the runner and the harness of the `aot_diff` target.
       - "crates/colibri-vm/src/aot/diff*.rs"
+      - "crates/colibri-vm/src/aot/harness.rs"
       # What the `httpd` and `ws_frames` targets are built from.
       - "crates/colibri-std/src/colibri/httpd.colibri"
       - "crates/colibri-std/src/net/ws_frame*.rs"
@@ -71,8 +72,9 @@ jobs:
           # interpreter: the input is the choices of a generator of programs over the allow-list
           # (`crates/colibri-vm/src/aot/diff_gen.rs`), which run compiled and interpreted; the
           # results, the faults and the state they leave are compared bit for bit. Its seeds are
-          # the choices of generated programs, as for `native_diff`. About 50 ms an input without
-          # the sanitizer; the object gate of the harness (every target) is most of it.
+          # the choices of generated programs, as for `native_diff`. Under the sanitizer the seeds
+          # and the grown corpus replay at about 15 inputs a second, and new inputs run at 3 to 6
+          # a second; the slowest input of a 4-minute run took 0.3 s.
           - target: aot_diff
             seeds: fuzz/seeds-aot_diff
             features: --features aot
