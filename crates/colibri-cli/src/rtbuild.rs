@@ -113,13 +113,77 @@ pub struct RtArgs {
     pub budget_per_event: Option<u64>,
 }
 
+/// The command line of `colibri build-rt`. Without the `aot` feature its flags are not parsed at
+/// all: their definitions would only make the shipped binary larger (it is size-gated) to say that
+/// the command is not there.
+#[cfg(feature = "aot")]
+#[derive(clap::Args, Clone, Debug)]
+pub struct BuildRtCommand {
+    #[command(flatten)]
+    pub args: Box<RtArgs>,
+    #[command(flatten)]
+    pub build: crate::cliargs::BuildFlags,
+    #[command(flatten)]
+    pub deps: DepFlags,
+}
+
+/// The command line of `colibri build-rt` in a `colibri` built without the compiler: anything,
+/// and the answer is that the command needs the `aot` feature.
+#[cfg(not(feature = "aot"))]
+#[derive(clap::Args, Clone, Debug)]
+#[command(disable_help_flag = true)]
+pub struct BuildRtCommand {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    rest: Vec<std::ffi::OsString>,
+}
+
+impl BuildRtCommand {
+    /// Runs the command (`main` calls it).
+    #[cfg(feature = "aot")]
+    pub fn run(self) -> ExitCode {
+        let BuildRtCommand {
+            args,
+            build: flags,
+            deps,
+        } = self;
+        let mut cfg = flags.cfg();
+        // The files a program reads are chosen by `@when(os == ..)` for the target.
+        match chosen_triple(&args) {
+            Ok(triple) => {
+                if let Some((os, arch)) = platform_of(triple) {
+                    cfg.os = os.to_string();
+                    cfg.arch = arch.to_string();
+                }
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(1);
+            }
+        }
+        crate::set_build_cfg(cfg);
+        build(&Options { args: &args, deps })
+    }
+
+    /// Runs the command (`main` calls it): says that it needs the `aot` feature, exit 2.
+    #[cfg(not(feature = "aot"))]
+    pub fn run(self) -> ExitCode {
+        let _ = self.rest;
+        eprintln!(
+            "error: this `colibri` was built without the `aot` feature, which `build-rt` needs \
+             (build it with `cargo build --features aot`)"
+        );
+        ExitCode::from(2)
+    }
+}
+
 /// The options of the command, with the paths borrowed.
 pub struct Options<'a> {
     pub args: &'a RtArgs,
     pub deps: DepFlags,
 }
 
-/// Runs the command.
+/// Runs the command (the platform of `@when` already set for the target).
+#[cfg(feature = "aot")]
 pub fn build(options: &Options<'_>) -> ExitCode {
     match imp::try_build(options) {
         Ok(()) => ExitCode::SUCCESS,
@@ -166,19 +230,6 @@ pub fn chosen_triple(args: &RtArgs) -> Result<&'static str, String> {
         None => host_triple().ok_or_else(|| {
             format!("this system is not a target of an object: choose one with `--target` ({LIST})")
         }),
-    }
-}
-
-#[cfg(not(feature = "aot"))]
-mod imp {
-    use super::*;
-
-    pub(super) fn try_build(_: &Options<'_>) -> Result<(), ExitCode> {
-        eprintln!(
-            "error: this `colibri` was built without the `aot` feature, which `build-rt` needs \
-             (build it with `cargo build --features aot`)"
-        );
-        Err(ExitCode::from(2))
     }
 }
 
