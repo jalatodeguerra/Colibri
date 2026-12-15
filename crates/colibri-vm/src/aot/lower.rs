@@ -184,6 +184,27 @@ pub(super) struct Em<'a, 'b> {
     /// Tests only (see `Options::vector_probe`).
     #[cfg(test)]
     pub vector_probe: Option<usize>,
+    /// Tests only (see `Options::mutation`).
+    #[cfg(test)]
+    pub mutation: Mutation,
+}
+
+/// Tests only: a deliberate defect of the lowering, to show that the differential harness sees
+/// one (the positive controls of design 7.6: with the operands of `SubF` swapped the harness of
+/// M0-d reported 125 mismatches). [`Options::mutation`] switches one on; the default is none.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mutation {
+    #[default]
+    None,
+    /// `a - b` of floats is `b - a`.
+    SwapSubF,
+    /// `a < b` of ints is `a <= b`.
+    LtAsLe,
+    /// A write of a scalar field is not made (the result of a call is right, the state is not).
+    SkipFieldStore,
+    /// A write to a frozen object is not refused.
+    NoFrozenCheck,
 }
 
 impl<'a, 'b> Em<'a, 'b> {
@@ -221,6 +242,8 @@ impl<'a, 'b> Em<'a, 'b> {
             vectorized: Vec::new(),
             #[cfg(test)]
             vector_probe: None,
+            #[cfg(test)]
+            mutation: Mutation::None,
         }
     }
 
@@ -1520,7 +1543,16 @@ impl<'a, 'b> Em<'a, 'b> {
                 let v = self.b.ins().icmp_imm_s(IntCC::NotEqual, x, i64::from(i));
                 self.set(d, &Kind::Bool, v);
             }
-            Op::LtI { d, a, b } => icmp!(d, a, b, IntCC::SignedLessThan),
+            Op::LtI { d, a, b } => {
+                #[cfg(test)]
+                let cc = match self.mutation {
+                    Mutation::LtAsLe => IntCC::SignedLessThanOrEqual,
+                    _ => IntCC::SignedLessThan,
+                };
+                #[cfg(not(test))]
+                let cc = IntCC::SignedLessThan;
+                icmp!(d, a, b, cc)
+            }
             Op::LeI { d, a, b } => icmp!(d, a, b, IntCC::SignedLessThanOrEqual),
             Op::EqI { d, a, b } => icmp!(d, a, b, IntCC::Equal),
             Op::NeI { d, a, b } => icmp!(d, a, b, IntCC::NotEqual),
@@ -1540,7 +1572,15 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.set(d, &Kind::Bool, v);
             }
             Op::AddF { d, a, b } => fbin!(d, a, b, fadd),
-            Op::SubF { d, a, b } => fbin!(d, a, b, fsub),
+            Op::SubF { d, a, b } => {
+                #[cfg(test)]
+                let (a, b) = if self.mutation == Mutation::SwapSubF {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                fbin!(d, a, b, fsub)
+            }
             Op::MulF { d, a, b } => fbin!(d, a, b, fmul),
             Op::DivF { d, a, b } => fbin!(d, a, b, fdiv),
             Op::NegF { d, a } => {
@@ -1791,9 +1831,19 @@ impl<'a, 'b> Em<'a, 'b> {
                 let ov = self.get(st, a);
                 let val = self.get(st, v);
                 // A frozen object (a `const`, or the copy of a `Shared`) refuses every write.
-                let fz = self.b.ins().load(I8, flags(), ov, self.ct.class_frozen);
-                self.fault_if(fz, FAULT_FROZEN_WRITE, pc, &[]);
+                #[cfg(test)]
+                let checked = self.mutation != Mutation::NoFrozenCheck;
+                #[cfg(not(test))]
+                let checked = true;
+                if checked {
+                    let fz = self.b.ins().load(I8, flags(), ov, self.ct.class_frozen);
+                    self.fault_if(fz, FAULT_FROZEN_WRITE, pc, &[]);
+                }
                 let (base, off) = self.field_addr(ov, t, idx);
+                #[cfg(test)]
+                if self.mutation == Mutation::SkipFieldStore {
+                    return Ok(false);
+                }
                 self.store_payload(&k, base, off, val);
             }
             Op::Math { f, d, a, b } => {

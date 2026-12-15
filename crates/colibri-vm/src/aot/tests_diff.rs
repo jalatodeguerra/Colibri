@@ -1,0 +1,710 @@
+//! Row 13, the differential corpus (real-time design 7.6): every row of the allocation table
+//! (`tests/realtime/alloc_rows.toml`, design 6.2) that the compiler lowers, run through the
+//! differential runner of `diff.rs` over the edge inputs, with the result, the fault and the state
+//! of the whole reachable graph compared after every call; the rows that wait are listed, and the
+//! test that lists them fails when one starts to compile.
+//!
+//! Each program of [`corpus`] names the rows it stands for. The sources are the ones of the unit
+//! tests of the same forms (they already are the forms of the rows with their state passed in:
+//! compiled code reads no module-level `let mut`), and a few written here; what is new is the
+//! runner, which gives every function every combination of the edge values, on a graph that
+//! accumulates the calls.
+
+use colibri_check::hir::MathFn;
+
+use super::Options;
+use super::diff::{Report, Spec, run_program};
+use super::lower::Mutation;
+use super::tests::{FLOATS, OBJECTS, Setup};
+use super::{tests, tests_activate, tests_buf, tests_const, tests_num, tests_sync};
+
+/// A program of the corpus.
+struct Prog {
+    /// A name for the failure message.
+    name: &'static str,
+    /// The rows of the table (by `id`) whose form this program runs.
+    rows: Vec<&'static str>,
+    src: String,
+    roots: Vec<String>,
+    makers: Vec<&'static str>,
+    activate: Option<&'static str>,
+    /// Compiled against the host of `tests::shims` (functions with C-ABI shims).
+    host: bool,
+    /// NaN against NaN is equal (bulk kernels and sums of buffer elements, see `diff.rs`).
+    loose: bool,
+}
+
+impl Prog {
+    fn new(name: &'static str, rows: &[&'static str], src: &str, roots: &[&str]) -> Prog {
+        Prog {
+            name,
+            rows: rows.to_vec(),
+            src: src.to_string(),
+            roots: roots.iter().map(|s| s.to_string()).collect(),
+            makers: Vec::new(),
+            activate: None,
+            host: false,
+            loose: false,
+        }
+    }
+
+    fn makers(mut self, makers: &[&'static str]) -> Prog {
+        self.makers = makers.to_vec();
+        self
+    }
+
+    fn hosted(mut self) -> Prog {
+        self.host = true;
+        self
+    }
+
+    fn loose(mut self) -> Prog {
+        self.loose = true;
+        self
+    }
+
+    fn activated(mut self, maker: &'static str) -> Prog {
+        self.activate = Some(maker);
+        self
+    }
+
+    fn run(&self, seed: u64) -> Report {
+        self.run_with(seed, Options::default())
+    }
+
+    fn run_with(&self, seed: u64, options: Options) -> Report {
+        let roots: Vec<&str> = self.roots.iter().map(String::as_str).collect();
+        let mut spec = Spec::new(&roots, &self.makers);
+        spec.loose = self.loose;
+        spec.activate = self.activate;
+        spec.seed = seed;
+        spec.cap = 600;
+        spec.options = options;
+        let setup = if self.host {
+            tests::shims::setup()
+        } else {
+            Setup::default()
+        };
+        run_program(&self.src, &spec, setup)
+    }
+}
+
+/// Scalars, control flow and calls: the forms of the first rows of the table with the inputs in
+/// parameters (`trips...` is a loop bound).
+const SCALARS: &str = r#"
+const LIMIT = 100
+fn scalar_control_flow(trips: int, x: float) -> float {
+    let mut a = 0
+    let mut f = 0.0
+    let mut good = true
+    let mut i = 0
+    while i < trips {
+        i += 1
+        if i % 2 == 0 { continue }
+        if i > 95 { break }
+        match i % 3 {
+            0 => { a += 1 }
+            1 => { a += 2 }
+            _ => {}
+        }
+        good = good && i > 3
+        f += if good { x } else { -0.5 }
+    }
+    return f + float(a)
+}
+fn match_bool(trips: int, k: int) -> int {
+    let mut a = 0
+    for i in 0..trips {
+        match i > k {
+            true => { a += 1 }
+            false => { a += 2 }
+        }
+    }
+    return a
+}
+fn match_int(n: int) -> int {
+    match n {
+        0 => { return 10 }
+        1 => { return 20 }
+        -1 => { return 30 }
+        _ => { return n }
+    }
+}
+fn pick(i: int) -> int {
+    if i > 50 { return 1 }
+    return 2
+}
+fn return_early(trips: int) -> int {
+    let mut a = 0
+    for i in 0..trips { a += pick(i) }
+    return a
+}
+fn for_range(trips_lo: int, trips_hi: int) -> int {
+    let mut a = 0
+    for i in trips_lo..trips_hi { a += i }
+    for i in 10..LIMIT { a += i }
+    return a
+}
+fn logic(trips: int, x: float) -> float {
+    let mut a = 0.0
+    for i in 0..trips {
+        let good = i > 3 && !(i == 50) || i == 2
+        let v = if good {
+            let w = x
+            -w
+        } else { 1.0 }
+        a += v
+    }
+    return a
+}
+fn flags(a: int, b: int) -> int {
+    let mut n = 0
+    if a < b { n += 1 }
+    if a <= b { n += 2 }
+    if a == b { n += 4 }
+    if a != b { n += 8 }
+    if a > b { n += 16 }
+    if a >= b { n += 32 }
+    return n
+}
+fn fflags(a: float, b: float) -> int {
+    let mut n = 0
+    if a < b { n += 1 }
+    if a <= b { n += 2 }
+    if a == b { n += 4 }
+    if a != b { n += 8 }
+    if a > b { n += 16 }
+    if a >= b { n += 32 }
+    return n
+}
+fn bits(a: bool, b: bool) -> int {
+    let mut n = 0
+    if a && b { n += 1 }
+    if a || b { n += 2 }
+    if !a { n += 4 }
+    if a == b { n += 8 }
+    return n
+}
+fn arith(a: int, b: int) -> int { return (a + b) * 3 - a / b + a % b - (-a) }
+fn farith(a: float, b: float) -> float { return (a * b - a) / (b + 1.0) * 0.1 + 2.0 - (-a) }
+fn step(x: float) -> float { return x * 0.5 + 1.0 }
+fn chain(x: float) -> float { return step(x) + step(x * 2.0) }
+fn calls(trips: int, x: float) -> float {
+    let mut a = 0.0
+    for i in 0..trips { a += chain(x + float(i)) }
+    return a
+}
+fn deep(n: int) -> int { return mid(n) + 1 }
+fn mid(n: int) -> int { return low(n) * 2 }
+fn low(n: int) -> int { return 100 / n }
+"#;
+
+const SCALAR_ROOTS: [&str; 15] = [
+    "scalar_control_flow",
+    "match_bool",
+    "match_int",
+    "return_early",
+    "for_range",
+    "logic",
+    "flags",
+    "fflags",
+    "bits",
+    "arith",
+    "farith",
+    "calls",
+    "chain",
+    "deep",
+    "pick",
+];
+
+const FLOAT_METHODS: &str = r#"
+fn f_abs(x: float) -> float { return x.abs() }
+fn f_sqrt(x: float) -> float { return x.sqrt() }
+fn f_floor(x: float) -> float { return x.floor() }
+fn f_ceil(x: float) -> float { return x.ceil() }
+fn f_round(x: float) -> float { return x.round() }
+fn f_is_nan(x: float) -> bool { return x.is_nan() }
+fn f_min(x: float, y: float) -> float { return x.min(y) }
+fn f_max(x: float, y: float) -> float { return x.max(y) }
+fn f_clamp(x: float, lo: float, hi: float) -> float { return x.clamp(lo, hi) }
+fn i_abs(a: int) -> int { return a.abs() }
+fn i_min(a: int, b: int) -> int { return a.min(b) }
+fn i_max(a: int, b: int) -> int { return a.max(b) }
+fn i_clamp(a: int, b: int, c: int) -> int { return a.clamp(b, c) }
+fn i_wadd(a: int, b: int) -> int { return a.wrapping_add(b) }
+fn i_wsub(a: int, b: int) -> int { return a.wrapping_sub(b) }
+fn i_wmul(a: int, b: int) -> int { return a.wrapping_mul(b) }
+"#;
+
+const FLOAT_METHOD_ROOTS: [&str; 16] = [
+    "f_abs", "f_sqrt", "f_floor", "f_ceil", "f_round", "f_is_nan", "f_min", "f_max", "f_clamp",
+    "i_abs", "i_min", "i_max", "i_clamp", "i_wadd", "i_wsub", "i_wmul",
+];
+
+/// A program with every `MathFn` as a method of `float`.
+fn math_src() -> (String, Vec<String>) {
+    let mut src = String::new();
+    let mut roots = Vec::new();
+    for f in MathFn::ALL {
+        let n = f.name();
+        if f.arity() == 2 {
+            src += &format!("fn f_{n}(x: float, y: float) -> float {{ return x.{n}(y) }}\n");
+        } else {
+            src += &format!("fn f_{n}(x: float) -> float {{ return x.{n}() }}\n");
+        }
+        roots.push(format!("f_{n}"));
+    }
+    (src, roots)
+}
+
+/// Lists in fields and by themselves: the forms of the list rows and of the `let` of a reference
+/// type, with the graph passed in.
+const LIST_FIELDS: &str = r#"
+class Inner { a: float, b: int }
+class Holder { xs: List[float], v: float, inner: Inner }
+class Pair { xs: List[float], inner: Inner }
+fn holder() -> Holder {
+    return Holder { xs: [1.0, 2.0, 3.0], v: 0.0, inner: Inner { a: 0.5, b: 2 } }
+}
+fn pair() -> Pair { return Pair { xs: [1.0, 2.0, 3.0], inner: Inner { a: 0.5, b: 2 } } }
+fn row_list(h: Holder, trips: int) -> float {
+    let xs = h.xs
+    let mut a = 0.0
+    let mut b = 0.5
+    for i in 0..trips {
+        xs[1] = b
+        a += xs[0] + xs[2]
+        b += 0.25
+    }
+    h.v = a
+    return a
+}
+fn let_ref(h: Holder, trips: int) -> float {
+    let mut a = 0.0
+    let mut xs = h.xs
+    for i in 0..trips {
+        let ys = h.xs
+        xs = ys
+        a += xs[0]
+    }
+    h.v = a
+    return a
+}
+fn at(p: Pair, i: int) -> float { return p.xs[i] + p.inner.a }
+fn put_at(p: Pair, i: int, v: float) {
+    p.xs[i] = v
+    p.inner.a = v
+    p.inner.b = p.inner.b + 1
+}
+fn inner_b(p: Pair) -> int { return p.inner.b }
+"#;
+
+const LIST_FIELD_ROOTS: [&str; 5] = ["row_list", "let_ref", "at", "put_at", "inner_b"];
+
+fn sync_src() -> String {
+    format!(
+        "{}\nfn mk_af() -> Atomic[float] {{ return Atomic[float](0.25) }}\n\
+         fn mk_ai() -> Atomic[int] {{ return Atomic[int](5) }}\n\
+         fn mk_ab() -> Atomic[bool] {{ return Atomic[bool](true) }}\n\
+         fn mk_pv() -> ParamValues {{ return ParamValues(4) }}\n",
+        tests_sync::SRC
+    )
+}
+
+const SYNC_ROOTS: [&str; 18] = [
+    "ld_f", "st_f", "sw_f", "ld_i", "st_i", "sw_i", "ld_b", "st_b", "sw_b", "add_i", "cx_i",
+    "cx_b", "get", "put", "size", "row_als", "row_cx", "row_pv",
+];
+
+fn fields_src() -> String {
+    format!(
+        "{}\nfn mk_ai() -> Atomic[int] {{ return Atomic[int](3) }}\n",
+        tests_sync::FIELDS
+    )
+}
+
+fn const_src() -> String {
+    format!(
+        "{}\nfn mk_floats() -> List[float] {{ return [1.0, 2.0] }}\n",
+        tests_const::SRC
+    )
+}
+
+/// The programs of the differential tests, with the rows each stands for.
+fn corpus() -> Vec<Prog> {
+    let (conv_src, conv_roots) = tests_num::conversions();
+    let (math_src, math_roots) = math_src();
+    let conv_roots: Vec<&str> = conv_roots.iter().map(String::as_str).collect();
+    let math_roots: Vec<&str> = math_roots.iter().map(String::as_str).collect();
+    let const_roots: Vec<&str> = tests_const::ROOTS.to_vec();
+    vec![
+        Prog::new(
+            "scalars",
+            &[
+                "scalar_control_flow",
+                "match_bool",
+                "return_early",
+                "for_range",
+                "if_and_block_as_values_logic",
+                "call_of_a_function",
+            ],
+            SCALARS,
+            &SCALAR_ROOTS,
+        ),
+        Prog::new(
+            "numeric methods",
+            &[
+                "num_method_wrapping",
+                "num_method_int_abs_min_max",
+                "num_method_float_clamp",
+                "num_method_float_sqrt_floor",
+            ],
+            FLOAT_METHODS,
+            &FLOAT_METHOD_ROOTS,
+        ),
+        Prog::new(
+            "saturating and pow",
+            &["num_method_saturating_and_pow"],
+            tests_num::METHODS,
+            &["sat_add", "sat_sub", "sat_mul", "power"],
+        ),
+        Prog::new(
+            "math ops",
+            &["math_ops_unary", "math_ops_binary"],
+            &math_src,
+            &math_roots,
+        ),
+        Prog::new(
+            "conversions",
+            &["convert_int_to_float", "convert_float_to_int"],
+            &conv_src,
+            &conv_roots,
+        ),
+        Prog::new(
+            "panic and assert",
+            &[
+                "panic_with_a_literal_not_taken",
+                "assert_with_a_literal_message",
+            ],
+            tests_num::FAULTS,
+            // Not `same_text`: an `assert` with the text of a `panic`, which the interpreter's
+            // message cannot tell apart (the unit test of the table of literals does).
+            &tests_num::FAULT_FNS[..8],
+        ),
+        Prog::new(
+            "class fields and methods",
+            &[
+                "class_field_read_and_scalar_write",
+                "call_of_a_class_method",
+            ],
+            OBJECTS,
+            &[
+                "row",
+                "read",
+                "narrow_step",
+                "put_int",
+                "put_float",
+                "row_method",
+            ],
+        )
+        .makers(&["wide", "narrow"]),
+        Prog::new(
+            "lists",
+            &["list_index_read_and_scalar_write"],
+            tests::LISTS,
+            &["sum", "put", "bump", "flip", "len_of"],
+        )
+        .makers(&["floats", "ints", "flags"]),
+        Prog::new(
+            "lists in fields",
+            &[
+                "list_index_read_and_scalar_write",
+                "let_of_a_reference_type",
+            ],
+            LIST_FIELDS,
+            &LIST_FIELD_ROOTS,
+        )
+        .makers(&["holder", "pair"]),
+        Prog::new(
+            "buffers",
+            &["buffer_index_read_write_len"],
+            tests_buf::BUFFERS,
+            &[
+                "rw", "get", "put", "len_of", "len_i", "put_i", "get_i", "swap01",
+            ],
+        )
+        .loose(),
+        Prog::new(
+            "narrow buffers",
+            &["buffer_narrow_element_types"],
+            tests_buf::NARROW,
+            &tests_buf::NARROW_FNS[..12],
+        )
+        .loose(),
+        Prog::new(
+            "bulk operations",
+            &["buffer_bulk_operations", "slice_bulk_operations"],
+            tests_buf::BULK,
+            &tests_buf::BULK_FNS,
+        )
+        .loose(),
+        Prog::new(
+            "slices",
+            &["slice_index_read_write_len", "slice_narrow_element_types"],
+            tests_buf::SLICES,
+            &tests_buf::SLICE_FNS,
+        )
+        .loose(),
+        Prog::new(
+            "buffers in a field and a list",
+            &["buffer_in_a_field_and_a_list"],
+            tests_buf::HOLDER,
+            &tests_buf::HOLDER_FNS,
+        )
+        .makers(&["holder"])
+        .loose(),
+        Prog::new(
+            "atomics and parameters",
+            &[
+                "atomic_load_store_swap",
+                "atomic_fetch_add_compare_exchange",
+                "param_values_get_set_len",
+            ],
+            &sync_src(),
+            &SYNC_ROOTS,
+        )
+        .makers(&["mk_af", "mk_ai", "mk_ab", "mk_pv"]),
+        Prog::new(
+            "handles in a field and a list",
+            &["sync_handles_in_a_field"],
+            &fields_src(),
+            &tests_sync::FIELD_ROOTS,
+        )
+        .makers(&["shared", "duo", "counters", "mk_ai"]),
+        Prog::new(
+            "realtime host functions through shims",
+            &["call_host_function_scalar"],
+            tests::SHIM_SRC,
+            &["f_scale", "f_bools", "f_halve", "f_div", "f_mid", "f_top"],
+        )
+        .hosted(),
+        Prog::new(
+            "module values through the const table",
+            &[],
+            &const_src(),
+            &const_roots,
+        )
+        .makers(&["make", "mk_floats"])
+        .activated("make"),
+        Prog::new(
+            "an activated processor",
+            &[],
+            tests_activate::PROC,
+            &["process", "put_table", "put_xs", "boom"],
+        )
+        .makers(&["make"])
+        .activated("make"),
+    ]
+}
+
+#[test]
+fn every_program_of_the_corpus_runs_the_same_compiled() {
+    let mut calls = 0;
+    for p in corpus() {
+        let r = p.run(1);
+        r.assert_clean(p.name);
+        assert!(r.calls > 0, "{}: no call was made", p.name);
+        calls += r.calls;
+        eprintln!(
+            "{:<40} {:>6} calls {:>6} faulted {:>6} states",
+            p.name, r.calls, r.faults, r.states
+        );
+    }
+    eprintln!("{calls} calls");
+    let _ = FLOATS;
+}
+
+/// The positive controls (design 7.6: "with the operands of `SubF` swapped in the lowering it
+/// reports 125 mismatches, so the method works"): the lowering is given a defect, through the
+/// test-only `Options::mutation`, and the runner must see it, in the result, in the state or in
+/// the fault; with none, the same programs are clean.
+#[test]
+fn the_runner_reports_a_defect_of_the_lowering() {
+    let programs = corpus();
+    let find = |name: &str| programs.iter().find(|p| p.name == name).expect("a program");
+    let control = |name: &str, mutation: Mutation| -> usize {
+        let options = Options {
+            mutation,
+            ..Options::default()
+        };
+        find(name).run_with(1, options).mismatch_count
+    };
+    for (name, m) in [
+        ("scalars", Mutation::SwapSubF),
+        ("scalars", Mutation::LtAsLe),
+        ("class fields and methods", Mutation::SkipFieldStore),
+        ("class fields and methods", Mutation::NoFrozenCheck),
+        ("an activated processor", Mutation::SkipFieldStore),
+    ] {
+        assert_eq!(control(name, Mutation::None), 0, "{name}: clean without it");
+        let seen = control(name, m);
+        eprintln!("{m:?} in {name}: {seen} disagreements");
+        assert!(seen > 0, "{name}: the runner did not see {m:?}");
+    }
+}
+
+// ---- the rows of the table ----
+
+/// The rows of `tests/realtime/alloc_rows.toml` as `(id, since)`, read with a line scan (no TOML
+/// parser in this crate).
+fn table_rows() -> Vec<(String, String)> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/realtime/alloc_rows.toml"
+    );
+    let text = std::fs::read_to_string(path).expect("the table of rows is in the repository");
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut in_source = false;
+    for line in text.lines() {
+        if in_source {
+            in_source = line != "'''";
+        } else if line.ends_with("= '''") {
+            in_source = true;
+        } else if line == "[[row]]" {
+            rows.push((String::new(), String::new()));
+        } else if let Some(v) = line.strip_prefix("id = ") {
+            rows.last_mut().expect("a row").0 = v.trim_matches('"').to_string();
+        } else if let Some(v) = line.strip_prefix("since = ") {
+            rows.last_mut().expect("a row").1 = v.trim_matches('"').to_string();
+        }
+    }
+    rows
+}
+
+/// The rows the compiler does not lower yet, each with the form of the row (the function of its
+/// source with the state passed in), the function to compile, and the text of the refusal. The
+/// test fails when one compiles, and says to move it to a program of [`corpus`]: a waiting row
+/// and a covered row are never the same row.
+const WAITING: [(&str, &str, &str, &str); 8] = [
+    (
+        "for_in_list_of_scalars",
+        "fn f(xs: List[float]) -> float {\n let mut a = 0.0\n for x in xs { a += x }\n return a\n}",
+        "f",
+        "HoldIter",
+    ),
+    (
+        "f32_and_i32_arithmetic",
+        "fn f(i: int) -> float {\n let y = f32(float(i) * 0.5)\n let z = y * y\n return float(z)\n}",
+        "f",
+        "F32",
+    ),
+    (
+        "f32_widens_to_float",
+        "fn f(x: f32) -> float {\n let mut a = 0.0\n for i in 0..10 { a = a + x }\n return a\n}",
+        "f",
+        "`f32` has no compiled form",
+    ),
+    (
+        "call_dyn_interface_method",
+        "interface Tick { fn tick(self, x: float) -> float }\nclass G { g: float }\nimpl Tick for G { fn tick(self, x: float) -> float => x * self.g }\nfn f(t: Tick, x: float) -> float { return t.tick(x) }",
+        "f",
+        "no compiled form for the type Tick",
+    ),
+    (
+        "call_dyn_second_impl_at_one_site",
+        "interface Tick { fn tick(self, x: float) -> float }\nclass G { g: float }\nclass H { g: float }\nimpl Tick for G { fn tick(self, x: float) -> float => x * self.g }\nimpl Tick for H { fn tick(self, x: float) -> float => x + self.g }\nfn f(a: Tick, b: Tick, c: bool) -> float {\n let t = if c { a } else { b }\n return t.tick(1.0)\n}",
+        "f",
+        "no compiled form for the type Tick",
+    ),
+    (
+        "defer",
+        "class H { n: int }\nfn f(h: H) {\n defer h.n += 1\n h.n += 2\n}",
+        "f",
+        "`defer`",
+    ),
+    (
+        "string_literal_and_const_compared",
+        "const NAME = \"abc\"\nfn is_abc(s: str) -> bool => s == \"abc\"\nfn f(i: int) -> int {\n let mut a = 0\n if NAME == \"abc\" { a += 1 }\n if is_abc(NAME) { a += 1 }\n return a + i\n}",
+        "f",
+        "no compiled form for the type str",
+    ),
+    (
+        "none_and_some_of_an_object",
+        "class G { g: float }\nfn f(i: int, g: G) -> float {\n let o: Option[G] = if i > 5 { some(g) } else { none }\n match o {\n  some(x) => { return x.g }\n  none => { return 1.0 }\n }\n}",
+        "f",
+        "NewVariant",
+    ),
+];
+
+/// The rows that run through `colibri-std`'s program, because their functions are `math` module
+/// functions that the compiler lowers by name, which only the runtime's program has: their
+/// differential tests are in `crates/colibri-std/tests/math_compiled.rs`.
+const ELSEWHERE: [&str; 2] = [
+    "math_module_functions",
+    "math_module_functions_that_check_their_arguments",
+];
+
+/// Every row of the table that the design lets compiled code run (`since` is not `never`) is run
+/// by a program of the corpus, or waits for a form the compiler does not have yet, or is run in
+/// another crate: nothing is in two of them, nothing is in none, and a waiting row that starts
+/// to compile, or a covered row that stops, fails here.
+#[test]
+fn every_row_of_the_table_is_covered_or_waits_for_a_form() {
+    let rows = table_rows();
+    assert!(rows.len() > 80, "{} rows read", rows.len());
+    let programs = corpus();
+    let covered: Vec<&str> = programs
+        .iter()
+        .flat_map(|p| p.rows.iter().copied())
+        .collect();
+    for (id, since) in &rows {
+        let (is_covered, waits, elsewhere) = (
+            covered.contains(&id.as_str()),
+            WAITING.iter().any(|w| w.0 == id),
+            ELSEWHERE.contains(&id.as_str()),
+        );
+        let places = usize::from(is_covered) + usize::from(waits) + usize::from(elsewhere);
+        if since == "never" {
+            // The `@realtime` pass refuses these: there is no compiled form to compare, and a
+            // row that is compiled is a row that moved (`since`).
+            assert_eq!(
+                places, 0,
+                "row {id}: since = never, and it has a compiled form"
+            );
+        } else {
+            assert_eq!(
+                places, 1,
+                "row {id} (since {since}) must be covered by a program of the corpus, wait for a \
+                 form, or run elsewhere: covered {is_covered}, waiting {waits}, elsewhere {elsewhere}"
+            );
+        }
+    }
+    for id in covered
+        .iter()
+        .copied()
+        .chain(WAITING.iter().map(|w| w.0))
+        .chain(ELSEWHERE)
+    {
+        assert!(
+            rows.iter().any(|(r, _)| r == id),
+            "the ledger names a row `{id}` that the table does not have"
+        );
+    }
+    for (id, src, root, refusal) in WAITING {
+        match super::tests::Harness::try_new(src, &[root]) {
+            Ok(_) => panic!("row {id} compiles now: move it to a program of the corpus"),
+            Err(e) => assert!(
+                e.to_string().contains(refusal),
+                "row {id}: refused for another reason than `{refusal}`: {e}"
+            ),
+        }
+    }
+    let std_tests = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../colibri-std/tests/math_compiled.rs"
+    );
+    assert!(
+        std::path::Path::new(std_tests).exists(),
+        "the tests of the `math` rows are not where the ledger says"
+    );
+}

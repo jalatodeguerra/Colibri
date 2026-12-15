@@ -874,7 +874,7 @@ impl Harness {
     }
 }
 
-const OBJECTS: &str = r#"
+pub(super) const OBJECTS: &str = r#"
 class Wide { v: float, n: int, on: bool }
 class Narrow { a: float, b: int }
 fn wide() -> Wide { return Wide { v: 1.5, n: 3, on: true } }
@@ -995,7 +995,7 @@ fn a_write_to_a_frozen_object_is_a_fault_and_leaves_it_alone() {
     }
 }
 
-const LISTS: &str = r#"
+pub(super) const LISTS: &str = r#"
 fn floats() -> List[float] { return [1.5, -2.0, 0.25, 8.0] }
 fn ints() -> List[int] { return [4, 5, 6] }
 fn flags() -> List[bool] { return [true, false, true] }
@@ -2397,6 +2397,11 @@ fn the_math_host_functions_the_compiler_lowers_are_the_pinned_twenty_one() {
 #[test]
 fn every_m1_row_is_covered_or_waits_for_a_named_row() {
     let covered = [
+        // Row 13: the form of the row, on a graph passed in, through the differential runner.
+        (
+            "let_of_a_reference_type",
+            "every_program_of_the_corpus_runs_the_same_compiled",
+        ),
         (
             "buffer_index_read_write_len",
             "row_buffer_index_read_write_len",
@@ -2518,6 +2523,7 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         include_str!("tests_buf.rs"),
         include_str!("tests_num.rs"),
         include_str!("tests_sync.rs"),
+        include_str!("tests_diff.rs"),
     ];
     for (row, test) in covered {
         let found = files.iter().any(|file| {
@@ -2530,8 +2536,6 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         );
     }
     let waits = [
-        // 7 part 2: the const table.
-        "let_of_a_reference_type",
         // `math` host functions: `colibri-std/tests/math_compiled.rs` (the compiler lowers them by
         // name, which only the runtime's program has).
         "math_module_functions",

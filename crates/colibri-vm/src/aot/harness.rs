@@ -314,6 +314,16 @@ impl Harness {
 
     /// Runs the function in the interpreter.
     pub fn interpret(&mut self, name: &str, args: &[Arg]) -> Outcome {
+        self.interpret_detail(name, args).0
+    }
+
+    /// [`Harness::interpret`] with the message of the panic, when there is one: what the `aux`
+    /// of the compiled fault is checked against (`diff.rs`).
+    pub(super) fn interpret_detail(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+    ) -> (Outcome, Option<String>) {
         let id = self.fn_id(name);
         let vals = args
             .iter()
@@ -327,10 +337,10 @@ impl Harness {
             })
             .collect();
         match self.machine.call(&mut self.fiber, id, vals) {
-            Ok(CoValue::Unit) => Outcome::Unit,
-            Ok(CoValue::Int(i)) => Outcome::Int(i),
-            Ok(CoValue::Float(f)) => Outcome::Float(f.to_bits()),
-            Ok(CoValue::Bool(b)) => Outcome::Bool(b),
+            Ok(CoValue::Unit) => (Outcome::Unit, None),
+            Ok(CoValue::Int(i)) => (Outcome::Int(i), None),
+            Ok(CoValue::Float(f)) => (Outcome::Float(f.to_bits()), None),
+            Ok(CoValue::Bool(b)) => (Outcome::Bool(b), None),
             Ok(other) => panic!("a result the tests do not compare: {other:?}"),
             Err(p) => {
                 let code = fault_code_of(&p.message);
@@ -345,11 +355,14 @@ impl Harness {
                         })
                     })
                     .expect("a panic has a stack");
-                Outcome::Fault(Observed {
-                    code,
-                    function: top.function.clone(),
-                    line: line_in(&self.sources, top.span),
-                })
+                (
+                    Outcome::Fault(Observed {
+                        code,
+                        function: top.function.clone(),
+                        line: line_in(&self.sources, top.span),
+                    }),
+                    Some(p.message),
+                )
             }
         }
     }
@@ -711,6 +724,12 @@ impl Drop for Harness {
 }
 
 impl Harness {
+    /// Has the harness release `v` (an object or a list) when it goes: a class object may only
+    /// die through the machine.
+    pub(super) fn keep(&mut self, v: &CoValue) {
+        self.made.push(v.clone());
+    }
+
     /// Calls an interpreter function that takes no arguments and gives a fresh object or list.
     pub(super) fn make(&mut self, name: &str) -> CoValue {
         let id = self.fn_id(name);

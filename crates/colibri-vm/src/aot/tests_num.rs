@@ -25,7 +25,7 @@ const TYPES: [(&str, IntTy); 7] = [
 ];
 
 /// One program with every conversion between `int`, `float`, `f32` and the integer types.
-fn conversions() -> (String, Vec<String>) {
+pub(super) fn conversions() -> (String, Vec<String>) {
     let mut src = String::new();
     let mut names = Vec::new();
     let mut def = |name: String, param: &str, ret: &str, body: String| {
@@ -270,7 +270,7 @@ fn a_conversion_with_u64_is_refused() {
 
 // ---- number methods ----
 
-const METHODS: &str = r#"
+pub(super) const METHODS: &str = r#"
 fn sat_add(a: int, b: int) -> int { return a.saturating_add(b) }
 fn sat_sub(a: int, b: int) -> int { return a.saturating_sub(b) }
 fn sat_mul(a: int, b: int) -> int { return a.saturating_mul(b) }
@@ -424,7 +424,7 @@ fn pow_is_the_interpreters_with_its_two_faults() {
 
 // ---- panic and assert ----
 
-const FAULTS: &str = r#"
+pub(super) const FAULTS: &str = r#"
 fn refuse(x: int) -> int {
     if x < 0 {
         panic("P: negative input")
@@ -465,7 +465,7 @@ fn same_text(x: int) -> int {
 }
 "#;
 
-const FAULT_FNS: [&str; 9] = [
+pub(super) const FAULT_FNS: [&str; 9] = [
     "refuse",
     "refuse_again",
     "check_one",
