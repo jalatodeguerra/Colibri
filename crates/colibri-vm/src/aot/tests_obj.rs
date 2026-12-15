@@ -1113,6 +1113,238 @@ fn the_gate_refuses_what_it_cannot_read_and_the_formats_it_does_not_know() {
     assert!(matches!(check_object(&bytes), Err(GateError::Format(_))));
 }
 
+// ---- every target: the object through a real linker ----
+
+/// The linker that ships with the Rust toolchain (`rust-lld`, a cross linker for every target:
+/// `-flavor gnu` is `ld.lld`, `-flavor link` is `lld-link`). `None`, with a message, if it cannot
+/// be found; on Linux in CI (`CI` set) that is a failure.
+fn rust_lld() -> Option<std::path::PathBuf> {
+    use std::process::Command;
+    let out = |args: &[&str]| {
+        Command::new("rustc")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let found = out(&["--print", "sysroot"])
+        .zip(out(&["-vV"]))
+        .and_then(|(root, v)| {
+            let host = v
+                .lines()
+                .find_map(|l| l.strip_prefix("host: "))?
+                .trim()
+                .to_string();
+            let lld = std::path::Path::new(root.trim())
+                .join("lib")
+                .join("rustlib")
+                .join(host)
+                .join("bin")
+                .join(format!("rust-lld{}", std::env::consts::EXE_SUFFIX));
+            lld.is_file().then_some(lld)
+        });
+    if found.is_none() {
+        assert!(
+            !(cfg!(target_os = "linux") && std::env::var_os("CI").is_some()),
+            "no `rust-lld` in the toolchain: CI must link the objects"
+        );
+        eprintln!("SKIPPED: no `rust-lld` in the Rust toolchain");
+    }
+    found
+}
+
+/// Links `obj` for `target` with `rust-lld`: an ELF shared library (`-z text`, `--no-undefined`,
+/// `--eh-frame-hdr`) or a DLL with no entry point and no library. Gives the linked file.
+fn lld_link(lld: &std::path::Path, target: Target, obj: &[u8], tag: &str) -> Vec<u8> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "colibri-lld-{}-{}-{tag}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (o, out) = (dir.join("plugin.o"), dir.join("plugin.out"));
+    std::fs::write(&o, obj).unwrap();
+    let mut cmd = std::process::Command::new(lld);
+    if target.is_coff() {
+        cmd.args([
+            "-flavor",
+            "link",
+            "/dll",
+            "/noentry",
+            "/nodefaultlib",
+            "/machine:x64",
+        ])
+        .arg(format!("/out:{}", out.display()));
+    } else {
+        cmd.args([
+            "-flavor",
+            "gnu",
+            "-shared",
+            "--no-undefined",
+            "-z",
+            "defs",
+            "-z",
+            "text",
+            "--eh-frame-hdr",
+            "-o",
+        ])
+        .arg(&out);
+    }
+    let res = cmd.arg(&o).output().expect("rust-lld runs");
+    let linked = std::fs::read(&out).ok();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        res.status.success(),
+        "{}: the link failed:\n{}",
+        target.triple(),
+        String::from_utf8_lossy(&res.stderr)
+    );
+    linked.expect("the linked file")
+}
+
+#[test]
+fn every_target_links_into_a_library_whose_tables_point_at_the_code() {
+    // The structural checks of the object, once more through a real linker, for every target
+    // (COFF has no Windows here to run on, aarch64 no machine): the linker accepts the object as
+    // it is (no undefined symbol, no text relocation, unwind tables it can read), and what it
+    // made points where the compiler said: the record's code slot of each function holds the
+    // function's address, `.eh_frame_hdr` (ELF) indexes one FDE per function, and the exception
+    // directory of the DLL (`.pdata`) has one `RUNTIME_FUNCTION` per function, ascending, from
+    // its first byte to its end, with Windows x64 unwind info.
+    let Some(lld) = rust_lld() else {
+        return;
+    };
+    let h = Harness::new(DSP, &["bq_locals", "bq_fields", "bq_tick", "process"]);
+    for target in Target::ALL {
+        let e = emit(
+            &h,
+            target,
+            &["bq_locals", "bq_fields", "bq_tick", "process"],
+            Exports::Hidden,
+        );
+        let n = e.compiled.functions.len();
+        // The offset of each function in the object's `.text`.
+        let obj = object::File::parse(&*e.bytes).unwrap();
+        let offsets: Vec<u64> = e
+            .compiled
+            .functions
+            .iter()
+            .map(|l| obj.symbol_by_name(&l.symbol).unwrap().address())
+            .collect();
+        let linked = lld_link(&lld, target, &e.bytes, target.triple());
+        let file = object::File::parse(&*linked).unwrap();
+        let text = file.section_by_name(".text").expect(".text");
+        // The record, found by its magic in the read-only data of the library.
+        let (rec_addr, blob) = file
+            .sections()
+            .find_map(|s| {
+                let d = s.data().ok()?;
+                let at = d.windows(8).position(|w| w == b"COLIBRIO")?;
+                Some((s.address() + at as u64, d[at..].to_vec()))
+            })
+            .expect("the record is in the library");
+        let total = u64::from_le_bytes(blob[16..24].try_into().unwrap()) as usize;
+        let view = ObjectView::parse(&blob[..total]).expect("the record parses");
+        assert_eq!(view.fn_count(), n);
+        // Where the code slot of function `i` points, once the library is loaded at the address
+        // it was linked for.
+        let slot_target: Vec<u64> = if target.is_coff() {
+            // PE: the preferred address is in the slot (a base relocation moves it).
+            (0..n).map(|i| view.fn_at(i).unwrap().code).collect()
+        } else {
+            // ELF: a relative dynamic relocation whose addend is the address.
+            let relocs: Vec<(u64, i64)> = file
+                .dynamic_relocations()
+                .expect("dynamic relocations")
+                .map(|(off, r)| (off, r.addend()))
+                .collect();
+            (0..n)
+                .map(|i| {
+                    let at = rec_addr + view.code_slot_offset(i) as u64;
+                    let (_, a) = relocs
+                        .iter()
+                        .find(|(off, _)| *off == at)
+                        .unwrap_or_else(|| panic!("{target:?}: no relocation of slot {i}"));
+                    *a as u64
+                })
+                .collect()
+        };
+        for (i, off) in offsets.iter().enumerate() {
+            assert_eq!(
+                slot_target[i],
+                text.address() + off,
+                "{target:?}: the code slot of {}",
+                e.compiled.functions[i].name
+            );
+        }
+        if target.is_coff() {
+            let pdata = file.section_by_name(".pdata").expect(".pdata");
+            let xdata_base = file.relative_address_base();
+            let pd = pdata.data().unwrap();
+            assert_eq!(
+                pd.len(),
+                12 * n,
+                "{target:?}: a RUNTIME_FUNCTION per function"
+            );
+            let rva = |at: usize| u64::from(u32::from_le_bytes(pd[at..at + 4].try_into().unwrap()));
+            for i in 0..n {
+                let (begin, end, info) = (rva(12 * i), rva(12 * i + 4), rva(12 * i + 8));
+                assert_eq!(xdata_base + begin, text.address() + offsets[i]);
+                assert_eq!(end - begin, u64::from(e.compiled.code[i].size));
+                // The unwind info: version 1, and the prolog is inside the function.
+                let x = file
+                    .sections()
+                    .find(|s| {
+                        let a = xdata_base + info;
+                        (s.address()..s.address() + s.size()).contains(&a)
+                    })
+                    .expect("the unwind info is in the image");
+                let xd = &x.data().unwrap()[(xdata_base + info - x.address()) as usize..];
+                assert_eq!(xd[0] & 7, 1, "UNWIND_INFO version 1");
+                assert!(
+                    u64::from(xd[1]) < end - begin,
+                    "the prolog is in the function"
+                );
+            }
+            assert!(
+                (1..n).all(|i| rva(12 * i) >= rva(12 * (i - 1) + 4)),
+                "ascending and disjoint"
+            );
+            // The DLL exports nothing (no `.edata`) and imports nothing (no `.idata`).
+            assert!(file.section_by_name(".edata").is_none());
+            assert!(file.section_by_name(".idata").is_none());
+        } else {
+            let hdr = file
+                .section_by_name(".eh_frame_hdr")
+                .expect(".eh_frame_hdr");
+            let d = hdr.data().unwrap();
+            // version 1; eh_frame_ptr pcrel|sdata4, fde_count udata4, table datarel|sdata4.
+            assert_eq!(&d[..4], &[1, 0x1b, 0x03, 0x3b], "{target:?}");
+            let fdes = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
+            assert_eq!(
+                fdes, n,
+                "{target:?}: one FDE per function in the search table"
+            );
+            // The search table: each FDE's initial location, ascending, is a function's start.
+            let starts: BTreeSet<u64> = offsets.iter().map(|o| text.address() + o).collect();
+            for k in 0..fdes {
+                let at = 12 + 8 * k;
+                let rel = i32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+                let pc = hdr.address().wrapping_add_signed(i64::from(rel));
+                assert!(starts.contains(&pc), "{target:?}: FDE {k} at {pc:#x}");
+            }
+            assert_eq!(
+                file.dynamic_symbols().filter(|s| !s.is_undefined()).count(),
+                0,
+                "{target:?}: hidden exports"
+            );
+        }
+    }
+}
+
 // ---- Linux: emit, link, load, run ----
 
 #[cfg(all(
