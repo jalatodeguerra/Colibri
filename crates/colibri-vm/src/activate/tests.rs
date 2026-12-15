@@ -447,6 +447,44 @@ fn a_plan_that_names_a_module_value_the_program_lacks_is_refused() {
 }
 
 #[test]
+fn a_script_value_that_has_not_been_initialised_is_not_copied_into_the_table() {
+    // A plan names a script-level `let`; the machine loaded the program but never ran the
+    // module (or the load stopped before it): the global holds a placeholder, not the value, and
+    // the plan refuses it instead of copying whatever is there.
+    let src = "class P { n: int }\nlet SCALE = 0.25\nfn make() -> P { return P { n: 0 } }\n";
+    let (program, _) = crate::source::check_source(src).expect("checks");
+    let mut machine = Machine::new(Box::new(std::io::sink()), 1000);
+    machine.set_native(NativeMode::Off);
+    machine.load(&program);
+    let mut fiber = VmFiber::new();
+    let g = GlobalId(
+        program
+            .globals
+            .iter()
+            .position(|d| d.name == "SCALE")
+            .expect("SCALE") as u32,
+    );
+    let object = record(&Plan::from_program(&program, &[g]));
+    let make = program.fn_by_name("make").expect("make");
+    let root = machine.call(&mut fiber, make, Vec::new()).expect("make");
+    let e = activate_record(&mut machine, &mut fiber, &object, root, Default::default())
+        .expect_err("not initialised");
+    assert_eq!(e.path, "const.SCALE");
+    assert!(
+        matches!(&e.reason, Reason::Object(m) if m.contains("not initialised")),
+        "{e}"
+    );
+    // After the load the same record activates, with the value in the table.
+    machine.run_module(&mut fiber).expect("the module runs");
+    let root = machine.call(&mut fiber, make, Vec::new()).expect("make");
+    let act = activate_record(&mut machine, &mut fiber, &object, root, Default::default())
+        .expect("initialised");
+    assert_eq!(act.const_entries().len(), 1);
+    assert_eq!(f64::from_bits(act.const_entries()[0].payload), 0.25);
+    act.deactivate(&mut machine);
+}
+
+#[test]
 fn a_const_that_is_not_what_its_declared_type_promises_is_refused() {
     // The record says RATE is a `float`; the Vm's global holds an int (a doctored record or a
     // program that changed): refused with the path, nothing is live.

@@ -30,7 +30,7 @@ use super::gate::{GateError, Policy, Violation, check_object, check_object_with}
 use super::tests::{Harness, line_in};
 use super::{EntrySpec, Error, Exports, ObjectSpec, Options, Target, contract_layout, emit_object};
 
-const HASH: [u8; 32] = [0xA5; 32];
+pub(super) const HASH: [u8; 32] = [0xA5; 32];
 
 /// Emits `roots` as an object for every target and requires that the gate passes (it is part of
 /// `emit_object`), with the options the program was compiled with. Gives the number of objects.
@@ -64,7 +64,12 @@ pub(super) fn gate_every_target(
     Target::ALL.len()
 }
 
-fn emit(h: &Harness, target: Target, roots: &[&str], exports: Exports) -> super::Emitted {
+pub(super) fn emit(
+    h: &Harness,
+    target: Target,
+    roots: &[&str],
+    exports: Exports,
+) -> super::Emitted {
     let entries: Vec<EntrySpec> = roots
         .iter()
         .enumerate()
@@ -220,7 +225,7 @@ fn the_dsp_shapes_and_the_buffer_loops_have_objects_without_undefined_symbols_on
 
 // ---- the structure of each target's object ----
 
-fn blob_of<'a>(file: &object::File<'a>) -> Vec<u8> {
+pub(super) fn blob_of<'a>(file: &object::File<'a>) -> Vec<u8> {
     let sym = file
         .symbol_by_name(SYM_OBJECT)
         .expect("the record is a symbol of the object");
@@ -1957,6 +1962,87 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
                 }
             }
         }
+    }
+
+    /// The whole path of a plugin without the compiler (design 8.3 and 7.3): the linked
+    /// library's record is all the runner has; `activate_record` fills the const table from the
+    /// plan, and the library's code reads it, bit for bit as the interpreter does.
+    #[test]
+    fn a_linked_object_reads_the_const_table_that_activate_record_filled_from_its_record() {
+        use super::super::tests_const::{ROOTS, harness};
+        use crate::activate::{ActivateOptions, activate_record};
+        let mut h = harness();
+        let e = emit(&h, HOST, &ROOTS, Exports::Dynamic);
+        let dir = Dir::new();
+        let Some(so) = link(&e.bytes, &dir) else {
+            return;
+        };
+        let lib = Lib::open(&so);
+        let p = lib.sym(SYM_OBJECT).expect("colibri_object is exported");
+        // SAFETY: `p` is the record of the library, which stays loaded until the test ends.
+        let view = unsafe { ObjectView::from_ptr(p) }.expect("the record parses");
+        // SAFETY: the record is `total` bytes at `p` (the header's own length field, which
+        // `from_ptr` validated); the library stays loaded.
+        let blob = unsafe {
+            let total =
+                u64::from_le_bytes(std::slice::from_raw_parts(p.add(16), 8).try_into().unwrap());
+            std::slice::from_raw_parts(p, total as usize)
+        };
+        let id = h.fn_id("make");
+        let root = h
+            .machine
+            .call(&mut h.fiber, id, Vec::new())
+            .expect("make runs");
+        let mut act = activate_record(
+            &mut h.machine,
+            &mut h.fiber,
+            blob,
+            root,
+            ActivateOptions::default(),
+        )
+        .expect("the record is all the runner needs");
+        assert_eq!(act.const_entries().len(), h.compiled.consts.len());
+        h.consts = act.const_entries().as_ptr();
+        let code = |h: &Harness, n: &str| view.function(h.fn_id(n).0).unwrap().code as *const u8;
+        for (n, args) in [
+            ("folded_float", vec![]),
+            ("folded_int", vec![]),
+            ("folded_bool", vec![]),
+            ("folded_nan", vec![]),
+            ("folded_in_loop", vec![]),
+            ("table_int", vec![]),
+            ("table_float", vec![Arg::Float(8.0)]),
+            ("table_bool", vec![]),
+            ("list_sum", vec![]),
+            ("list_at", vec![Arg::Int(2)]),
+            ("list_at", vec![Arg::Int(3)]),
+            ("ids_at", vec![Arg::Int(3)]),
+            ("flag_at", vec![Arg::Int(1)]),
+            ("nested_at", vec![Arg::Int(1), Arg::Int(0)]),
+            ("nested_len", vec![]),
+            ("mixed", vec![Arg::Int(1)]),
+        ] {
+            let want = h.interpret(n, &args);
+            let (got, io) = h.run_compiled_at(n, &args, Some(code(&h, n)));
+            assert_eq!(got, want, "{n}: the linked object");
+            if let Outcome::Fault(f) = &got {
+                assert_eq!(io.fault.code, f.code);
+            }
+        }
+        // A write to the copy of a const list is refused in the linked code too.
+        let table = act.const_table()[4].clone();
+        let (got, _) = h.run_compiled_at(
+            "put",
+            &[Arg::Ref(table.clone()), Arg::Float(1.0)],
+            Some(code(&h, "put")),
+        );
+        assert!(
+            matches!(got, Outcome::Fault(ref f) if f.code == colibri_rt_abi::FAULT_FROZEN_WRITE),
+            "{got:?}"
+        );
+        drop(table);
+        h.consts = std::ptr::null();
+        act.deactivate(&mut h.machine);
     }
 
     #[test]

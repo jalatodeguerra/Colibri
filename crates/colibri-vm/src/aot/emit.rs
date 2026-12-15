@@ -298,7 +298,7 @@ pub fn emit_object(
             fn_id: e.root.0,
         })
         .collect();
-    let plan = Plan::from_program(prog, &[]).encode();
+    let plan = Plan::from_program(prog, &compiled.consts).encode();
     let (blob, slots) = build_blob(&BlobParts {
         layout_hash,
         layout: &layout_bytes,

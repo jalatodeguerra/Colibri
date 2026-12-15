@@ -69,16 +69,30 @@
 //! a function of the program ([`crate::activate::expectation`]) and the handle kinds come from
 //! [`crate::activate::handle_kind`], which [`sync_handle_kind`] and the kind analysis use too.
 //! `tests_activate` is its suite (it runs compiled code), and the embedding door is
-//! `colibri_runtime::Vm::activate` with the runtime's `aot` feature. The `const` table is filled
-//! by row 12's second part: until then `activate` takes the values to copy as an option.
+//! `colibri_runtime::Vm::activate` (and `activate_object`, from the record, for a runner that has
+//! no compiler), in every build.
+//!
+//! **Module values** (row 12, part 2; design 6.2 and 7.3). A `const` whose initialiser is a
+//! literal constant expression ([`fold`]: literals, `-`, `!`, `&&`, `||`, the arithmetic and
+//! comparison operators over `int`, `float` and `bool`, and other such `const`s, evaluated with
+//! the interpreter's own operations, so bit for bit what it computes) is a constant of the code.
+//! An expression the interpreter would fail on (overflow, division by zero) is not folded: it
+//! fails at load as in any program. Every other module value that compiled code reads is one
+//! readonly load from the const table (`io.consts`, `colibri_rt_abi::ConstEntry`, offsets from the layout
+//! contract): an immutable `let` of a number or `bool`, a `const` that is a number, a `bool`, a
+//! class object or a list of those. A `let mut` and a non-scalar `let` have no compiled form (the
+//! compiler refuses them with the reason), and the checker refuses a `const` of any other kind
+//! where `@realtime` code reads it. [`Compiled::consts`] is the table the object's plan lists, in
+//! ascending id order.
 //!
 //! Not yet (M2 and later): `Dyn` calls, `defer`, `for x in list` holds, `f32` and the narrow
-//! integer types (and `u64`) as values of their own, `const` folding and the const table, string
-//! values (the messages of a `panic` and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
+//! integer types (and `u64`) as values of their own, string values (the messages of a `panic`
+//! and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
 
 pub use crate::activate;
 pub mod contract;
 mod emit;
+mod fold;
 pub mod gate;
 mod host;
 mod kinds;
@@ -97,6 +111,9 @@ mod tests_budget;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_buf;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_const;
 #[cfg(test)]
 mod tests_num;
 #[cfg(test)]
@@ -120,12 +137,13 @@ use cranelift_codegen::settings::{Flags, ProbestackStrategy};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
 
-use colibri_check::hir::{FnId, HostFnId, Program};
+use colibri_check::hir::{FnId, GlobalId, HostFnId, Program};
 use colibri_rt_abi::{ShimTy, slot};
 use colibri_syntax::Span;
 
 pub use contract::{Contract, contract_layout};
 pub use emit::{Emitted, EntrySpec, Exports, ObjectSpec, Target, emit_object};
+pub use fold::{Folded, fold};
 pub use host::MATH_HOST_FNS;
 use kinds::FnInfo;
 pub use kinds::Refusal;
@@ -224,6 +242,13 @@ pub struct Compiled {
     /// `aux` of a `PANIC` or `ASSERT` fault is an index into it, and the object records it
     /// (`colibri_rt_abi::object`).
     pub literals: Vec<String>,
+    /// The module values that the call graph reads through the const table (`IoBlock.consts`), in
+    /// the order of its entries: every module value read that is not a literal `const`
+    /// ([`fold`]), by ascending id. The object records them in its activation plan, and
+    /// `activate` fills one [`ConstEntry`](colibri_rt_abi::ConstEntry) for each.
+    pub consts: Vec<GlobalId>,
+    /// The module values that were folded into the code, with their values.
+    pub folded: Vec<(GlobalId, Folded)>,
     /// The loops the idiom vectorizer took, as `(fn_id, line)` of the loop's guard (7.5).
     pub vectorized: Vec<(u32, u32)>,
     /// The size of each function's machine code and, when [`Options::capture_unwind`] asked, its
@@ -360,6 +385,15 @@ pub fn build_table(
         b.host(s.slot - slot::HOST, &s.name, &shim, &s.params, s.ret)?;
     }
     Ok(b.finish())
+}
+
+/// How compiled code reads a module value (see [`Compiled::consts`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ConstSite {
+    /// A literal `const`: a constant of the code.
+    Fold(Folded),
+    /// An entry of the const table.
+    Table(u32),
 }
 
 /// The symbol of function `id`: `colibri_f<id>_<name>` with every non-alphanumeric byte of the
@@ -577,6 +611,26 @@ pub fn compile_with<M: Module>(
         ans.insert(f, an);
     }
     refuse_recursion(&ans)?;
+    // The module values the call graph reads: a literal `const` is folded into the code, every
+    // other one is an entry of the const table, numbered by ascending id.
+    let read: BTreeSet<GlobalId> = ans
+        .values()
+        .flat_map(|a| a.globals.iter().copied())
+        .collect();
+    let mut sites: HashMap<GlobalId, ConstSite> = HashMap::new();
+    let (mut consts, mut folded) = (Vec::new(), Vec::new());
+    for g in read {
+        match fold(prog, g) {
+            Some(v) => {
+                sites.insert(g, ConstSite::Fold(v));
+                folded.push((g, v));
+            }
+            None => {
+                sites.insert(g, ConstSite::Table(consts.len() as u32));
+                consts.push(g);
+            }
+        }
+    }
     // The host functions called through a shim, numbered in the order of their ids.
     let shim_ids: BTreeSet<HostFnId> = ans.values().flat_map(|a| a.shims.iter().copied()).collect();
     let shim_index: HashMap<HostFnId, u32> = shim_ids
@@ -654,6 +708,7 @@ pub fn compile_with<M: Module>(
                 call_conv,
                 &shim_index,
                 &literal_index,
+                &sites,
             );
             let mut pi = 1;
             for (i, p) in an.params.iter().enumerate() {
@@ -721,6 +776,8 @@ pub fn compile_with<M: Module>(
         shims,
         stack,
         literals,
+        consts,
+        folded,
         vectorized,
         code,
     })

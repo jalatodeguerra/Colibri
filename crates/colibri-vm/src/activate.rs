@@ -1,5 +1,31 @@
 //! `activate`: the hand-over of a processor graph to compiled code (real-time design 8.3; plan
-//! row 12, part 1).
+//! row 12, parts 1 and 2).
+//!
+//! It is built in every configuration: the walk needs no compiler. A runner (a plugin's host
+//! without the `aot` feature) has no `Program`, and activates from **the object record** the
+//! build linked into the plugin ([`activate_record`]): the record carries an activation plan
+//! ([`Plan`]: the class names and field names, each field's [`Expect`] or the reason its declared
+//! type is refused, the implementation table, the const table) and the layout numbers the
+//! compiled code was built against, which the runner compares with its own binary's before
+//! anything is walked ([`check_layout`]: the `IoBlock` abi and size, then every number and the
+//! hash; a mismatch is [`Reason::Layout`]). [`activate`] is the same walk over the plan of a
+//! loaded program (embedders and tests); in a test build it encodes and decodes that plan and
+//! asserts the round trip, so the two paths cannot drift apart.
+//!
+//! **A field is refused by its declared type, up front.** The plan decides each field's promise
+//! from the declared type alone, so a class that declares a field of a refused type (a `Map`, a
+//! tuple, an `Option` of a non-class, a generic class, a `List[Map[..]]`) is refused by
+//! [`activate`] on the first object of that class the walk reaches, even if the field holds a
+//! value that would be fine today (an empty `List[Map[int, int]]` has no map in it). This is the
+//! rule of design 8.3 (the check is on what compiled code may *assume* about the field, which is
+//! its type), and it keeps the refusal independent of the data in the graph.
+//!
+//! **The const table.** Compiled code reads a module value that is not a folded literal through
+//! `IoBlock.consts` ([`ConstEntry`]: a kind and one 64-bit payload). [`Activation::const_entries`]
+//! is that table: the plan's consts in the order the compiler numbered them, a number by its bits
+//! and a list or class object as the address of the private frozen copy this walk made (the
+//! [`Activation`] owns the copy; the entry holds no reference). The embedder points
+//! `IoBlock.consts` at it for as long as the activation is live.
 //!
 //! The Vm builds the `Processor` object graph (`make`); compiled code then reads and writes it in
 //! place on the audio thread, without synchronisation, and trusts every tag, kind and borrow
@@ -1541,7 +1567,13 @@ fn activate_plan(
     // `deactivate` (no Colibri code runs between `quiesce` and the hand-over).
     let mut consts: Vec<(Value, Decl)> = Vec::with_capacity(plan.consts.len() + extra.len());
     for (i, c) in plan.consts.iter().enumerate() {
-        match machine.globals.get(c.global as usize) {
+        // A script-level `let` that has not run yet holds nothing a plan may copy (the load did
+        // not finish, or the machine is a worker's).
+        let pending = machine
+            .uninit
+            .get(c.global as usize)
+            .is_some_and(|u| u.is_some());
+        match machine.globals.get(c.global as usize).filter(|_| !pending) {
             Some(v) => consts.push((
                 v.dup(),
                 Decl {
@@ -1556,10 +1588,18 @@ fn activate_plan(
                 }
                 return Err(ActivateError {
                     path: format!("const.{}", plan.consts[i].name),
-                    reason: Reason::Object(format!(
-                        "the plan names module value #{}, which the program does not have",
-                        c.global
-                    )),
+                    reason: Reason::Object(if pending {
+                        format!(
+                            "module value `{}` is not initialised: the module has not finished \
+                             loading",
+                            plan.consts[i].name
+                        )
+                    } else {
+                        format!(
+                            "the plan names module value #{}, which the program does not have",
+                            c.global
+                        )
+                    }),
                 });
             }
         }

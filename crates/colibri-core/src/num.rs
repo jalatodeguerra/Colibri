@@ -107,9 +107,11 @@ pub(crate) fn int_bit(op: BitOp, ty: IntTy, a: i128, b: i128) -> Result<i128, Tr
     })
 }
 
-/// `a op b` on `f64`s (IEEE).
+/// `a op b` on `f64`s (IEEE). (Public so that the ahead-of-time compiler folds a constant
+/// expression with the interpreter's own operation.)
+#[doc(hidden)]
 #[inline]
-pub(crate) fn float_arith(op: ArithOp, a: f64, b: f64) -> f64 {
+pub fn float_arith(op: ArithOp, a: f64, b: f64) -> f64 {
     match op {
         ArithOp::Add => a + b,
         ArithOp::Sub => a - b,

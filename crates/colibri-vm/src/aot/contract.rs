@@ -67,6 +67,13 @@ pub struct Contract {
     pub io_fault_fn_id: i32,
     pub io_fault_line: i32,
     pub io_fault_aux: i32,
+    /// `io.consts`: the word of the block that points at the first [`colibri_rt_abi::ConstEntry`]
+    /// (colibri_rt_abi::ConstEntry) of the const table.
+    pub io_consts: i32,
+    /// `io.const.size`: the size of one entry of the const table.
+    pub const_size: i32,
+    /// `io.const.payload`: where the value's bits (or the object's address) are in an entry.
+    pub const_payload: i32,
     /// `io.rt`: the word of the block that points at the [`RtTable`](colibri_rt_abi::RtTable).
     pub io_rt: i32,
     /// `io.rt.fns`: the word of the table that points at its entries.
@@ -238,6 +245,9 @@ impl Contract {
             io_fault_fn_id: off("io.fault.fn_id")?,
             io_fault_line: off("io.fault.line")?,
             io_fault_aux: off("io.fault.aux")?,
+            io_consts: off("io.consts")?,
+            const_size: off("io.const.size")?,
+            const_payload: off("io.const.payload")?,
             io_rt: off("io.rt")?,
             rt_fns: off("io.rt.fns")?,
             slots,
