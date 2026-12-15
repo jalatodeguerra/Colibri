@@ -25,6 +25,7 @@ extern crate alloc;
 #[cfg(feature = "rt")]
 extern crate std;
 
+pub mod object;
 #[cfg(feature = "rt")]
 pub mod rt;
 

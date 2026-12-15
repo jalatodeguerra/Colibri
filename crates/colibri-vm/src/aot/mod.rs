@@ -36,7 +36,9 @@
 //! types as values of their own (M2), `const` folding and the
 //! const table, the object itself with its entry table, line tables and layout record (11).
 
+mod emit;
 pub mod contract;
+pub mod gate;
 mod host;
 mod kinds;
 mod lower;
@@ -45,6 +47,9 @@ mod lower;
 mod tests;
 #[cfg(test)]
 mod tests_bench;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_obj;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_buf;
@@ -68,6 +73,7 @@ use colibri_rt_abi::{ShimTy, slot};
 use colibri_syntax::Span;
 
 pub use contract::{Contract, contract_layout};
+pub use emit::{Emitted, EntrySpec, Exports, ObjectSpec, Target, emit_object};
 pub use host::MATH_HOST_FNS;
 use kinds::FnInfo;
 pub use kinds::Refusal;
@@ -85,6 +91,9 @@ pub enum Error {
     /// The bytecode compiler or Cranelift failed, or the module is not set up for the compiler
     /// (see [`REQUIRED_FLAGS`]), or a function would reference a symbol of the object's own.
     Backend(String),
+    /// The object breaks the zero-undefined-symbol gate (7.4.5): the compiler emitted something
+    /// the contract does not allow, which is a defect of the compiler, not of the program.
+    Gate(gate::GateError),
     /// The static stack bound of an entry is over the limit (design 7.4.8).
     Stack {
         function: String,
@@ -99,6 +108,7 @@ impl fmt::Display for Error {
             Error::Refused(r) => write!(f, "not compilable: {r}"),
             Error::Layout(m) => write!(f, "layout contract: {m}"),
             Error::Backend(m) => write!(f, "backend: {m}"),
+            Error::Gate(g) => write!(f, "{g}"),
             Error::Stack {
                 function,
                 bound,
@@ -145,6 +155,21 @@ pub struct Compiled {
     pub stack: StackReport,
     /// The loops the idiom vectorizer took, as `(fn_id, line)` of the loop's guard (7.5).
     pub vectorized: Vec<(u32, u32)>,
+    /// The size of each function's machine code and, when [`Options::capture_unwind`] asked, its
+    /// Windows x64 unwind info (the object emitter writes `.pdata` and `.xdata` from it), in
+    /// `FnId` order.
+    pub code: Vec<CodeInfo>,
+}
+
+/// The size and the unwind info of one compiled function.
+#[derive(Debug)]
+pub struct CodeInfo {
+    pub fn_id: FnId,
+    /// The bytes of machine code.
+    pub size: u32,
+    /// `Some` for the Windows x64 unwind info of the function, only when asked
+    /// ([`Options::capture_unwind`]) and the target has that kind of info.
+    pub windows_unwind: Option<cranelift_codegen::isa::unwind::UnwindInfo>,
 }
 
 /// A host function that compiled code calls through the table.
@@ -215,6 +240,13 @@ pub struct Options {
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have
     /// the scalar loop to compare with.
     pub vectorize: bool,
+    /// The linkage of the compiled functions: `Export` (the default, what an in-process module
+    /// looks them up by) or `Local` (an object, which exports its tables only: [`emit_object`]
+    /// sets it).
+    pub function_linkage: Linkage,
+    /// Whether [`Compiled::code`] holds the Windows x64 unwind info of each function (set by
+    /// [`emit_object`] for a COFF target).
+    pub capture_unwind: bool,
     /// Tests only: the address of a `u64` that every step of a vector loop adds one to, to show
     /// that the vector loop runs (and how often).
     #[cfg(test)]
@@ -227,6 +259,8 @@ impl Default for Options {
             stack_limit: STACK_LIMIT,
             runtime_stack: RUNTIME_STACK,
             vectorize: true,
+            function_linkage: Linkage::Export,
+            capture_unwind: false,
             #[cfg(test)]
             vector_probe: None,
         }
@@ -483,7 +517,7 @@ pub fn compile_with<M: Module>(
         let sig = signature(module, an);
         let symbol = symbol_of(*f, &an.name);
         let id = module
-            .declare_function(&symbol, Linkage::Export, &sig)
+            .declare_function(&symbol, options.function_linkage, &sig)
             .map_err(|e| Error::Backend(e.to_string()))?;
         ids.insert(*f, id);
         functions.push(Lowered {
@@ -502,6 +536,7 @@ pub fn compile_with<M: Module>(
     let mut fault_lines = Vec::new();
     let mut vectorized = Vec::new();
     let mut frames: BTreeMap<FnId, u64> = BTreeMap::new();
+    let mut code: Vec<CodeInfo> = Vec::new();
     for (f, an) in &ans {
         cctx.clear();
         cctx.func.signature = signature(module, an);
@@ -557,6 +592,28 @@ pub fn compile_with<M: Module>(
         // From the bottom of the frame to the frame pointer, and the saved frame pointer and the
         // return address above it.
         frames.insert(*f, u64::from(layout.frame_to_fp_offset) + 16);
+        let compiled_code = cctx
+            .compiled_code()
+            .ok_or_else(|| Error::Backend(format!("{}: no compiled code", an.name)))?;
+        let size = compiled_code.code_info().total_size;
+        let windows_unwind = if options.capture_unwind {
+            match compiled_code
+                .create_unwind_info(module.isa())
+                .map_err(|e| Error::Backend(format!("{}: unwind info: {e}", an.name)))?
+            {
+                Some(info @ cranelift_codegen::isa::unwind::UnwindInfo::WindowsX64(_)) => {
+                    Some(info)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        code.push(CodeInfo {
+            fn_id: *f,
+            size,
+            windows_unwind,
+        });
         module.clear_context(&mut cctx);
     }
     fault_lines.sort_unstable();
@@ -577,5 +634,6 @@ pub fn compile_with<M: Module>(
         shims,
         stack,
         vectorized,
+        code,
     })
 }
