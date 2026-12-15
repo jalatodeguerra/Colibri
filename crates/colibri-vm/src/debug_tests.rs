@@ -1003,3 +1003,30 @@ fn main() {}
     assert!(list(false).contains("take #"), "{}", list(false));
     assert!(!list(true).contains("take #"), "{}", list(true));
 }
+
+/// A debugger can stop inside a method and show the module's values, so a `mut self` call on a
+/// global keeps the value in its slot (a copy goes into the call) in a program compiled for one.
+#[test]
+fn a_debug_build_does_not_take_a_global_out_of_its_slot() {
+    use crate::compile::{CompileEnv, compile_body};
+    let src = "struct P { x: int }
+impl P { fn bump(mut self) { self.x += 1 } }
+let mut g = P { x: 0 }
+fn run() { g.bump() }
+fn main() { run() }
+";
+    let (program, _) = check_source(src).expect("the program checks");
+    let f = program.fn_by_name("run").expect("run");
+    let list = |debug: bool| {
+        let mut env = CompileEnv::for_program(&program);
+        if debug {
+            env.debug = Some(Rc::new(crate::debug::DebugShared::default()));
+        }
+        compile_body(&program.fns[f.0 as usize].body, Some(f), &env)
+            .expect("compiles")
+            .disassemble()
+    };
+    assert!(list(false).contains("PlaceTake"), "{}", list(false));
+    assert!(!list(true).contains("PlaceTake"), "{}", list(true));
+    assert!(list(true).contains("PlaceGet"), "{}", list(true));
+}

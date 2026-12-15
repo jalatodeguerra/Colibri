@@ -1137,6 +1137,8 @@ pub enum Builtin {
     SetIsDisjoint,
     /// `Set[T]()`
     SetNew,
+    /// `List[T](capacity: n)`: an empty list with room for `n` elements. The one argument is `n`.
+    ListWithCapacity,
     /// `StrBuilder()`
     StrBuilderNew,
     StrBuilderPush,

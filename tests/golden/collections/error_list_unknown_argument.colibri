@@ -1,0 +1,4 @@
+fn main() {
+    let xs = List[int](size: 4) // error: `List[..]()` builds an empty list and takes no arguments, or `capacity`
+    print(xs.len())
+}

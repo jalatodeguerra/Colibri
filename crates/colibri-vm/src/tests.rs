@@ -1441,3 +1441,41 @@ fn a_suspended_coroutine_with_a_frame_that_cannot_be_run_unwinds_through_its_cal
         err.message
     );
 }
+
+const GLOBAL_BUMP: &str = "struct P { x: int }
+impl P { fn bump(mut self) { {BODY} } }
+let mut g = P { x: 1 }
+fn run() -> int {
+    g.bump()
+    return g.x
+}
+fn main() {}
+";
+
+/// `run` takes `g` out of its slot for `bump` because the `bump` it was compiled against cannot
+/// look at `g`. A frame that keeps `run`'s chunk across a patch must not take it for a new `bump`
+/// that can: the decision is made for the bodies of one load.
+#[test]
+fn a_chunk_kept_across_a_patch_does_not_take_a_global_for_a_new_callee() {
+    let (mut m, program, _out) = load(&GLOBAL_BUMP.replace("{BODY}", "self.x += 1"));
+    let mut fiber = VmFiber::new();
+    m.run_module_inits(&mut fiber).expect("inits");
+    let run = fn_id(&program, "run");
+    let r = m.call(&mut fiber, run, vec![]).expect("runs");
+    assert!(matches!(r, Value::Int(2)), "{r:?}");
+    let old = m.chunk_of(run).expect("exists").expect("compiles");
+    assert!(
+        old.disassemble().contains("PlaceTake"),
+        "{}",
+        old.disassemble()
+    );
+
+    let (patched, _) =
+        check_source(&GLOBAL_BUMP.replace("{BODY}", "self.x += g.x * 10")).expect("checks");
+    m.patch(&patched).expect("same declarations");
+    let fresh = m.chunk_of(run).expect("exists").expect("compiles");
+    assert!(!fresh.disassemble().contains("PlaceTake"));
+    // The old chunk, as a frame that was running across the patch would go on with it.
+    let again = m.enter(&mut fiber, Rc::clone(&old), vec![]).0;
+    assert!(matches!(again, Ok(Value::Int(22))), "{again:?}");
+}

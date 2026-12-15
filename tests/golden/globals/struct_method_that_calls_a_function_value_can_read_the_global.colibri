@@ -1,0 +1,26 @@
+struct P { x: int, y: int }
+impl P {
+    fn bump_then(mut self, f: fn() -> int) -> int {
+        self.x += 1
+        return f()
+    }
+    fn bump_with_a_closure(mut self) -> int {
+        self.x += 1
+        let read = fn() => p.x
+        return read()
+    }
+}
+
+let mut p = P { x: 1, y: 0 }
+
+fn read_x() -> int => p.x
+
+fn main() {
+    print("{p.bump_then(read_x)} {p.x}")
+    print("{p.bump_with_a_closure()} {p.x}")
+    print("{p.bump_then(fn() => p.y + 40)} {p.x}")
+}
+
+// expect: 1 2
+// expect: 2 3
+// expect: 40 4

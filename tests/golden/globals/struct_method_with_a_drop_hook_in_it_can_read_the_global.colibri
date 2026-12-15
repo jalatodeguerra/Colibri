@@ -1,0 +1,26 @@
+struct P { x: int, y: int }
+class Probe { tag: str }
+impl Drop for Probe {
+    fn drop(self) {
+        print("hook {self.tag}: global {p.x}")
+    }
+}
+impl P {
+    fn bump_with_a_probe(mut self) {
+        let _probe = Probe { tag: "a" }
+        self.x += 1
+        print("end of the body, self {self.x}")
+    }
+}
+
+let mut p = P { x: 1, y: 0 }
+
+fn main() {
+    p.bump_with_a_probe()
+    print("after: {p.x}")
+}
+
+// The probe is released at the end of the body, before the receiver is written back.
+// expect: end of the body, self 2
+// expect: hook a: global 1
+// expect: after: 2

@@ -1,0 +1,7 @@
+fn main() {
+    let n = 9_000_000_000_000
+    let xs = List[int](capacity: n)
+    print(xs.len())
+}
+
+// panic: a list capacity of 9000000000000 is too large (the most is 44739242)

@@ -507,15 +507,35 @@ impl FnCtx<'_, '_> {
             return self.error_expr(span);
         };
         let ty = self.ck.resolve_type(&texpr);
+        if name == "List"
+            && let [a] = args
+            && a.name.as_ref().is_some_and(|n| n.name == "capacity")
+            && matches!(ty, Ty::List(_))
+        {
+            let cap = self.check_expr(&a.value, Some(&Ty::INT));
+            let reason = Some((
+                a.value.span,
+                "the capacity is a number of elements".to_string(),
+            ));
+            if !self.expect(&cap, &Ty::INT, reason) {
+                return self.error_expr(span);
+            }
+            return self.builtin_call(Builtin::ListWithCapacity, vec![cap], ty, span);
+        }
         if !args.is_empty() {
             self.check_args_loosely(args);
             self.ck.report(
                 Diagnostic::error(
-                    format!("`{name}[..]()` builds an empty collection and takes no arguments"),
+                    if name == "List" {
+                        "`List[..]()` builds an empty list and takes no arguments, or `capacity`"
+                            .to_string()
+                    } else {
+                        format!("`{name}[..]()` builds an empty collection and takes no arguments")
+                    },
                     span,
                 )
                 .with_hint(if name == "List" {
-                    "to start from values, write a list literal: `[1, 2, 3]`"
+                    "to start from values, write a list literal: `[1, 2, 3]`; to reserve room, write `List[int](capacity: 8)`"
                 } else if name == "Set" {
                     "to start from values, write `Set([1, 2, 3])`"
                 } else {

@@ -106,6 +106,12 @@ fn grow(n: int) -> int {
     return xs.len()
 }
 
+fn reserve(n: int) -> int {
+    let xs = List[int](capacity: n)
+    xs.push(1)
+    return xs.len()
+}
+
 fn double(times: int) -> int {
     let mut s = "xxxxxxxx"
     let mut i = 0
@@ -943,4 +949,37 @@ fn a_memory_limit_hit_in_a_compiled_callee_reports_the_whole_chain() {
     for name in ["leaf_grow", "mid_grow", "top_grow"] {
         assert!(on.2.contains(&format!("at {name} ")), "{name}: {}", on.2);
     }
+}
+
+#[test]
+fn a_reserved_capacity_is_charged_before_the_block_is_asked_for() {
+    let (mut vm, _) = vm(Some(8 * MIB));
+    // 10 million values are 240 MB: past the limit, and under the most a list may reserve.
+    let (res, biggest) = biggest_during(|| call(&mut vm, "reserve", 10_000_000));
+    let err = res.unwrap_err();
+    let (limit, top, _) = exceeded(&err);
+    assert_eq!(limit, 8 * MIB);
+    assert_eq!(top, "reserve");
+    assert!(
+        biggest < MIB as usize,
+        "it allocated {biggest} bytes before failing"
+    );
+    // The `Vm` is reusable, and a capacity that fits works.
+    assert_eq!(call(&mut vm, "reserve", 1000).unwrap(), 1);
+}
+
+#[test]
+fn a_capacity_the_allocator_refuses_is_a_panic_not_an_abort() {
+    // No limit is set, so the charge passes; the test allocator refuses a block past
+    // `PROCESS_CAP` (768 MiB), as a machine that is out of memory does. 40 million values are
+    // 960 MB and under the most a list may reserve.
+    let (mut vm, _) = vm(None);
+    match call(&mut vm, "reserve", 40_000_000) {
+        Err(colibri::Error::Panic { message, .. }) => assert_eq!(
+            message,
+            "not enough memory for a list with a capacity of 40000000"
+        ),
+        other => panic!("expected a panic, got {other:?}"),
+    }
+    assert_eq!(call(&mut vm, "reserve", 1000).unwrap(), 1);
 }

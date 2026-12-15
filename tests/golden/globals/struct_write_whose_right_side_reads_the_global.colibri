@@ -1,0 +1,21 @@
+struct P { x: int, y: int }
+impl P {
+    fn add(mut self, n: int) { self.x += n }
+}
+
+let mut p = P { x: 1, y: 2 }
+
+fn x_plus_y() -> int => p.x + p.y
+
+fn main() {
+    p.x = x_plus_y()
+    print("{p.x} {p.y}")
+    p.y += x_plus_y()
+    print("{p.x} {p.y}")
+    p.add(x_plus_y())
+    print("{p.x} {p.y}")
+}
+
+// expect: 3 2
+// expect: 3 7
+// expect: 13 7

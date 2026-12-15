@@ -1,0 +1,7 @@
+fn main() {
+    let n = -3
+    let xs = List[int](capacity: n)
+    print(xs.len())
+}
+
+// panic: a list needs a capacity that is not negative, found -3

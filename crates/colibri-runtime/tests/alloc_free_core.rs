@@ -501,3 +501,85 @@ fn a_successful_float_to_int_conversion_allocates_nothing() {
         );
     }
 }
+
+const CAPACITY: &str = r#"
+fn with_capacity(n: int) -> int {
+    let xs = List[int](capacity: n)
+    for i in 0..n { xs.push(i) }
+    return xs.len()
+}
+
+fn grown(n: int) -> int {
+    let xs: List[int] = []
+    for i in 0..n { xs.push(i) }
+    return xs.len()
+}
+
+fn reserved_then_one_more(n: int) -> int {
+    let xs = List[int](capacity: n)
+    for i in 0..n { xs.push(i) }
+    xs.push(n)
+    return xs.len()
+}
+
+let fixed: List[float] = List[float](capacity: 256)
+
+fn refill(n: int) -> int {
+    for i in 0..n { fixed.push(float(i)) }
+    let mut total = 0
+    while fixed.len() > 0 { total += int(fixed.remove(fixed.len() - 1)) }
+    return total
+}
+"#;
+
+#[test]
+fn pushes_within_a_reserved_capacity_allocate_nothing() {
+    for mode in MODES {
+        let mut vm = vm_with(CAPACITY, mode);
+        // The list, its block and the argument vector of the constructor call, whatever the number
+        // of pushes: three allocations and three frees.
+        for n in [1, 10, 100, 1000] {
+            let f = vm.get_fn::<(i64,), i64>("with_capacity").unwrap();
+            for _ in 0..WARM {
+                f.call(&mut vm, (n,)).unwrap();
+            }
+            let mut r = 0;
+            let counted = count(|| r = f.call(&mut vm, (n,)).unwrap());
+            assert_eq!(r, n);
+            assert_eq!(counted, (3, 3), "{mode:?}: {n} pushes into a reserved list");
+        }
+        // The control: the same pushes into a list that has to grow allocate more as n grows.
+        let f = vm.get_fn::<(i64,), i64>("grown").unwrap();
+        f.call(&mut vm, (1000,)).unwrap();
+        let counted = count(|| {
+            f.call(&mut vm, (1000,)).unwrap();
+        });
+        assert!(counted.0 > 4, "{mode:?}: a growing list made {counted:?}");
+    }
+}
+
+#[test]
+fn a_push_past_the_capacity_grows_the_list_as_before() {
+    for mode in MODES {
+        let mut vm = vm_with(CAPACITY, mode);
+        let f = vm.get_fn::<(i64,), i64>("reserved_then_one_more").unwrap();
+        f.call(&mut vm, (100,)).unwrap();
+        let mut r = 0;
+        let counted = count(|| r = f.call(&mut vm, (100,)).unwrap());
+        assert_eq!(r, 101);
+        assert_eq!(
+            counted.0, 4,
+            "{mode:?}: the three of a reserved list, and the one growth"
+        );
+    }
+}
+
+#[test]
+fn a_reserved_list_that_is_reused_allocates_nothing() {
+    for mode in MODES {
+        let mut vm = vm_with(CAPACITY, mode);
+        let (r, n) = steady(&mut vm, "refill");
+        assert_eq!(r, (0..N).sum::<i64>());
+        assert_eq!(n, (0, 0), "{mode:?}: {N} pushes and removes");
+    }
+}
