@@ -544,17 +544,22 @@ adds:
   function allocates and frees nothing``. The counter is armed around the call and not around the
   test: the test builds its buffers and checks its results with whatever it needs, and only what
   the function does itself is counted. Calls the function makes to other functions are inside the
-  window; a call from one `@realtime` function to another is not counted twice. A call that panics
-  fails the test with its own panic, not an audit message. The checker already refuses every form
-  that allocates in a `@realtime` function, so this finds what it cannot see: a host function
-  declared `@realtime` that allocates, or the interpreter itself.
+  window; a call from one `@realtime` function to another is not counted twice. The calls the
+  runtime makes for the test are audited the same way: `==` that runs a `@realtime` `eq`, an
+  operator of a type parameter, a callback a host function calls, `go f(x)`. A call that panics
+  fails the test with its own panic, not an audit message (and so does a test that runs out of its
+  `--budget` inside a call). The checker already refuses every form that allocates in a
+  `@realtime` function, so this finds what it cannot see: a host function declared `@realtime`
+  that allocates, or the interpreter itself.
 - **The compiled code, side by side.** A `colibri` built with the `aot` feature (the one
   [`build-rt`](tools.md#building-real-time-code-build-rt) needs) also compiles each `@realtime`
   function the tests call, in the process, with the options `build-rt` uses, and runs every call
   twice: interpreted, and compiled on a copy of the arguments, with the budget the entry records
   (a call that uses it up is a `BUDGET` fault). The two must agree on the result, on every buffer
-  argument afterwards and on a fault (the function, the line and the kind of fault). A difference
-  fails the test and says what differs. A function the compiler refuses fails the test with the
+  argument afterwards and on a fault (the function, the line, the kind of fault and its detail,
+  such as the message of a `panic`). A difference fails the test and says what differs, in place
+  of the call's own panic if it had one. A buffer given twice (`gain(b, b, 2.0)`) is one buffer in
+  both runs. A function the compiler refuses fails the test with the
   message `build-rt` prints (`not compilable: NAME: line N: pc P (op): reason`).
 - **What cannot be compared is said, not failed.** Only `int`, `float`, `bool` and `Buffer`
   arguments can be copied for the second run, so a call with an object, a list or a handle, a
@@ -566,7 +571,7 @@ adds:
   is unavailable (and one line for each function that says it was audited for allocations only).
 
 The counting is for the thread that runs the test: work a test hands to another thread is not
-counted. `--realtime` runs the interpreter (there is no native tier in this mode), and cannot be
+counted, and the calls a thread task (`task.run`) makes are not audited. `--realtime` runs the interpreter (there is no native tier in this mode), and cannot be
 combined with `--leaks`, `--profile` or `--profile-rc`.
 
 ## Time in tests
