@@ -100,9 +100,9 @@ impl<T: Sample> BufferSlot<T> {
     ///
     /// # Errors
     ///
-    /// [`SlotError::Full`] when the audio side gave back buffers that were not
-    /// [collected](BufferSlot::collect) (call that first), [`SlotError::Busy`] when another
-    /// thread is on the main side at this moment. Nothing is copied then. [`SlotError::TooLarge`]
+    /// [`SlotError::Busy`] when another thread is on the main side at this moment. Buffers the
+    /// audio side gave back are [collected](BufferSlot::collect) first when the queue that holds
+    /// them is full, so [`SlotError::Full`] does not happen in practice. Nothing is copied then. [`SlotError::TooLarge`]
     /// for more than a gigabyte of elements (the limit of a buffer).
     pub fn publish(&self, data: &[T]) -> Result<bool, SlotError> {
         let n = std::mem::size_of_val(data);

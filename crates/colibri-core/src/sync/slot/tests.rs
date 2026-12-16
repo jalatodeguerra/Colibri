@@ -109,12 +109,10 @@ fn publishing_twice_before_a_latch_frees_the_first_on_the_spot() {
     assert_eq!(s.returned(), 0);
 }
 
-#[test]
-fn a_full_return_queue_holds_back_the_publish_and_the_latch_loses_nothing() {
-    let s = slot();
+/// Fills the return queue: 1 + RETURN_CAP buffers go through the audio side, RETURN_CAP are given
+/// back and none is collected. The weak handles of all of them, in order.
+fn fill_the_return_queue(s: &SlotBuf) -> Vec<Weak<Published>> {
     let mut weaks = Vec::new();
-    // 1 + RETURN_CAP buffers go through the audio side: RETURN_CAP are given back, none is
-    // collected, so the queue is full.
     for v in 0..=RETURN_CAP as i64 {
         let (p, w) = ints(1, v);
         weaks.push(w);
@@ -122,19 +120,36 @@ fn a_full_return_queue_holds_back_the_publish_and_the_latch_loses_nothing() {
         assert_eq!(s.latch(), Ok(true));
     }
     assert_eq!(s.returned(), RETURN_CAP);
-    // `publish` says to collect first, and the buffer is not taken.
+    weaks
+}
+
+#[test]
+fn a_publish_with_a_full_return_queue_collects_it_first() {
+    let s = slot();
+    let weaks = fill_the_return_queue(&s);
     let (p, w) = ints(1, 99);
-    assert!(matches!(s.begin_publish(), Err(SlotError::Full)));
-    assert_eq!(s.publish(p), Err(SlotError::Full));
+    assert_eq!(s.publish(p), Ok(false), "the publish goes through");
+    assert_eq!(s.returned(), 0, "the given-back buffers were collected");
+    for w in &weaks[..RETURN_CAP] {
+        assert!(w.upgrade().is_none(), "a collected buffer is freed");
+    }
     assert!(
-        w.upgrade().is_none(),
-        "a refused buffer is dropped by the caller"
+        weaks[RETURN_CAP].upgrade().is_some(),
+        "the current buffer stays"
     );
-    // A buffer that got in before the queue filled up is not lost by a latch: it stays pending.
-    weaks.pop();
+    assert!(w.upgrade().is_some(), "the new buffer is pending");
+    assert_eq!(s.latch(), Ok(true));
+    assert_eq!(current(&s), vec![99]);
+    assert_eq!(s.collect(), Ok(1));
+    assert!(weaks[RETURN_CAP].upgrade().is_none());
+}
+
+#[test]
+fn a_latch_with_no_room_leaves_the_pending_buffer_and_loses_nothing() {
+    let s = slot();
+    let weaks = fill_the_return_queue(&s);
+    // Force a pending buffer past the room check, as a publish that raced a latch could have.
     let (q, wq) = ints(1, 50);
-    s.begin_publish().err(); // the queue is full: the guard refuses, and the flag is released
-    // Force a pending buffer past the check, as a publish that raced a latch could have.
     assert_eq!(s.publish_past_the_room_check(q), Ok(false));
     assert_eq!(
         s.latch(),
@@ -149,7 +164,11 @@ fn a_full_return_queue_holds_back_the_publish_and_the_latch_loses_nothing() {
     assert_eq!(s.latch(), Ok(true));
     assert_eq!(current(&s), vec![50]);
     // Everything but the current buffer is free.
-    for w in &weaks[..RETURN_CAP] {
+    for w in &weaks {
+        assert!(w.upgrade().is_none() || Weak::ptr_eq(w, &weaks[RETURN_CAP]));
+    }
+    assert_eq!(s.collect(), Ok(1));
+    for w in &weaks {
         assert!(w.upgrade().is_none());
     }
 }
@@ -299,19 +318,15 @@ fn two_threads_hand_buffers_over_whole_and_leak_none() {
         while v <= rounds {
             deadline.check("the main side");
             let (p, w) = ints(8, v);
+            // No `collect()` here: a publish that finds the return queue full collects it,
+            // which this test runs against a latching audio side.
             match s.begin_publish() {
                 Ok(turn) => {
                     turn.send(p);
                     weaks.lock().unwrap().push(w);
                     v += 1;
                 }
-                Err(SlotError::Full) => {
-                    s.collect().unwrap();
-                }
                 Err(e) => panic!("{e}"),
-            }
-            if v % 3 == 0 {
-                s.collect().unwrap();
             }
         }
         let swaps = audio.join().unwrap();
@@ -452,17 +467,16 @@ fn a_frozen_buffer_a_view_and_a_wrong_element_are_refused_and_stay_as_they_were(
     view.freeze();
     assert!(h.slot_publish(&view).is_err());
     assert_eq!(view.len(), 1);
-    // A full queue refuses before it takes anything.
+    // A full queue is collected by the publish, which then takes the buffer.
     for _ in 0..=RETURN_CAP {
         h.slot_publish(&BufObj::zeroed(ElemKind::F64, 1).unwrap())
             .unwrap();
         h.slot_latch().unwrap();
     }
     let keep = BufObj::zeroed(ElemKind::F64, 4).unwrap();
-    assert_eq!(h.slot_publish(&keep), Err(SyncError::Slot(SlotError::Full)));
-    assert_eq!(keep.len(), 4, "a refused publish took the buffer");
-    assert_eq!(h.slot_collect(), Ok(RETURN_CAP));
-    h.slot_publish(&keep).unwrap();
+    assert_eq!(h.slot_publish(&keep), Ok(()));
+    assert_eq!(keep.len(), 0, "a publish takes the buffer");
+    assert_eq!(h.slot_collect(), Ok(0), "the publish collected the queue");
 }
 
 #[test]

@@ -1,0 +1,19 @@
+// The audio side gave back four buffers that were not collected: the next publish frees them
+// itself (it runs on the main side) and goes through.
+fn main() {
+    let slot = BufferSlot[int]()
+    for i in 0..6 {
+        let b = Buffer[int](1)
+        b[0] = i
+        slot.publish(b)
+        slot.latch()
+    }
+    print(slot.current()[0])
+    // The sixth publish collected the four, so one is waiting now (the fifth buffer).
+    print(slot.collect())
+    print(slot.collect())
+}
+
+// expect: 5
+// expect: 1
+// expect: 0

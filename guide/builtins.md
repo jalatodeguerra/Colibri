@@ -1065,7 +1065,7 @@ false
 | Form | Side | |
 | --- | --- | --- |
 | `BufferSlot[T]()` | | a new slot with nothing published; `current()` is empty until the first latch |
-| `s.publish(b)` | main | hand `b` over; `b` is empty afterwards. A panic if `b` was published already or is frozen (a `const`), or if the slot has [four buffers](embedding.md#hand-a-buffer-to-a-plug-in) that were given back and not collected (call `collect()` first) |
+| `s.publish(b)` | main | hand `b` over; `b` is empty afterwards. A panic if `b` was published already or is frozen (a `const`). When the slot holds [four buffers](embedding.md#hand-a-buffer-to-a-plug-in) that were given back and not collected, `publish` collects them first |
 | `s.collect()` | main | free the buffers the audio side gave back; how many |
 | `s.latch()` | audio (the host's) | take the newest published buffer, if there is one, and say whether there was |
 | `s.current()` | audio | the latched buffer as a `Slice[T]` (empty before the first latch) |

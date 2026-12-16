@@ -125,11 +125,8 @@ fn a_latch_without_room_and_a_racing_publish_lose_nothing() {
         let main = {
             let s = Arc::clone(&s);
             thread::spawn(move || {
-                // The queue is full: a courteous publish refuses, so push the buffer past the
-                // check as a publish that raced the latch's fill-up could have, then collect.
-                let turn = s.begin_publish();
-                assert!(matches!(turn, Err(SlotError::Full)));
-                drop(turn);
+                // The queue is full: push the buffer past the room check (a publish would collect
+                // first) as a publish that raced the latch's fill-up could have, then collect.
                 let raw = Arc::into_raw(n).cast_mut();
                 let old = s.pending.swap(raw, Ordering::AcqRel);
                 assert!(old.is_null());

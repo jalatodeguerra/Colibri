@@ -40,9 +40,10 @@
 //!
 //! **Why the latch checks the queue first.** The queue has [`RETURN_CAP`] places and a latch gives
 //! at most one buffer back, so a latch that finds no room does nothing (the pending buffer stays
-//! where it is for the next one) instead of losing a buffer. `publish` refuses when the queue is
-//! full too (back-pressure: call `collect()`), which is a courtesy and not what keeps the queue
-//! safe.
+//! where it is for the next one) instead of losing a buffer. `publish` collects first when the
+//! queue is full (it runs on the main side, where freeing is allowed), so a plug-in that never
+//! calls `collect()` between publishes still publishes; that is a convenience and not what keeps
+//! the queue safe.
 //!
 //! # Who may call what
 //!
@@ -200,7 +201,8 @@ impl Drop for Published {
 pub enum SlotError {
     /// The buffer's element type is not the slot's.
     Elem,
-    /// The queue that gives buffers back is full: `collect()` first.
+    /// The queue that gives buffers back was still full after `publish` collected it (which the
+    /// protocol does not let happen; kept so that a refusal is an error and not a lost buffer).
     Full,
     /// The side is in use by another call at this moment.
     Busy(SlotBusy),
@@ -220,7 +222,7 @@ impl fmt::Display for SlotError {
         match self {
             SlotError::Elem => f.write_str("a buffer of another element type than the slot's"),
             SlotError::Full => f.write_str(
-                "the `BufferSlot` has buffers the audio side gave back that were not collected: call `collect()` first",
+                "the `BufferSlot` has no room to give buffers back, even after collecting them",
             ),
             SlotError::TooLarge => write!(
                 f,
@@ -311,20 +313,33 @@ impl SlotBuf {
         self.elem
     }
 
-    /// Starts a `publish`: takes the main side and checks that the queue has room. The buffer
-    /// to hand over is made (or taken from its owner) only after this succeeded, so a refusal
-    /// loses nothing. Dropping the guard without [`Publishing::send`] publishes nothing.
+    /// Starts a `publish`: takes the main side and makes sure the queue has room, collecting the
+    /// buffers the audio side gave back when it has none (this is the main side, where freeing
+    /// is allowed). The buffer to hand over is made (or taken from its owner) only after this
+    /// succeeded, so a refusal loses nothing. Dropping the guard without [`Publishing::send`]
+    /// publishes nothing.
     pub fn begin_publish(&self) -> Result<Publishing<'_>, SlotError> {
         if self.main.swap(true, Ordering::Acquire) {
             return Err(SlotError::Busy(SlotBusy { main: true }));
         }
         let guard = Publishing { slot: self };
-        let t = self.ret_tail.load(Ordering::Acquire);
-        let h = self.ret_head.load(Ordering::Relaxed);
-        if t.wrapping_sub(h) >= RETURN_CAP as u64 {
-            return Err(SlotError::Full);
+        if self.queue_full() {
+            self.collect_held();
+            // While this side holds the main flag nothing new is published, so at most one
+            // buffer (the pending one) can be taken by a latch and given back after the collect:
+            // the queue cannot be full again. Kept as a check all the same.
+            if self.queue_full() {
+                return Err(SlotError::Full);
+            }
         }
         Ok(guard)
+    }
+
+    /// Whether the return queue has no room, as the main side sees it.
+    fn queue_full(&self) -> bool {
+        let t = self.ret_tail.load(Ordering::Acquire);
+        let h = self.ret_head.load(Ordering::Relaxed);
+        t.wrapping_sub(h) >= RETURN_CAP as u64
     }
 
     /// `publish` of a whole buffer: [`SlotBuf::begin_publish`] and `send`. `true` when it
@@ -357,6 +372,13 @@ impl SlotBuf {
         if self.main.swap(true, Ordering::Acquire) {
             return Err(SlotBusy { main: true });
         }
+        let n = self.collect_held();
+        self.main.store(false, Ordering::Release);
+        Ok(n)
+    }
+
+    /// [`SlotBuf::collect`] by a caller that holds the main side already.
+    fn collect_held(&self) -> usize {
         let mut n = 0;
         let mut h = self.ret_head.load(Ordering::Relaxed);
         while h != self.ret_tail.load(Ordering::Acquire) {
@@ -370,8 +392,7 @@ impl SlotBuf {
             drop(unsafe { Arc::from_raw(p) });
             n += 1;
         }
-        self.main.store(false, Ordering::Release);
-        Ok(n)
+        n
     }
 
     /// The buffers waiting in the return queue, as seen now.

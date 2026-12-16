@@ -4,7 +4,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use colibri::{BufferSlot, CancelHandle, Error, NativeMode, Vm};
 use colibri_runtime as colibri;
@@ -180,19 +180,21 @@ fn a_slot_is_taken_as_a_slot_of_its_own_element_only() {
 }
 
 #[test]
-fn four_buffers_given_back_and_not_collected_hold_the_next_publish_back() {
+fn a_publish_collects_four_buffers_given_back_and_not_collected() {
     let s = BufferSlot::<i64>::new();
     for i in 0..5 {
         assert_eq!(s.publish(&[i]), Ok(false), "publish {i}");
         assert_eq!(s.latch(), Ok(true));
     }
     assert_eq!(s.current(), Ok(vec![4]));
-    // Four were given back (the first latch had nothing to give back).
-    assert_eq!(s.publish(&[9]), Err(colibri_core::sync::SlotError::Full));
-    assert_eq!(s.collect(), Ok(4));
+    // Four were given back (the first latch had nothing to give back): the publish frees them.
     assert_eq!(s.publish(&[9]), Ok(false));
-    // The held-back publish lost nothing: the current buffer is still the last latched.
+    assert_eq!(s.collect(), Ok(0), "the publish collected them");
+    // The current buffer is still the last latched until the next latch.
     assert_eq!(s.current(), Ok(vec![4]));
+    assert_eq!(s.latch(), Ok(true));
+    assert_eq!(s.current(), Ok(vec![9]));
+    assert_eq!(s.collect(), Ok(1));
 }
 
 #[test]
@@ -254,20 +256,9 @@ fn a_host_thread_publishes_while_the_script_latches() {
         let p = s.clone();
         let dog = Watchdog::start(vm.cancel_handle());
         let t = std::thread::spawn(move || {
-            let until = Instant::now() + PATIENCE;
+            // No `collect()`: a publish that finds the return queue full collects it.
             for k in 1..=N {
-                loop {
-                    // Free what came back first: a publish may be held back by a full queue.
-                    p.collect().unwrap();
-                    match p.publish(&[k, k, k, k]) {
-                        Ok(_) => break,
-                        Err(colibri_core::sync::SlotError::Full) => {
-                            assert!(Instant::now() < until, "the script stopped latching");
-                            std::hint::spin_loop();
-                        }
-                        Err(e) => panic!("{e:?}"),
-                    }
-                }
+                p.publish(&[k, k, k, k]).unwrap();
             }
         });
         let bad = watch.call(&mut vm, (s.clone(), N));

@@ -455,8 +455,8 @@ impl SyncHandle {
     }
 
     /// `s.publish(b)` of a `BufferSlot` (main side): moves the memory of `b` into the slot and
-    /// leaves `b` empty. A frozen buffer, one that was published already and a full return
-    /// queue are refused, and then `b` is as it was.
+    /// leaves `b` empty. A frozen buffer and one that was published already are refused, and
+    /// then `b` is as it was. A full return queue is collected first.
     pub fn slot_publish(&self, b: &BufObj) -> Result<(), SyncError> {
         let s = self.slot_buf()?;
         if b.elem() != s.elem() {

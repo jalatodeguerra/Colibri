@@ -272,9 +272,10 @@ or `u8`; pass it to a script for a `BufferSlot[T]` parameter and the script's sl
 slot.
 
 - The main side calls `publish(&[T])` (a copy of the data becomes the newest buffer) and
-  `collect()` (frees the buffers the audio side gave back). `publish` answers
-  `Err(colibri::SlotError::Full)` while four given-back buffers are not collected, so call
-  `collect()` first.
+  `collect()` (frees the buffers the audio side gave back). The slot keeps up to four
+  given-back buffers; when they are all waiting, `publish` collects them itself before it
+  hands the new one over. Call `collect()` from a timer as well, so memory comes back even
+  when nothing is published.
 - The audio side calls `latch()` once per block, before it runs the block's code (a script's
   `@realtime` code only reads the slot): it takes the newest published buffer, if any, and
   `swapped()` says whether it did. `current()` copies the current buffer into a `Vec`; a real
