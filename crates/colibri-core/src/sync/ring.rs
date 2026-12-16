@@ -139,7 +139,9 @@ impl RingShape {
     pub fn decode(word: i64, codes: i64) -> Option<RingShape> {
         let n = usize::try_from(word & 0xff).ok()?;
         let class = word & 256 != 0;
-        if word & !0x1ff != 0 || (!class && n != 1) {
+        // The count is checked before the codes are read: a damaged plan may say up to 255
+        // fields, and the shift of a 31st code would overflow.
+        if word & !0x1ff != 0 || (!class && n != 1) || n > MAX_RING_FIELDS {
             return None;
         }
         let kinds: Vec<u32> = (0..n).map(|i| ((codes >> (2 * i)) & 3) as u32).collect();
@@ -262,16 +264,26 @@ impl RingBuf {
     /// Size of the payload.
     pub const SIZE: usize = size_of::<RingBuf>();
 
-    /// A ring of `capacity` slots (a power of two) for elements of this shape, all zero.
-    pub fn new(capacity: usize, shape: RingShape) -> Result<Arc<RingBuf>, RingError> {
+    /// The words of slot memory a ring of `capacity` slots of this shape has, or why there is no
+    /// such ring: what [`RingBuf::new`] checks, without allocating (so that a caller can charge
+    /// the memory first).
+    pub fn words_for(capacity: usize, shape: &RingShape) -> Result<usize, RingError> {
         if !capacity.is_power_of_two() {
             return Err(RingError::NotPowerOfTwo(capacity));
         }
-        let words = shape.words();
-        let total = capacity.checked_mul(words).ok_or(RingError::TooBig)?;
+        let total = capacity
+            .checked_mul(shape.words())
+            .ok_or(RingError::TooBig)?;
         if capacity > MAX_RING_CAPACITY || total > MAX_RING_WORDS {
             return Err(RingError::TooBig);
         }
+        Ok(total)
+    }
+
+    /// A ring of `capacity` slots (a power of two) for elements of this shape, all zero.
+    pub fn new(capacity: usize, shape: RingShape) -> Result<Arc<RingBuf>, RingError> {
+        let total = Self::words_for(capacity, &shape)?;
+        let words = shape.words();
         let store: Vec<SlotCell> = (0..total).map(|_| SlotCell::new(0)).collect();
         #[cfg(not(loom))]
         let slots = store.as_ptr().cast::<u64>();
@@ -392,6 +404,34 @@ impl RingBuf {
         let r = unsafe { self.pop_raw(out) };
         self.consuming.store(false, Ordering::Release);
         Ok(r)
+    }
+
+    /// The two indices (`tail`, `head`) and the words of the queued elements, oldest first,
+    /// without taking them: a copy for tests and the differential runner, which compare the state
+    /// that two runs left in their rings. It takes the consumer end for the call, so it is
+    /// [`RingBusy`] while a pop runs; a push may run meanwhile, as it never writes the slots
+    /// between `head` and `tail`. It allocates.
+    pub fn snapshot(&self) -> Result<(u64, u64, Vec<u64>), RingBusy> {
+        if self.consuming.swap(true, Ordering::Acquire) {
+            return Err(RingBusy { producer: false });
+        }
+        let h = self.head.0.load(Ordering::Relaxed);
+        let t = self.tail.0.load(Ordering::Acquire);
+        let n = self.nfields as usize;
+        let mut out = Vec::with_capacity(t.wrapping_sub(h) as usize * n);
+        let mut i = h;
+        while i != t {
+            let base = (i & self.mask) as usize * n;
+            for w in 0..n {
+                // SAFETY: slot `i & (cap - 1)` lies between `head` and the `tail` that the acquire
+                // load saw: published, and not the producer's until `head` passes it, which only
+                // the consumer end (taken) moves.
+                out.push(unsafe { self.store[base + w].read() });
+            }
+            i = i.wrapping_add(1);
+        }
+        self.consuming.store(false, Ordering::Release);
+        Ok((t, h, out))
     }
 }
 

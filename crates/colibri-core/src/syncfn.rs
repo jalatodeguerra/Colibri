@@ -10,7 +10,7 @@ use crate::builtin::bytes_steps;
 use crate::ctl::{Ctl, Eval};
 use crate::engine::Engine;
 use crate::prelude::*;
-use crate::sync::{AtomicArray, RingBuf, RingError, RingShape, SyncError, SyncHandle};
+use crate::sync::{AtomicArray, RingBuf, RingShape, SyncError, SyncHandle};
 use crate::value::Value;
 
 /// The most parameters a `ParamValues(n)` made by a script has.
@@ -100,17 +100,25 @@ pub trait SyncOps: Engine {
                 let Some(shape) = RingShape::decode(*count, *codes) else {
                     return Err(self.internal(fiber, span, "ill-typed `Ring` constructor"));
                 };
-                let made = usize::try_from(*cap)
-                    .map_err(|_| RingError::NotPowerOfTwo(0))
-                    .and_then(|c| RingBuf::new(c, shape.clone()));
-                let ring = match made {
-                    Ok(r) => r,
+                // The size is checked and charged before the slots are allocated (up to 512 MiB).
+                let Ok(capacity) = usize::try_from(*cap) else {
+                    return Err(self.panic(
+                        fiber,
+                        span,
+                        format!("a `Ring` capacity must be a power of two, found {cap}"),
+                    ));
+                };
+                let words = match RingBuf::words_for(capacity, &shape) {
+                    Ok(w) => w,
                     Err(e) => return Err(self.panic(fiber, span, e.to_string())),
                 };
-                let bytes = ring.capacity() * shape.words() * 8;
+                let bytes = words * 8;
                 self.charge_bulk(fiber, span, bytes_steps(bytes), op, bytes)?;
                 self.mem_reserve(fiber, span, bytes)?;
-                return Ok(Value::Sync(SyncHandle::ring(ring)));
+                return match RingBuf::new(capacity, shape) {
+                    Ok(ring) => Ok(Value::Sync(SyncHandle::ring(ring))),
+                    Err(e) => Err(self.panic(fiber, span, e.to_string())),
+                };
             }
             _ => {}
         }

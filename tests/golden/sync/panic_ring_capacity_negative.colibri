@@ -3,4 +3,4 @@ fn main() {
     print(r.try_pop_or(1))
 }
 
-// panic: a `Ring` capacity must be a power of two, found 0
+// panic: a `Ring` capacity must be a power of two, found -8

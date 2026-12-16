@@ -12,6 +12,22 @@ fn scalar(kind: u32, cap: usize) -> Arc<RingBuf> {
     RingBuf::new(cap, RingShape::scalar(kind).unwrap()).unwrap()
 }
 
+/// A bound on the waits of the two-thread tests: far beyond what a run takes, so that a ring
+/// that lost an element or stopped publishing fails the test instead of spinning for ever.
+struct Deadline(std::time::Instant);
+
+impl Deadline {
+    fn new() -> Deadline {
+        Deadline(std::time::Instant::now() + std::time::Duration::from_secs(120))
+    }
+    fn check(&self, what: &str) {
+        assert!(
+            std::time::Instant::now() < self.0,
+            "{what}: no progress for two minutes (an element lost, or never published)"
+        );
+    }
+}
+
 #[test]
 fn a_ring_is_first_in_first_out_and_full_and_empty_are_told_apart() {
     let r = scalar(KIND_INT, 4);
@@ -118,6 +134,11 @@ fn the_shape_word_of_the_checker_decodes() {
     assert!(RingShape::decode(2, 0b1010).is_none());
     assert!(RingShape::decode(2 | 256, 0b10).is_none());
     assert!(RingShape::decode(31 | 256, 0x02aa_aaaa_aaaa_aaaa).is_none());
+    // A count that a damaged plan can say (up to 255) is refused before its codes are read: the
+    // code of a 33rd field would be a shift past the 64 bits.
+    for n in [33, 200, 255] {
+        assert!(RingShape::decode(n | 256, -1).is_none(), "{n}");
+    }
     assert!(RingShape::decode(-1, 0).is_none());
 }
 
@@ -145,13 +166,16 @@ fn two_threads_move_a_million_elements_in_order() {
     let producer = {
         let r = Arc::clone(&r);
         thread::spawn(move || {
+            let deadline = Deadline::new();
             for i in 0..n {
                 while r.try_push(&[i]) != Ok(true) {
+                    deadline.check("the producer");
                     thread::yield_now();
                 }
             }
         })
     };
+    let deadline = Deadline::new();
     let mut out = [0u64; 1];
     let mut expect = 0;
     while expect < n {
@@ -159,6 +183,7 @@ fn two_threads_move_a_million_elements_in_order() {
             assert_eq!(out[0], expect, "an element arrived out of order");
             expect += 1;
         } else {
+            deadline.check("the consumer");
             thread::yield_now();
         }
     }
@@ -174,13 +199,16 @@ fn a_wide_slot_is_never_seen_half_written() {
     let producer = {
         let r = Arc::clone(&r);
         thread::spawn(move || {
+            let deadline = Deadline::new();
             for i in 0..n {
                 while r.try_push(&[i; 4]) != Ok(true) {
+                    deadline.check("the producer");
                     thread::yield_now();
                 }
             }
         })
     };
+    let deadline = Deadline::new();
     let mut out = [0u64; 4];
     let mut seen = 0;
     while seen < n {
@@ -188,6 +216,7 @@ fn a_wide_slot_is_never_seen_half_written() {
             assert!(out.iter().all(|w| *w == seen), "{out:?} at {seen}");
             seen += 1;
         } else {
+            deadline.check("the consumer");
             thread::yield_now();
         }
     }
@@ -348,4 +377,44 @@ fn slots_hold_what_compiled_code_would_read() {
         let (a, b) = unsafe { (*r.slots.add(slot), *r.slots.add(slot + 1)) };
         assert_eq!((a, b), (i, i + 100));
     }
+}
+
+#[test]
+fn a_snapshot_shows_the_indices_and_the_queued_words_and_takes_nothing() {
+    let r = RingBuf::new(4, RingShape::class(&[KIND_INT, KIND_FLOAT]).unwrap()).unwrap();
+    assert_eq!(r.snapshot(), Ok((0, 0, vec![])));
+    // Wrap the indices: 3 in, 2 out, 3 in (slots 3, 0 and 1 of the second round).
+    for i in 0..3u64 {
+        assert_eq!(r.try_push(&[i, 10 + i]), Ok(true));
+    }
+    let mut out = [0u64; 2];
+    for _ in 0..2 {
+        assert_eq!(r.try_pop(&mut out), Ok(true));
+    }
+    for i in 3..6u64 {
+        assert_eq!(r.try_push(&[i, 10 + i]), Ok(true));
+    }
+    let want = vec![2, 12, 3, 13, 4, 14, 5, 15];
+    assert_eq!(r.snapshot(), Ok((6, 2, want.clone())));
+    // Nothing was taken, and the consumer end is free again.
+    assert_eq!(r.snapshot(), Ok((6, 2, want)));
+    assert_eq!(r.len(), 4);
+    assert_eq!(r.try_pop(&mut out), Ok(true));
+    assert_eq!(out, [2, 12]);
+    // A pop in progress makes it busy, like a second pop.
+    assert!(!r.consuming.swap(true, Ordering::Acquire));
+    assert_eq!(r.snapshot(), Err(RingBusy { producer: false }));
+    r.consuming.store(false, Ordering::Release);
+}
+
+#[test]
+fn the_words_of_a_ring_are_known_before_it_is_made() {
+    let s = RingShape::class(&[KIND_INT; 3]).unwrap();
+    assert_eq!(RingBuf::words_for(8, &s), Ok(24));
+    assert_eq!(RingBuf::words_for(6, &s), Err(RingError::NotPowerOfTwo(6)));
+    let wide = RingShape::class(&[KIND_INT; MAX_RING_FIELDS]).unwrap();
+    assert_eq!(
+        RingBuf::words_for(MAX_RING_CAPACITY, &wide),
+        Err(RingError::TooBig)
+    );
 }
