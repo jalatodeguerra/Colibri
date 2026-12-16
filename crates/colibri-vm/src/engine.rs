@@ -93,6 +93,10 @@ impl Machine {
         Self::note_position(fiber, span);
         match f {
             Value::Fn(id, _) => match self.chunk_of(*id) {
+                // With an audit installed, a call into a `@realtime` function (`rtguard`).
+                Some(Ok(chunk)) if self.rt_guard.is_some() => {
+                    self.enter_guarded(fiber, chunk, args, None, true, Some(span))
+                }
                 Some(Ok(chunk)) => self.enter_taking(fiber, chunk, args, None, true),
                 _ => {
                     self.release_all(args);
@@ -320,6 +324,10 @@ impl Engine for Machine {
         args: Vec<Value>,
     ) -> (Eval, Option<Value>) {
         match self.chunk_of(f) {
+            // With an audit installed, a call into a `@realtime` function (`rtguard`).
+            Some(Ok(chunk)) if self.rt_guard.is_some() => {
+                self.enter_guarded(fiber, chunk, args, None, false, None)
+            }
             Some(Ok(chunk)) => self.enter(fiber, chunk, args),
             Some(Err(msg)) => {
                 self.release_all(args);

@@ -109,7 +109,9 @@ impl Slot {
             Rc::new(chunk)
         };
         if let Some(debug) = &env.debug {
-            debug.adopt(&chunk);
+            // The chunk that runs gets the breakpoints: the body of a guarded function, whose
+            // stub is never run.
+            debug.adopt(self.real.get().unwrap_or(&chunk));
         }
         let _ = self.chunk.set(Rc::clone(&chunk));
         Ok(chunk)
@@ -390,16 +392,7 @@ impl Machine {
         self.env = CompileEnv::for_program(program);
         self.env.count_rc = self.rc.is_some();
         self.env.debug = self.debug.as_ref().map(|d| Rc::clone(&d.shared));
-        // The `@realtime` functions are guarded when an audit is installed; none otherwise.
-        let realtime: Vec<bool> = program.fns.iter().map(|f| f.realtime).collect();
-        self.env.rt_guarded = if self.rt_guard.is_some() && !worker {
-            realtime.clone()
-        } else {
-            Vec::new()
-        };
-        if let Some(g) = &mut self.rt_guard {
-            g.realtime = self.env.rt_guarded.clone();
-        }
+        self.guard_program(program, worker);
         if worker {
             // Only the constants are initialised; every other value is checked on each use.
             self.inits = program
@@ -430,6 +423,21 @@ impl Machine {
     /// The module-level value `g` (for hosts and tests).
     pub fn global(&self, g: GlobalId) -> Option<&Value> {
         self.globals.get(g.0 as usize)
+    }
+
+    /// Which functions of `program` the audit of `@realtime` calls guards (`rtguard`): the
+    /// `@realtime` ones when an audit is installed, and none in a worker or without one. Part of
+    /// every installation of a program (a load, a patch, a session's extension), after `env` is
+    /// made.
+    pub(crate) fn guard_program(&mut self, program: &Program, worker: bool) {
+        self.env.rt_guarded = if self.rt_guard.is_some() && !worker {
+            program.fns.iter().map(|f| f.realtime).collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(g) = &mut self.rt_guard {
+            g.realtime = self.env.rt_guarded.clone();
+        }
     }
 
     /// The chunk of function `f`, compiled on first use.

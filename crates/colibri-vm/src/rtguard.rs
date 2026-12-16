@@ -18,7 +18,17 @@
 //! been checked and pushed and `after` runs once the frame is gone. The arguments are not copied,
 //! so the reference counts and the copy-on-write behaviour the callee sees are those of a call
 //! that is not audited, and the caller still releases them, outside the window. A call made *by*
-//! `@realtime` code is not audited again: the window of the outermost one covers it.
+//! `@realtime` code is not audited again: the window of the outermost one covers it, and so is any
+//! call made while a window is open (a `Drop` hook or a host function that calls back, inside the
+//! function), so that windows never nest.
+//!
+//! **Calls that do not go through a call instruction.** The core and host functions call
+//! Colibri functions from Rust: an operator of a bounded type parameter, the `Eq`, `Hash`,
+//! `Compare` or `Show` method of a deep comparison or a conversion, a host function's callback,
+//! the start of a coroutine (`go f(x)`). Those find the body, not the stub, and come here through
+//! [`Machine::enter_guarded`] (a branch on `rt_guard` in those entries, which are not the hot
+//! path of a call). Only an entry of the host itself (`Machine::call`, how a test is run) is not
+//! audited.
 
 use std::rc::Rc;
 
@@ -38,9 +48,8 @@ pub struct RtCall<'a> {
     pub function: FnId,
     /// The call site in the caller.
     pub site: Span,
-    /// The arguments, as the caller put them (`before`: the values the call starts with; in
-    /// `after` they are what the callee left in its parameters, so a host that needs the
-    /// originals copies them in `before`).
+    /// The arguments, as the caller put them (in `before`: the values the call starts with;
+    /// `after` gets none, so a host that needs the originals copies them in `before`).
     pub args: &'a [Value],
 }
 
@@ -80,6 +89,9 @@ pub(crate) struct RtGuard {
     pub realtime: Vec<bool>,
     /// The frames of host calls and the argument buffers have been made (see `prime`).
     pub primed: bool,
+    /// A window is open: a call into a guarded function now is inside it and is not audited
+    /// again (one window at a time; `start` and `after` do not nest).
+    pub open: bool,
 }
 
 /// Room kept ahead of an audited call, so that the call's own growth of the stacks (a frame, a
@@ -123,6 +135,7 @@ impl Machine {
                 hooks,
                 realtime: Vec::new(),
                 primed: false,
+                open: false,
             })
         });
     }
@@ -132,6 +145,129 @@ impl Machine {
         self.rt_guard
             .as_ref()
             .is_some_and(|g| g.realtime.get(f.0 as usize).copied().unwrap_or(false))
+    }
+
+    /// Whether a window is open (a call into a guarded function now is inside one).
+    fn window_open(&self) -> bool {
+        self.rt_guard.as_ref().is_some_and(|g| g.open)
+    }
+
+    fn set_window(&mut self, open: bool) {
+        if let Some(g) = &mut self.rt_guard {
+            g.open = open;
+        }
+    }
+
+    /// Room for the call and the host's shims, made before the window opens (see `ROOM_REGS`).
+    fn room_for_window(&mut self, fiber: &mut VmFiber) {
+        fiber.regs.reserve(ROOM_REGS);
+        fiber.frames.reserve(ROOM_FRAMES);
+        fiber.temps.reserve(ROOM_FRAMES);
+        fiber.holds.reserve(ROOM_FRAMES);
+        self.prime();
+    }
+
+    /// The window around one call: `start`, the nested dispatch loop of the callee's frame (on
+    /// top, a `NativeEntry`), and `after`, which is given how it ended and answers with its
+    /// verdict.
+    fn run_window(
+        &mut self,
+        fiber: &mut VmFiber,
+        hooks: &Rc<dyn RtHooks>,
+        f: FnId,
+        site: Span,
+    ) -> (colibri_core::ctl::Eval, Option<String>) {
+        self.set_window(true);
+        hooks.start();
+        let result = self.run(fiber);
+        // The first thing after the call: the window ends before anything else is done.
+        let call = RtCall {
+            function: f,
+            site,
+            args: &[],
+        };
+        let verdict = match &result {
+            Ok(v) => hooks.after(&call, RtResult::Returned(v)),
+            Err(Ctl::Panic(info)) => hooks.after(&call, RtResult::Panicked(info)),
+            Err(Ctl::Cancel) => hooks.after(&call, RtResult::Cancelled),
+        };
+        self.set_window(false);
+        (result, verdict)
+    }
+
+    /// What the call comes to with the host's verdict: a panic at the call site in place of the
+    /// value or of the callee's own panic. A cancellation, and a panic of an exhausted budget
+    /// (which the host must see as such), stay what they are.
+    fn apply_verdict(
+        &mut self,
+        fiber: &mut VmFiber,
+        site: Span,
+        result: colibri_core::ctl::Eval,
+        verdict: Option<String>,
+    ) -> colibri_core::ctl::Eval {
+        match (result, verdict) {
+            (result, None) => result,
+            (Ok(v), Some(message)) => {
+                self.release(v);
+                Err(self.panic(fiber, site, message))
+            }
+            (Err(Ctl::Panic(info)), Some(_)) if info.budget => Err(Ctl::Panic(info)),
+            (Err(Ctl::Panic(_)), Some(message)) => Err(self.panic(fiber, site, message)),
+            (Err(ctl), Some(_)) => Err(ctl),
+        }
+    }
+
+    /// An entry from Rust that the core or a host function makes for the program (an operator of
+    /// a bound, a deep comparison's method, a callback, a coroutine's start), with `chunk` the
+    /// body of the function: audited like a call instruction's when the function is guarded and
+    /// no window is open; otherwise [`Machine::enter_taking`]. Only reached with a guard
+    /// installed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn enter_guarded(
+        &mut self,
+        fiber: &mut VmFiber,
+        chunk: Rc<Chunk>,
+        args: Vec<Value>,
+        closure: Option<&colibri_core::closure::ClosureObj>,
+        take_first: bool,
+        site: Option<Span>,
+    ) -> (colibri_core::ctl::Eval, Option<Value>) {
+        let f = match chunk.fn_id {
+            Some(f) if self.is_guarded(f) && !self.window_open() => f,
+            _ => return self.enter_taking(fiber, chunk, args, closure, take_first),
+        };
+        let site = site
+            .or_else(|| fiber.frames.last().map(crate::fiber::Frame::span))
+            .unwrap_or(chunk.body.span);
+        let hooks = Rc::clone(&self.rt_guard.as_ref().expect("a guard").hooks);
+        self.room_for_window(fiber);
+        if let Err(message) = hooks.before(&RtCall {
+            function: f,
+            site,
+            args: &args,
+        }) {
+            self.release_all(args);
+            return (Err(self.panic(fiber, site, message)), None);
+        }
+        // As `enter_taking`, with the window around the nested loop.
+        let body = Rc::clone(&chunk.body);
+        let nparams = chunk.nparams as usize;
+        let base = match self.push_entry(fiber, chunk, args, closure) {
+            Ok(base) => base,
+            Err(refused) => return refused,
+        };
+        let holds_mark = fiber.holds.len();
+        let (result, verdict) = self.run_window(fiber, &hooks, f, site);
+        fiber.holds.truncate(holds_mark);
+        let (result, receiver) = self.finish_entry(
+            fiber,
+            base,
+            nparams,
+            body.mutates_self || take_first,
+            result,
+        );
+        (self.apply_verdict(fiber, site, result, verdict), receiver)
     }
 
     /// The refusal branch of `push_call_with`, for a callee whose `verified_len` is 0: a call of
@@ -155,19 +291,16 @@ impl Machine {
         let Some(real) = self.fns[f.0 as usize].real.get().map(Rc::clone) else {
             return Err(self.unrunnable(fiber, caller, pc));
         };
-        // A call made by `@realtime` code is inside a window already.
-        if caller.fn_id.is_some_and(|c| self.is_guarded(c)) {
-            return self.push_call(fiber, real, new_base, ret, caller, pc);
+        // A call made by `@realtime` code, or made while a window is open, is inside a window
+        // already.
+        if self.window_open() || caller.fn_id.is_some_and(|c| self.is_guarded(c)) {
+            return self.push_call_with(fiber, real, new_base, ret, caller, pc, captures);
         }
         let nparams = usize::from(real.nparams);
         let site = caller.spans[pc - 1];
         let hooks = Rc::clone(&self.rt_guard.as_ref().expect("a guard").hooks);
         // Room first (the arguments are in their registers already), then the host's say.
-        fiber.regs.reserve(ROOM_REGS);
-        fiber.frames.reserve(ROOM_FRAMES);
-        fiber.temps.reserve(ROOM_FRAMES);
-        fiber.holds.reserve(ROOM_FRAMES);
-        self.prime();
+        self.room_for_window(fiber);
         let args_at = new_base..new_base + nparams;
         if let Err(message) = hooks.before(&RtCall {
             function: f,
@@ -184,34 +317,13 @@ impl Machine {
         }
         fiber.entries += 1;
         let holds_mark = fiber.holds.len();
-        hooks.start();
-        let result = self.run(fiber);
-        // The first thing after the call: the window ends before anything else is done.
-        let call = RtCall {
-            function: f,
-            site,
-            args: &[],
-        };
-        let verdict = match &result {
-            Ok(v) => hooks.after(&call, RtResult::Returned(v)),
-            Err(Ctl::Panic(info)) => hooks.after(&call, RtResult::Panicked(info)),
-            Err(Ctl::Cancel) => hooks.after(&call, RtResult::Cancelled),
-        };
+        let (result, verdict) = self.run_window(fiber, &hooks, f, site);
         fiber.holds.truncate(holds_mark);
         fiber.entries -= 1;
         let result = self.fold_hook_panics(result);
-        match (result, verdict) {
-            (Ok(v), None) => {
-                Self::put_reg(fiber, ret, v);
-                Ok(())
-            }
-            (Ok(v), Some(message)) => {
-                self.release(v);
-                Err(self.panic(fiber, site, message))
-            }
-            (Err(Ctl::Panic(_)), Some(message)) => Err(self.panic(fiber, site, message)),
-            (Err(ctl), _) => Err(ctl),
-        }
+        let v = self.apply_verdict(fiber, site, result, verdict)?;
+        Self::put_reg(fiber, ret, v);
+        Ok(())
     }
 }
 
@@ -290,6 +402,16 @@ fn by_value(a: int) -> int {
     return f(a)
 }
 fn make() -> Gain => Double {}
+class P { x: int }
+impl Eq for P {
+    @realtime
+    fn eq(self, o: P) -> bool => self.x == o.x
+}
+fn same_p(a: int, b: int) -> bool => P { x: a } == P { x: b }
+fn spawned(a: int) -> int {
+    let co = go twice(a)
+    return co.join()
+}
 ";
 
     struct Rig {
@@ -445,6 +567,97 @@ fn make() -> Gain => Double {}
         assert_eq!(
             r.events(),
             ["before inverse(4)", "start", "after inverse returned 25"]
+        );
+    }
+
+    #[test]
+    fn a_call_the_core_makes_for_the_program_is_audited_too() {
+        // `==` of two objects runs the `Eq` impl from Rust (the deep comparison), which finds the
+        // body and not the stub: it is audited through `enter_guarded`.
+        let mut r = rig(true);
+        let got = r.call("same_p", vec![Value::Int(2), Value::Int(2)]);
+        assert!(matches!(got, Ok(Value::Bool(true))), "{got:?}");
+        let events = r.events();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(events[0].starts_with("before P.eq("), "{events:?}");
+        assert_eq!(events[1], "start");
+        assert_eq!(events[2], "after P.eq returned a value");
+        // A verdict there is a panic of the caller, as for a call instruction.
+        *r.rec.verdict.borrow_mut() = Some("audited".to_string());
+        let err = r
+            .call("same_p", vec![Value::Int(1), Value::Int(2)])
+            .expect_err("the verdict");
+        assert_eq!(err.message, "audited");
+        assert_eq!(err.stack[0].function, "same_p");
+    }
+
+    #[test]
+    fn a_coroutine_that_starts_in_a_realtime_function_is_audited() {
+        let mut r = rig(true);
+        let got = r.call("spawned", vec![Value::Int(5)]);
+        assert_eq!(int(got), 10);
+        assert_eq!(
+            r.events(),
+            ["before twice(5)", "start", "after twice returned 10"]
+        );
+    }
+
+    #[test]
+    fn a_call_made_while_a_window_is_open_is_inside_it() {
+        // Code that is not `@realtime` can run inside a window (a host function that calls back,
+        // a `Drop` hook): a guarded call it makes opens no second window, whose `start` would
+        // reset the counts of the first and whose `after` would stop them early.
+        let mut r = rig(true);
+        r.m.rt_guard.as_mut().expect("a guard").open = true;
+        assert_eq!(int(r.call("plain", vec![Value::Int(3)])), 7);
+        let same = r.call("same_p", vec![Value::Int(2), Value::Int(2)]);
+        assert!(matches!(same, Ok(Value::Bool(true))), "{same:?}");
+        assert!(r.events().is_empty(), "{:?}", r.events());
+        r.m.rt_guard.as_mut().expect("a guard").open = false;
+        assert_eq!(int(r.call("plain", vec![Value::Int(3)])), 7);
+        assert_eq!(r.events().len(), 3);
+    }
+
+    #[test]
+    fn a_patched_program_is_still_audited() {
+        let mut r = rig(true);
+        r.m.patch(&r.program).expect("the same declarations");
+        assert_eq!(int(r.call("plain", vec![Value::Int(3)])), 7);
+        assert_eq!(
+            r.events(),
+            ["before twice(3)", "start", "after twice returned 6"]
+        );
+    }
+
+    #[test]
+    fn a_breakpoint_in_a_guarded_function_stops_in_the_body_that_runs() {
+        use crate::debug::Resume;
+        use crate::debug_tests::{Setup, run_debug};
+        const DEBUGGED: &str = "@realtime
+fn double(x: int) -> int {
+    let y = x * 2
+    return y
+}
+fn main() {
+    print(double(4))
+}
+";
+        let (program, _) = check_source(DEBUGGED).expect("the program checks");
+        let rec = Rc::new(Recorder::default());
+        *rec.names.borrow_mut() = program.fns.iter().map(|f| f.name.clone()).collect();
+        let hooks = Rc::clone(&rec);
+        let mut setup = Setup::lines(&[3]);
+        setup.on_machine = Some(Box::new(move |m: &mut Machine| {
+            m.set_native(crate::machine::NativeMode::Off);
+            m.set_rt_guard(Some(hooks));
+        }));
+        let run = run_debug(DEBUGGED, setup, |_, _, _| Resume::Continue);
+        assert_eq!(run.out, "8\n");
+        assert_eq!(run.seen.len(), 1, "{:#?}", run.seen);
+        assert_eq!(run.seen[0].frames[0], ("double".to_string(), 3));
+        assert_eq!(
+            *rec.events.borrow(),
+            ["before double(4)", "start", "after double returned 8"]
         );
     }
 
