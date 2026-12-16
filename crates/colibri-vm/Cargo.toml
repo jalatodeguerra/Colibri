@@ -61,7 +61,7 @@ ffi = ["dep:colibri-ffi"]
 activate = ["dep:colibri-rt-abi"]
 # The ahead-of-time compiler of the `@realtime` call graph (real-time design 7): bytecode to standalone
 # Cranelift functions that take an `IoBlock` and nothing of the Vm. A library for build time, used
-# by `colibri build --clap` (row 11); the `colibri` binary does not enable it. Off by default.
+# by a plug-in host's build (row 11); the `colibri` binary does not enable it. Off by default.
 aot = [
     "activate",
     "colibri-rt-abi/rt",

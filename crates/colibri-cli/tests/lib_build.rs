@@ -151,11 +151,11 @@ fn a_library_is_written_from_a_library_runner() {
             "--runner",
             "runner",
             "-o",
-            "gain.clap",
+            "gain.plugin",
         ]);
         assert_eq!(out.code, 0, "{target}: {}", out.stderr);
         assert_eq!(
-            fs::read(dir.path("gain.clap")).unwrap(),
+            fs::read(dir.path("gain.plugin")).unwrap(),
             written,
             "{target}"
         );

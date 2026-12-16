@@ -1723,7 +1723,7 @@ fn a_host_function_the_compiler_cannot_call_is_refused_with_its_name_and_the_rea
         "@host class AudioIO {}\nimpl AudioIO {\n    @realtime fn frames(self) -> int\n}\n@realtime fn get() -> AudioIO\n",
         "@realtime\nfn f() -> int {\n    let io = get()\n    return io.frames()\n}\n",
     );
-    assert!(m.contains("not yet") && m.contains("`clap` package"), "{m}");
+    assert!(m.contains("not yet") && m.contains("host package"), "{m}");
     let m = refuse(
         "@realtime fn view(a: int) -> Slice[float]\n",
         "@realtime\nfn f(a: int) -> int {\n    let v = view(a)\n    return v.len()\n}\n",

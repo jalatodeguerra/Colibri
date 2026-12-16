@@ -446,7 +446,7 @@ pub struct Options {
     /// back edge and one charge of the trip count at the entry of a counted `for`; exhaustion is
     /// the `BUDGET` fault. On by default; off, no loop touches the block's budget, the
     /// entries record [`BudgetHint::UNLIMITED`] and the program hash differs. `colibri build-rt`
-    /// sets it (`--no-budget`); the `[realtime] budget` key of `colibri.toml` is the `clap`
+    /// sets it (`--no-budget`); the `[realtime] budget` key of `colibri.toml` is the host
     /// package's.
     pub budget: bool,
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have

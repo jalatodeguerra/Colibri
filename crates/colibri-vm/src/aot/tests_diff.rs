@@ -961,7 +961,7 @@ fn realtime_files(dir: &std::path::Path, out: &mut Vec<String>) {
 }
 
 /// The examples that are `@realtime`: none of `examples/` and `packages/` is today (the gain and
-/// the synthesizer of the design are `clap` plugins, which need the `clap` package of row 15). A
+/// the synthesizer of the design are plug-ins, which need a plug-in host package). A
 /// file that becomes one fails here until it is a program of the corpus, with its roots and
 /// constructors, run like the DSP shapes.
 #[test]

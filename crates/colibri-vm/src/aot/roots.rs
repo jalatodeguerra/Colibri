@@ -1,7 +1,7 @@
 //! Choosing the roots of a build without naming a framework (realtime design 9.4.3 a): "these
-//! functions" and "every class that implements this interface, these methods", resolved against
-//! the checked program into the [`EntrySpec`]s [`super::emit_object`] takes. Nothing here knows
-//! `clap`: the `clap` package's build is one set of [`RootSpec`]s, and so is any other host's.
+//! functions" and "every class that implements this interface, these methods", resolved against the
+//! checked program into the [`EntrySpec`]s [`super::emit_object`] takes. Nothing here knows any
+//! plug-in format: a host package's build is one set of [`RootSpec`]s, and so is any other host's.
 
 use colibri_check::hir::{FnId, Program, TypeDefKind};
 use colibri_check::types::{Ty, TypeId};

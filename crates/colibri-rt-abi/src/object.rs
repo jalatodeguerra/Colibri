@@ -37,12 +37,12 @@
 //! | 104 | 4+4 | `shims`: offset and length of the shim table (format 5, below) |
 //!
 //! An entry ([`ENTRY_SIZE`], 48 bytes): `key: u64` (what the embedder keys it by, the `TypeId` of a
-//! class for `clap.Processor`), `role: u32` (what the embedder calls it: `process`, `reset`, ...),
-//! `fn_id: u32`, which names one of the functions below, and the entry's loop budget hint
-//! ([`BudgetHint`](crate::BudgetHint)): `base`, `per_frame`, `per_event` (format 4) and `max`
-//! (format 5), each a `u64`. No number of a hint is above its `max`, and an object built with the
-//! budget has a `max` below `i64::MAX` (`parse` checks both: a hint that would be no limit never
-//! reaches a runner). The table is in the order the build gave.
+//! class for a processor interface the host package declares), `role: u32` (what the embedder calls
+//! it: `process`, `reset`, ...), `fn_id: u32`, which names one of the functions below, and the
+//! entry's loop budget hint ([`BudgetHint`](crate::BudgetHint)): `base`, `per_frame`, `per_event`
+//! (format 4) and `max` (format 5), each a `u64`. No number of a hint is above its `max`, and an
+//! object built with the budget has a `max` below `i64::MAX` (`parse` checks both: a hint that
+//! would be no limit never reaches a runner). The table is in the order the build gave.
 //!
 //! The **shim table** (format 5) says which host function each host slot of the
 //! [`RtTable`](crate::RtTable) holds, so that a host that is not `colibri` fills them by name and

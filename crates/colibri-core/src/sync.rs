@@ -3,8 +3,8 @@
 //! A [`SyncHandle`] is what a script holds. It is an `Rc` object of the Vm's heap, **not** a
 //! `Value::Host`: it is not in the host heap, so the activate-time walk of design 8.3 may find
 //! it (leaf rule (c)) and compiled code reaches its payload through two loads, with no lookup.
-//! The state it names lives in an `Arc` that threads share: the Vm holds one end, the host (the
-//! future `clap` package) and the audio thread hold others.
+//! The state it names lives in an `Arc` that threads share: the Vm holds one end, the host (a
+//! plug-in host package) and the audio thread hold others.
 //!
 //! # The three objects
 //!
@@ -54,7 +54,7 @@
 //! * **Bounds.** `ParamValues.get(id)` and `set(id, v)` panic when `id < 0` or `id >= len`, with
 //!   the message of an index out of range of a list.
 //!
-//! The out-event append of `ParamValues.set` (design 9.2) is the `clap` layer's job: nothing
+//! The out-event append of `ParamValues.set` (design 9.2) is the plug-in host layer's job: nothing
 //! here knows about events. The place for it is [`SyncHandle::param_set`]: the layer wraps the
 //! handle it hands out (or watches the cells), and core needs no hook.
 
@@ -442,7 +442,7 @@ impl SyncHandle {
         Ok(f64::from_bits(self.param(id)?.load(Ordering::Acquire)))
     }
 
-    /// `p.set(id, v)`: a release store. (The `clap` layer's out event is not appended here.)
+    /// `p.set(id, v)`: a release store. (The plug-in host layer's out event is not appended here.)
     #[inline]
     pub fn param_set(&self, id: i64, v: f64) -> Result<(), SyncError> {
         self.param(id)?.store(v.to_bits(), Ordering::Release);

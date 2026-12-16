@@ -270,7 +270,7 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
                     if matches!(name.as_str(), "AudioIO" | "Events" | "Transport") {
                         format!(
                             "`{name}` has no compiled form yet: its accessors lower to loads from \
-                         the `IoBlock` (design 3.6), which come with the `clap` package that \
+                         the `IoBlock` (design 3.6), which come with the host package that \
                          declares the class; not yet built"
                         )
                     } else {
