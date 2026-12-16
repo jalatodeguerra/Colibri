@@ -1684,8 +1684,8 @@ fn row() {
 
 [[row]]
 id = "buffer_slot_latch"
-form = "BufferSlot[T]: latch, the host's before each block (inside the block it would give back the buffer that a slice from current() still reads)"
-status = "refused"
+form = "BufferSlot[T]: latch, the host's before each block (refused for another reason than an allocation: inside the block it would give back the buffer that a slice from current() still reads)"
+status = "ok"
 since = "never"
 refusal = "slot_swap"
 native = "declined"
