@@ -1006,3 +1006,199 @@ fn the_release_mutation_leaves_the_annotation_out_and_nothing_else() {
         Some("Int(5)".into())
     );
 }
+
+// ---- BufferSlot (row 10 part 2) ----
+
+const SLOT_SRC: &str = r#"
+fn latch_i(s: BufferSlot[int]) -> bool { return s.latch() }
+fn at_i(s: BufferSlot[int], i: int) -> int { return s.current()[i] }
+fn flag_i(s: BufferSlot[int]) -> bool { return s.swapped() }
+"#;
+const SLOT_ROOTS: [&str; 3] = ["latch_i", "at_i", "flag_i"];
+
+/// A slot that has `cur` latched (if any), `given_back` buffers in its return queue and `pending`
+/// waiting.
+fn slot_of(
+    cur: Option<i64>,
+    given_back: usize,
+    pending: Option<i64>,
+) -> Rc<colibri_core::sync::SyncHandle> {
+    use colibri_core::buf::ElemKind;
+    use colibri_core::sync::{Published, SlotBuf};
+    let one = |v: i64| Published::from_bytes(ElemKind::I64, &v.to_le_bytes()).unwrap();
+    let s = SlotBuf::new(ElemKind::I64);
+    for _ in 0..given_back {
+        assert_eq!(s.publish(one(0)), Ok(false));
+        assert_eq!(s.latch(), Ok(true));
+    }
+    if let Some(v) = cur {
+        assert_eq!(s.publish(one(v)), Ok(false));
+        assert_eq!(s.latch(), Ok(true));
+    }
+    if let Some(v) = pending {
+        assert_eq!(s.publish_past_the_room_check(one(v)), Ok(false));
+    }
+    colibri_core::sync::SyncHandle::slot(s)
+}
+
+/// The words of a slot's payload that the annotations name.
+struct SlotWords {
+    pending: usize,
+    head: usize,
+    tail: usize,
+    ret: usize,
+}
+
+fn slot_words(h: &colibri_core::sync::SyncHandle) -> SlotWords {
+    let c = ct();
+    let payload = h.payload_addr();
+    SlotWords {
+        pending: payload + c.slot_pending as usize,
+        head: payload + c.slot_ret_head as usize,
+        tail: payload + c.slot_ret_tail as usize,
+        ret: payload + c.slot_ret as usize,
+    }
+}
+
+fn args_of(h: &Rc<colibri_core::sync::SyncHandle>) -> [Arg; 1] {
+    [Arg::Ref(CoValue::Sync(Rc::clone(h)))]
+}
+
+#[test]
+fn a_slot_latch_tells_tsan_the_edges_in_the_order_of_the_protocol() {
+    let h = hooked(SLOT_SRC, &SLOT_ROOTS);
+    // A latch that takes a buffer and gives the old one back: the acquire of the other side's
+    // `ret_head`, the acquire of `pending` after its exchange, the write of the returned pointer
+    // into the queue, then the release of `ret_tail` before it is stored.
+    let s = slot_of(Some(1), 0, Some(2));
+    let (out, log, _) = record(&h, "latch_i", &args_of(&s));
+    assert_eq!(out, Outcome::Bool(true));
+    let sw = slot_words(&s);
+    let pos = |ev: Ev| {
+        log.iter()
+            .position(|e| *e == ev)
+            .unwrap_or_else(|| panic!("{ev:?} not in {log:?}"))
+    };
+    let acquires: Vec<usize> = log
+        .iter()
+        .filter_map(|e| {
+            if let Ev::Acquire(a) = e {
+                Some(*a)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let releases: Vec<usize> = log
+        .iter()
+        .filter_map(|e| {
+            if let Ev::Release(a) = e {
+                Some(*a)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(acquires, [sw.head, sw.pending]);
+    assert_eq!(releases, [sw.tail]);
+    assert!(pos(Ev::Acquire(sw.head)) < pos(Ev::Acquire(sw.pending)));
+    assert!(pos(Ev::Acquire(sw.pending)) < pos(Ev::Write(8, sw.ret)));
+    assert!(pos(Ev::Write(8, sw.ret)) < pos(Ev::Release(sw.tail)));
+    // The indices and the pending word have no plain hook: they are atomic.
+    for e in &log {
+        if let Ev::Read(_, a) | Ev::Write(_, a) = e {
+            assert!(
+                ![sw.head, sw.tail, sw.pending].contains(a),
+                "a plain hook on an atomic word: {e:?}"
+            );
+        }
+    }
+    // Nothing pending: the two acquires (what it looked at), and nothing is released.
+    let s = slot_of(Some(1), 0, None);
+    let (out, log, _) = record(&h, "latch_i", &args_of(&s));
+    assert_eq!(out, Outcome::Bool(false));
+    let sw = slot_words(&s);
+    assert!(log.contains(&Ev::Acquire(sw.head)) && log.contains(&Ev::Acquire(sw.pending)));
+    assert!(!log.iter().any(|e| matches!(e, Ev::Release(_))), "{log:?}");
+    // The first buffer ever: nothing to give back, so no release either, but the acquire is there.
+    let s = slot_of(None, 0, Some(5));
+    let (out, log, _) = record(&h, "latch_i", &args_of(&s));
+    assert_eq!(out, Outcome::Bool(true));
+    let sw = slot_words(&s);
+    assert!(log.contains(&Ev::Acquire(sw.pending)));
+    assert!(!log.iter().any(|e| matches!(e, Ev::Release(_))), "{log:?}");
+    // A full queue: only the look at `ret_head`; `pending` is not touched.
+    let s = slot_of(Some(1), 4, Some(2));
+    let (out, log, _) = record(&h, "latch_i", &args_of(&s));
+    assert_eq!(out, Outcome::Bool(false));
+    let sw = slot_words(&s);
+    assert!(log.contains(&Ev::Acquire(sw.head)));
+    assert!(!log.contains(&Ev::Acquire(sw.pending)), "{log:?}");
+    assert!(!log.iter().any(|e| matches!(e, Ev::Release(_))), "{log:?}");
+}
+
+#[test]
+fn a_slot_read_hooks_the_element_and_no_annotation() {
+    let h = hooked(SLOT_SRC, &SLOT_ROOTS);
+    let s = slot_of(Some(41), 0, None);
+    let (out, log, _) = record(&h, "at_i", &[args_of(&s)[0].clone(), Arg::Int(0)]);
+    assert_eq!(out, Outcome::Int(41));
+    assert!(
+        !log.iter()
+            .any(|e| matches!(e, Ev::Acquire(_) | Ev::Release(_))),
+        "a read takes no edge (the latch did): {log:?}"
+    );
+    let published = s.slot_arc().unwrap().current_shared().unwrap().unwrap();
+    let elem = published.as_ptr() as usize;
+    assert!(
+        log.contains(&Ev::Read(8, elem)),
+        "the element is read through a hook: {log:?}"
+    );
+    // `swapped` is a plain word of the audio side's own (the setup's latch installed a buffer).
+    let (out, log, _) = record(&h, "flag_i", &args_of(&s));
+    assert_eq!(out, Outcome::Bool(true));
+    assert!(
+        !log.iter()
+            .any(|e| matches!(e, Ev::Acquire(_) | Ev::Release(_))),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn the_slot_mutations_leave_out_one_annotation_and_nothing_else() {
+    use super::lower::Mutation;
+    let run = |m: Mutation| {
+        let h = hooked_with(
+            SLOT_SRC,
+            &SLOT_ROOTS,
+            Options {
+                mutation: m,
+                ..Options::default()
+            },
+        );
+        let s = slot_of(Some(1), 0, Some(2));
+        let (out, log, _) = record(&h, "latch_i", &args_of(&s));
+        assert_eq!(out, Outcome::Bool(true), "{m:?}");
+        (log, slot_words(&s))
+    };
+    let (log, sw) = run(Mutation::SlotNoAcquire);
+    assert!(log.contains(&Ev::Acquire(sw.head)));
+    assert!(!log.contains(&Ev::Acquire(sw.pending)), "{log:?}");
+    assert!(log.contains(&Ev::Release(sw.tail)));
+    let (log, sw) = run(Mutation::SlotNoRelease);
+    assert!(log.contains(&Ev::Acquire(sw.pending)));
+    assert!(!log.iter().any(|e| matches!(e, Ev::Release(_))), "{log:?}");
+}
+
+#[test]
+fn a_slot_without_hook_mode_never_calls_the_annotations() {
+    let setup = Setup {
+        tsan_hooks: Some(RECORDER),
+        ..Setup::default()
+    };
+    let h = Harness::build(&setup, SLOT_SRC, &SLOT_ROOTS).expect("the build");
+    let s = slot_of(Some(1), 0, Some(2));
+    let (out, log, _) = record(&h, "latch_i", &args_of(&s));
+    assert_eq!(out, Outcome::Bool(true));
+    assert!(log.is_empty(), "production code calls no hook: {log:?}");
+}

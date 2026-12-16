@@ -198,6 +198,43 @@ pub(super) fn with_entry(
     l
 }
 
+/// A buffer slot's words are read with aligned 8-byte atomics and its queue is indexed with
+/// `index & (cap - 1)`: a layout whose offsets are not aligned, whose queue is not a power of two
+/// or does not fit in the payload, or whose kind number differs from the core's, is refused.
+#[test]
+fn a_layout_with_a_slot_that_compiled_code_cannot_use_is_refused() {
+    let l = super::contract_layout().unwrap();
+    assert!(super::Contract::from_layout(&l).is_ok());
+    for name in [
+        "sync.buffer_slot.pending",
+        "sync.buffer_slot.cur_ptr",
+        "sync.buffer_slot.cur_len",
+        "sync.buffer_slot.swapped",
+        "sync.buffer_slot.cur",
+        "sync.buffer_slot.ret_tail",
+        "sync.buffer_slot.ret_head",
+        "sync.buffer_slot.ret",
+        "sync.buffer_slot.pub_ptr",
+        "sync.buffer_slot.pub_len",
+    ] {
+        let v = l.get(name).unwrap();
+        let err = super::Contract::from_layout(&with_entry(&l, name, v + 4)).unwrap_err();
+        assert!(err.contains(name), "{name}: {err}");
+    }
+    for cap in [0, 3, 6, 1000] {
+        let err = super::Contract::from_layout(&with_entry(&l, "sync.buffer_slot.ret_cap", cap))
+            .unwrap_err();
+        assert!(err.contains("queue"), "{cap}: {err}");
+    }
+    // A queue of eight places does not fit in the payload as it is.
+    let err =
+        super::Contract::from_layout(&with_entry(&l, "sync.buffer_slot.ret_cap", 8)).unwrap_err();
+    assert!(err.contains("queue"), "{err}");
+    let err =
+        super::Contract::from_layout(&with_entry(&l, "sync.kind.buffer_slot", 5)).unwrap_err();
+    assert!(err.contains("sync.kind.buffer_slot"), "{err}");
+}
+
 /// The list write reads the guard's two counters as one word, iterations in its low half: a
 /// layout that puts them otherwise is refused, not compiled against.
 #[test]
@@ -2528,6 +2565,12 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
             "ring_class_push_pop",
             "a_class_goes_in_by_its_fields_and_comes_out_into_an_existing_object",
         ),
+        // Row 10 part 2: `BufferSlot[T]`, in `tests_slot.rs` (the slots are handles that the
+        // harness's `Prog` cannot make either).
+        (
+            "buffer_slot_latch_and_read",
+            "a_latch_installs_the_published_buffer_and_both_tiers_agree",
+        ),
     ];
     let files = [
         include_str!("tests.rs"),
@@ -2535,6 +2578,7 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         include_str!("tests_num.rs"),
         include_str!("tests_sync.rs"),
         include_str!("tests_ring.rs"),
+        include_str!("tests_slot.rs"),
         include_str!("tests_diff.rs"),
     ];
     for (row, test) in covered {

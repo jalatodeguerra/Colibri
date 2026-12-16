@@ -44,8 +44,7 @@
 #   source  Colibri code appended to `prelude` below. It defines `fn row()`, which takes and
 #           returns nothing and loops 100 times where a loop makes the form repeat.
 #
-# Not here, because the construct does not exist yet: `Ring` and the buffer swap (M2), and
-# realtime host functions that return a `Slice` or an existing handle (their C-ABI
+# Not here, because the construct does not exist yet: realtime host functions that return a `Slice` or an existing handle (their C-ABI
 # shims, M1). Each gets its rows with its PR. (`Slice` and `SliceMut` in the interpreter have
 # theirs below.)
 #
@@ -139,6 +138,11 @@ let rb = Ring[bool](capacity: 4)
 let rm = Ring[RingMsg](capacity: 4)
 let rm_in = RingMsg { id: 0, gain: 0.5, on: true }
 let rm_out = RingMsg { id: 0, gain: 0.0, on: false }
+let sl = BufferSlot[float]()
+let sl_first = Buffer[float](8)
+sl_first.fill(0.5)
+sl.publish(sl_first)
+let sl2 = BufferSlot[float]()
 let sh = SyncHolder { level: Atomic[float](0.25), hits: Atomic[int](0), params: ParamValues(4) }
 let buf2 = Buffer[float](64)
 let bf = Buffer[f32](64)
@@ -1640,6 +1644,58 @@ fn row() {
         if rm.try_pop_into(rm_out) { s += 100.0 }
     }
     h.v = s
+}
+'''
+
+[[row]]
+id = "buffer_slot_latch_and_read"
+form = "BufferSlot[T]: latch, current() and swapped() on the audio side (the buffer was published by the main side)"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut s = 0.0
+    for i in 0..100 {
+        if sl.latch() { s += 1000.0 }
+        let c = sl.current()
+        if c.len() > 0 { s += c[i % c.len()] }
+        if sl.swapped() { s += 1.0 }
+    }
+    h.v = s
+}
+'''
+
+[[row]]
+id = "buffer_slot_publish_and_collect"
+form = "BufferSlot[T]: publish and collect, the main thread's half (they move a buffer into a shared block and free the ones given back)"
+status = "refused"
+since = "never"
+refusal = "main_side"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        sl2.publish(Buffer[float](4))
+        sl2.latch()
+        G = sl2.collect()
+    }
+}
+'''
+
+[[row]]
+id = "buffer_slot_new"
+form = "BufferSlot[T](): the allocation of the slot (made outside the real-time path)"
+status = "refused"
+since = "never"
+refusal = "sync_new"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        let s = BufferSlot[float]()
+        if s.swapped() { G = 1 }
+    }
 }
 '''
 

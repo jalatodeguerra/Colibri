@@ -374,6 +374,57 @@ mod audited {
         }
     }
 
+    #[test]
+    fn calls_that_latch_and_read_a_buffer_slot_are_audited_and_allocate_nothing() {
+        // The slot is made, and its buffers published and collected, by the test (the main
+        // side, outside the audited calls); the audited calls latch and read. The comparison with
+        // compiled code needs the handles of an activation, so under `aot` the functions are
+        // interpreter only.
+        let source = "
+    @realtime
+    fn step(s: BufferSlot[float], i: int) -> float {
+        s.latch()
+        let c = s.current()
+        if c.len() == 0 { return -1.0 }
+        return c[i % c.len()]
+    }
+
+    @realtime
+    fn fresh(s: BufferSlot[float]) -> bool => s.swapped()
+
+    test \"slots\" {
+        let s = BufferSlot[float]()
+        assert_eq(step(s, 0), -1.0)
+        assert(!fresh(s))
+        let b = Buffer[float](2)
+        b[0] = 0.5
+        b[1] = 1.5
+        s.publish(b)
+        assert_eq(step(s, 1), 1.5)
+        assert(fresh(s))
+        assert_eq(step(s, 2), 0.5)
+        assert_eq(s.collect(), 0)
+        let c = Buffer[float](1)
+        c[0] = 9.0
+        s.publish(c)
+        assert_eq(step(s, 5), 9.0)
+        assert_eq(s.collect(), 1)
+    }
+    ";
+        let o = run("slot", source, &["--realtime"]);
+        assert_eq!(o.status.code(), Some(0), "{}\n{}", out(&o), err(&o));
+        assert!(out(&o).contains("1 passed, 0 failed"), "{}", out(&o));
+        if cfg!(feature = "aot") {
+            for f in ["step", "fresh"] {
+                assert!(
+                    err(&o).contains(&format!("`{f}` interpreter only: ")),
+                    "{}",
+                    err(&o)
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "aot")]
     #[test]
     fn a_function_that_reads_a_module_value_is_interpreter_only() {

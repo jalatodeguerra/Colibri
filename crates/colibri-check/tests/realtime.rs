@@ -429,6 +429,38 @@ fn atomic_and_param_values_methods_are_accepted_and_construction_is_refused() {
     );
 }
 
+/// `BufferSlot[T]` (design 8.4): the audio side's `latch`, `current` and `swapped` are plain
+/// instructions on a handle in a parameter or a field; `publish` and `collect` are the main
+/// thread's and are refused (they move a buffer and free memory), and making one allocates.
+#[test]
+fn the_audio_side_of_a_buffer_slot_is_accepted_and_the_main_side_is_refused() {
+    let f = accepted(
+        "class Hold { s: BufferSlot[float] }\n\
+         @realtime\nfn f(h: Hold, s: BufferSlot[int], x: Slice[float]) -> float {\n\
+         \x20   let a = s.latch()\n    let k = s.current()\n    let b = s.swapped() && a\n\
+         \x20   let w = h.s.current()\n    h.s.latch()\n\
+         \x20   if b && k.len() > 0 { return w[0] + float(k[0]) + x[0] }\n    return 0.0\n}\nfn main() {}\n",
+    );
+    assert!(f.forms.contains(&Form::BufferSlot), "{:?}", f.forms);
+    refused(
+        "@realtime\nfn f(s: BufferSlot[float], b: Buffer[float]) {\n    s.publish(b)\n}\nfn main() {}\n",
+        &[Kind::MainSide],
+    );
+    refused(
+        "@realtime\nfn f(s: BufferSlot[float]) -> int => s.collect()\nfn main() {}\n",
+        &[Kind::MainSide],
+    );
+    refused(
+        "@realtime\nfn f() -> bool {\n    let s = BufferSlot[float]()\n    return s.swapped()\n}\nfn main() {}\n",
+        &[Kind::SyncNew],
+    );
+    // Not held by a `const`: the const table copies, and a copy would not be shared.
+    refused(
+        "const K = BufferSlot[int]()\n@realtime\nfn f() -> bool => K.latch()\nfn main() {}\n",
+        &[Kind::ModuleState],
+    );
+}
+
 #[test]
 fn the_sync_form_is_a_first_compiler_form() {
     let src = "@realtime\nfn f(a: Atomic[int]) -> int => a.load()\nfn main() {}\n";

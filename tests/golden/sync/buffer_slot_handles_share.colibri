@@ -1,0 +1,30 @@
+// A clone is the same slot; a handle crosses to a task as the same slot.
+fn main() {
+    let slot = BufferSlot[u8]()
+    let alias = slot.clone()
+    print(slot == alias)
+    print(slot == BufferSlot[u8]())
+    let a = Buffer[u8](2)
+    a[0] = 7
+    a[1] = 8
+    alias.publish(a)
+    print(slot.latch())
+    print(slot.current()[1])
+    let t = task.run(fn() {
+        let b = Buffer[u8](1)
+        b[0] = 42
+        slot.publish(b)
+        return 1
+    })
+    print(t.join())
+    print(alias.latch())
+    print(alias.current()[0])
+}
+
+// expect: true
+// expect: false
+// expect: true
+// expect: 8
+// expect: ok(1)
+// expect: true
+// expect: 42

@@ -1,0 +1,27 @@
+// Two publishes before a latch: the audio side gets the newest, the first is never seen and
+// nothing is given back for it.
+fn main() {
+    let slot = BufferSlot[int]()
+    let a = Buffer[int](1)
+    a[0] = 1
+    slot.publish(a)
+    let b = Buffer[int](1)
+    b[0] = 2
+    slot.publish(b)
+    print(slot.latch())
+    print(slot.current()[0])
+    print(slot.collect())
+    // A published buffer can be made again by the main side: a new `Buffer`, a new publish.
+    let c = Buffer[int](2)
+    c[1] = 3
+    slot.publish(c)
+    slot.latch()
+    print(slot.current()[1])
+    print(slot.collect())
+}
+
+// expect: true
+// expect: 2
+// expect: 0
+// expect: 3
+// expect: 1

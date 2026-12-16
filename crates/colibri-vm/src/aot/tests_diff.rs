@@ -702,14 +702,16 @@ const WAITING: [(&str, &str, &str, &str); 8] = [
 
 /// The rows that run through `colibri-std`'s program, because their functions are `math` module
 /// functions that the compiler lowers by name, which only the runtime's program has: their
-/// differential tests are in `crates/colibri-std/tests/math_compiled.rs`; and the `Ring` rows,
-/// whose handles the `Prog` below cannot make: their differential tests are in `tests_ring.rs`
-/// (`tests::every_m1_row_is_covered_or_waits_for_a_named_row` names the test of each).
-const ELSEWHERE: [&str; 4] = [
+/// differential tests are in `crates/colibri-std/tests/math_compiled.rs`; and the `Ring` and
+/// `BufferSlot` rows, whose handles the `Prog` below cannot make: their differential tests are in
+/// `tests_ring.rs` and `tests_slot.rs` (`tests::every_m1_row_is_covered_or_waits_for_a_named_row`
+/// names the test of each).
+const ELSEWHERE: [&str; 5] = [
     "math_module_functions",
     "math_module_functions_that_check_their_arguments",
     "ring_scalars_push_pop",
     "ring_class_push_pop",
+    "buffer_slot_latch_and_read",
 ];
 
 /// Every row of the table that the design lets compiled code run (`since` is not `never`) is run
@@ -938,6 +940,96 @@ fn a_push_that_ignores_a_full_ring_is_seen_in_the_state_of_the_graph() {
     spec.options.mutation = Mutation::RingIgnoreFull;
     let r = run_program(RING_GRAPH, &spec, Setup::default());
     assert!(r.mismatch_count >= 1, "{r:?}");
+}
+
+// ---- BufferSlot[T] in an activated graph ----
+
+/// A processor that keeps two slots in its fields (row 10 part 2): `make_proc` publishes a buffer
+/// to each, latches it (in the interpreter, at activation) and publishes a second that waits. A
+/// compiled `tick` latches and reads, so the first call swaps (the first buffer is given back,
+/// the second becomes current) and the others find nothing new. `total` and `n` are what the
+/// reads gave, and what each slot holds is the rest of the state the runner compares.
+const SLOT_GRAPH: &str = r#"
+class Proc { wave: BufferSlot[float], ids: BufferSlot[int], total: float, n: int }
+fn make_proc() -> Proc {
+    let p = Proc { wave: BufferSlot[float](), ids: BufferSlot[int](), total: 0.0, n: 0 }
+    let a = Buffer[float](3)
+    a[0] = 0.5
+    a[1] = 1.5
+    a[2] = 2.5
+    p.wave.publish(a)
+    p.wave.latch()
+    let b = Buffer[float](2)
+    b[0] = 10.0
+    b[1] = 20.0
+    p.wave.publish(b)
+    let i = Buffer[int](2)
+    i[0] = 7
+    i[1] = 9
+    p.ids.publish(i)
+    return p
+}
+fn tick(p: Proc, x: int) {
+    p.wave.latch()
+    let w = p.wave.current()
+    if w.len() > 0 { p.total += w[(x % w.len() + w.len()) % w.len()] }
+    if p.ids.latch() { p.n += 100 }
+    let k = p.ids.current()
+    if k.len() > 0 { p.n += k[(x % k.len() + k.len()) % k.len()] }
+    if p.wave.swapped() { p.n += 1 }
+}
+"#;
+
+/// The slots of an activated graph hold the same buffers compiled and interpreted: after every
+/// call the runner compares each slot's pending flag, what was given back, `swapped` and the
+/// current buffer's bytes, and again after `deactivate`.
+#[test]
+fn slots_in_an_activated_graph_hold_the_same_buffers_in_both_tiers() {
+    let roots = ["tick"];
+    let mut spec = Spec::new(&roots, &["make_proc"]);
+    spec.activate = Some("make_proc");
+    spec.repeat = 3;
+    spec.cap = 40;
+    let r = run_program(SLOT_GRAPH, &spec, Setup::default());
+    r.assert_clean("slots in a graph");
+    assert_eq!(r.faults, 0, "{r:?}");
+    assert!(r.calls >= 20, "{r:?}");
+}
+
+/// The positive control: a compiled latch that never installs the buffer it took leaves the
+/// slots' bytes as they should be but the reads (`total`, `n`) wrong, which the state of the graph
+/// shows.
+#[test]
+fn a_latch_that_never_installs_is_seen_in_the_state_of_the_graph() {
+    let roots = ["tick"];
+    let mut spec = Spec::new(&roots, &["make_proc"]);
+    spec.activate = Some("make_proc");
+    spec.repeat = 3;
+    spec.cap = 40;
+    spec.options.mutation = Mutation::SlotNoInstall;
+    let r = run_program(SLOT_GRAPH, &spec, Setup::default());
+    assert!(r.mismatch_count >= 1, "{r:?}");
+}
+
+/// The positive control of the state of the slot itself: a compiled latch that installs the new
+/// buffer but never gives the old one back reads everything right (`total` and `n` are the
+/// interpreter's), so only what the runner snapshots of the slot (how many buffers wait in the
+/// return queue) shows it.
+#[test]
+fn a_latch_that_never_gives_the_buffer_back_is_seen_in_the_slot_and_not_in_the_reads() {
+    let roots = ["tick"];
+    let mut spec = Spec::new(&roots, &["make_proc"]);
+    spec.activate = Some("make_proc");
+    spec.repeat = 3;
+    spec.cap = 40;
+    spec.options.mutation = Mutation::SlotNoGiveBack;
+    let r = run_program(SLOT_GRAPH, &spec, Setup::default());
+    assert!(r.count(Miss::State) >= 1, "{r:?}");
+    assert_eq!(
+        r.count(Miss::Result),
+        0,
+        "the reads are right; only the slot differs: {r:?}"
+    );
 }
 
 // ---- the examples ----

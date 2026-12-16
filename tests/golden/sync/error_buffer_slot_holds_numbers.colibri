@@ -1,0 +1,3 @@
+fn main() {
+    print(BufferSlot[str]()) // error: a `BufferSlot` cannot hold `str`
+}

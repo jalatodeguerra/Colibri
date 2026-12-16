@@ -83,6 +83,12 @@ class Msg { id: int, gain: float }
 class Rings { q: Ring[int], m: Ring[Msg] }
 fn make_rings() -> Rings { return Rings { q: Ring[int](capacity: 4), m: Ring[Msg](capacity: 2) } }
 fn feed(q: Ring[int], m: Ring[Msg]) -> int { return q.try_pop_or(0) }
+class Slots { w: BufferSlot[float], i: BufferSlot[int], again: BufferSlot[float] }
+fn make_slots() -> Slots {
+    let s = BufferSlot[float]()
+    return Slots { w: s, i: BufferSlot[int](), again: s }
+}
+fn latch_for(s: BufferSlot[float], i: BufferSlot[int]) -> bool { return s.latch() }
 class BufHold { b: Buffer[float], f: Buffer[f32] }
 fn make_buf() -> BufHold { return BufHold { b: Buffer[float](4), f: Buffer[f32](4) } }
 class CfgB { buf: Buffer[float], n: int }
@@ -1554,4 +1560,132 @@ fn the_ring_check_for_a_parameter_reads_the_plan_and_the_plan_round_trips() {
     for cut in 0..encoded.len() {
         assert!(Plan::decode(&encoded[..cut]).is_err(), "cut at {cut}");
     }
+}
+
+// ---- buffer slots ----
+
+fn slot_value(elem: colibri_core::buf::ElemKind) -> CoValue {
+    CoValue::Sync(SyncHandle::slot(colibri_core::sync::SlotBuf::new(elem)))
+}
+
+#[test]
+fn a_slot_has_the_kind_and_the_element_the_type_declares_and_the_walk_lists_each_once() {
+    use colibri_core::buf::ElemKind;
+    let mut h = proc_harness();
+    // Three fields, two slots: `again` is the same slot as `w`, and it is listed once.
+    let root = build(&mut h, "make_slots");
+    let act = go(&mut h, root).expect("slots of the declared elements");
+    assert_eq!(act.slots().len(), 2, "the walk lists each slot once");
+    let elems: Vec<ElemKind> = act.slots().iter().map(|s| s.elem()).collect();
+    assert!(elems.contains(&ElemKind::F64) && elems.contains(&ElemKind::I64));
+    act.deactivate(&mut h.machine);
+    // Nothing to latch in a graph without slots.
+    let root = build(&mut h, "make_syn");
+    let act = go(&mut h, root).expect("handles");
+    assert!(act.slots().is_empty());
+    act.deactivate(&mut h.machine);
+    // The wrong element, in either field.
+    let cases = [
+        (
+            "a BufferSlot[int] for a BufferSlot[float]",
+            0,
+            ElemKind::I64,
+            "root.w",
+        ),
+        (
+            "a BufferSlot[f32] for a BufferSlot[float]",
+            0,
+            ElemKind::F32,
+            "root.w",
+        ),
+        (
+            "a BufferSlot[float] for a BufferSlot[int]",
+            1,
+            ElemKind::F64,
+            "root.i",
+        ),
+        (
+            "a BufferSlot[u8] for the alias",
+            2,
+            ElemKind::U8,
+            "root.again",
+        ),
+    ];
+    for (what, i, elem, path) in cases {
+        let root = build(&mut h, "make_slots");
+        set(&mut h, &root, i, slot_value(elem));
+        let e = go(&mut h, root).expect_err(what);
+        assert_eq!(e.path, path, "{what}");
+        assert!(
+            matches!(e.reason, Reason::WrongSlotElem { .. }),
+            "{what}: {e}"
+        );
+    }
+    // A handle of another kind, and a number, where a slot is declared.
+    let root = build(&mut h, "make_slots");
+    set(&mut h, &root, 0, syn_handle(colibri_core::sync::KIND_INT));
+    let e = go(&mut h, root).expect_err("an Atomic where a slot is declared");
+    assert_eq!(e.path, "root.w");
+    assert_eq!(
+        e.reason,
+        Reason::WrongHandleKind {
+            expected: colibri_core::sync::KIND_BUFFER_SLOT,
+            found: colibri_core::sync::KIND_INT
+        }
+    );
+    let root = build(&mut h, "make_slots");
+    set(
+        &mut h,
+        &root,
+        0,
+        ring_value(colibri_core::sync::RingShape::scalar(colibri_core::sync::KIND_INT).unwrap()),
+    );
+    let e = go(&mut h, root).expect_err("a ring where a slot is declared");
+    assert!(matches!(e.reason, Reason::WrongHandleKind { .. }), "{e}");
+    let root = build(&mut h, "make_slots");
+    set(&mut h, &root, 1, CoValue::Int(3));
+    let e = go(&mut h, root).expect_err("an int where a slot is declared");
+    assert!(matches!(e.reason, Reason::WrongTag { .. }), "{e}");
+}
+
+#[test]
+fn the_slot_check_for_a_parameter_reads_the_plan_and_a_damaged_element_is_refused() {
+    use crate::activate::Plan;
+    use colibri_core::buf::ElemKind;
+    let h = proc_harness();
+    let latch = h.fn_id("latch_for").0;
+    let plan =
+        Plan::from_program(&h.program, &[]).with_entries(&h.program, &[h.fn_id("latch_for")]);
+    let encoded = plan.encode();
+    let plan = Plan::decode(&encoded).expect("the plan decodes");
+    check_handle_param(&plan, latch, 0, &slot_value(ElemKind::F64)).expect("a BufferSlot[float]");
+    check_handle_param(&plan, latch, 1, &slot_value(ElemKind::I64)).expect("a BufferSlot[int]");
+    for (i, elem) in [(0, ElemKind::I64), (1, ElemKind::F64), (0, ElemKind::U8)] {
+        let e =
+            check_handle_param(&plan, latch, i, &slot_value(elem)).expect_err("the other element");
+        assert!(matches!(e.reason, Reason::WrongSlotElem { .. }), "{e}");
+    }
+    // A cut record is refused, not read.
+    for cut in 0..encoded.len() {
+        assert!(Plan::decode(&encoded[..cut]).is_err(), "cut at {cut}");
+    }
+    // The element byte after the tag (17) is one a buffer has: a plan whose element is no
+    // `ElemKind` is refused, so that no garbage reaches the walk. (Every place that reads `17`
+    // then `3` or `1` is tried; the slot expectations are among them.)
+    let mut refused = 0;
+    for at in 0..encoded.len() - 1 {
+        if encoded[at] == 17 && matches!(encoded[at + 1], 1 | 3) {
+            let mut bad = encoded.clone();
+            bad[at + 1] = 9;
+            if let Err(e) = Plan::decode(&bad)
+                && e.0 == "a damaged slot element"
+            {
+                refused += 1;
+            }
+        }
+    }
+    assert!(
+        refused >= 2,
+        "both slot parameters carry a checked element: {refused}"
+    );
 }
