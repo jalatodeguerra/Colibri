@@ -89,6 +89,7 @@ mod render;
 mod repl;
 mod repl_input;
 mod ringval;
+mod slotval;
 mod syncval;
 #[doc(hidden)]
 pub mod tasks;
@@ -395,6 +396,7 @@ pub use ctx::Incomplete;
 pub use ctx::{Caller, Ctx, Cx, raised_message};
 pub use numbuf::{BufferError, NumBuffer, Sample, Slice, SliceMut};
 pub use ringval::Ring;
+pub use slotval::BufferSlot;
 pub use syncval::{Atomic, AtomicScalar, ParamValues};
 /// The default of [`VmBuilder::native_stack_budget`]: 1 MiB.
 pub const DEFAULT_NATIVE_STACK_BUDGET: usize = colibri_vm::DEFAULT_NATIVE_STACK_BUDGET;

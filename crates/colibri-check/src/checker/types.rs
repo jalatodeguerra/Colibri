@@ -306,6 +306,25 @@ impl<'a> Checker<'a> {
             );
             return Ty::Error;
         }
+        if id == crate::types::BUFFER_SLOT_TYPE {
+            if let Some((elem, at)) = tys.first().zip(args.first())
+                && crate::types::buffer_elem_code(elem).is_none()
+            {
+                let shown = self.show_ty(elem);
+                self.report(
+                    Diagnostic::error(
+                        format!("a `BufferSlot` cannot hold `{shown}`: it hands over a `Buffer`, whose elements are numbers"),
+                        at.span,
+                    )
+                    .with_hint(
+                        "the element type is one of `f32`, `float`, `i32`, `int` and `u8`",
+                    ),
+                );
+                return Ty::Error;
+            }
+            // `current()` gives a `Slice[T]`: the lent-type rules must run.
+            self.slices_named = true;
+        }
         if crate::types::is_slice_type(id) {
             self.slices_named = true;
         }

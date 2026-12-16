@@ -41,6 +41,7 @@ const PRELUDE_CLASSES: &[&str] = &[
     "Atomic",
     "ParamValues",
     "Ring",
+    "BufferSlot",
 ];
 
 /// The prelude classes of thread tasks.

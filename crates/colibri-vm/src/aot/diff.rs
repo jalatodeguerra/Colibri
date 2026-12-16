@@ -305,6 +305,24 @@ impl Walk {
                 self.float(a.get(i).expect("in range"));
             }
         }
+        // A buffer slot: what the audio side sees (swapped, the current buffer's bytes), and what
+        // waits (whether a buffer is pending, how many were given back). The runner is the only
+        // user of the slot while it compares.
+        if let Some(sl) = h.slot_arc() {
+            self.out.push(u64::from(sl.has_pending()));
+            self.out.push(sl.returned() as u64);
+            self.out.push(u64::from(
+                sl.swapped().expect("no audio call is in progress"),
+            ));
+            match sl.current_shared().expect("no audio call is in progress") {
+                Some(p) => {
+                    let bytes = p.to_bytes();
+                    self.out.extend([1, p.len() as u64]);
+                    self.bytes(&bytes);
+                }
+                None => self.out.push(0),
+            }
+        }
         // A ring: its two indices and the words it holds, oldest first (taken with the consumer
         // end, which nothing else uses while the runner compares).
         if let Some(r) = h.ring_arc() {

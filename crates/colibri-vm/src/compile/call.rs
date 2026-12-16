@@ -559,11 +559,19 @@ impl FnCompiler<'_> {
             Builtin::RingPushFrom => SyncKind::RingPush,
             Builtin::RingPopInto => SyncKind::RingPopInto,
             Builtin::RingPopOr => SyncKind::RingPopOr,
+            Builtin::SlotPublish => SyncKind::SlotPublish,
+            Builtin::SlotCollect => SyncKind::SlotCollect,
+            Builtin::SlotLatch => SyncKind::SlotLatch,
+            Builtin::SlotCurrent => SyncKind::SlotCurrent,
+            Builtin::SlotSwapped => SyncKind::SlotSwapped,
             _ => SyncKind::ParamLen,
         };
         // A store and a `set` give no value: the result register is the handle's, which the
         // instruction leaves alone.
-        let gives = !matches!(kind, SyncKind::Store | SyncKind::ParamSet);
+        let gives = !matches!(
+            kind,
+            SyncKind::Store | SyncKind::ParamSet | SyncKind::SlotPublish
+        );
         let d = match dst {
             Some(d) => d,
             None if gives => self.alloc_for(&e.ty),
@@ -677,6 +685,11 @@ impl FnCompiler<'_> {
             | Builtin::RingPushFrom
             | Builtin::RingPopInto
             | Builtin::RingPopOr
+            | Builtin::SlotPublish
+            | Builtin::SlotCollect
+            | Builtin::SlotLatch
+            | Builtin::SlotCurrent
+            | Builtin::SlotSwapped
                 if args.len() == sync_arity(b) + 1 =>
             {
                 self.sync_op(b, args, e, dst)
@@ -1073,7 +1086,12 @@ fn clone_operand(e: &Expr) -> Option<&Expr> {
 /// The number of arguments after the receiver of an `Atomic` or `ParamValues` method.
 fn sync_arity(b: Builtin) -> usize {
     match b {
-        Builtin::AtomicLoad | Builtin::ParamsLen => 0,
+        Builtin::AtomicLoad
+        | Builtin::ParamsLen
+        | Builtin::SlotCollect
+        | Builtin::SlotLatch
+        | Builtin::SlotCurrent
+        | Builtin::SlotSwapped => 0,
         Builtin::AtomicCompareExchange | Builtin::ParamsSet => 2,
         _ => 1,
     }

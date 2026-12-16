@@ -34,6 +34,12 @@ pub trait Sample: Copy + sealed::Sealed + 'static {
     fn to_value(self) -> Inner;
     #[doc(hidden)]
     fn from_value(v: &Inner) -> Option<Self>;
+    /// The element's little-endian bytes, appended (the layout of a buffer's memory).
+    #[doc(hidden)]
+    fn push_le(self, out: &mut Vec<u8>);
+    /// The element of exactly `size_of::<Self>()` little-endian bytes.
+    #[doc(hidden)]
+    fn from_le(bytes: &[u8]) -> Self;
 }
 
 macro_rules! sample {
@@ -49,6 +55,12 @@ macro_rules! sample {
             }
             fn from_value(v: &Inner) -> Option<Self> {
                 $from(v)
+            }
+            fn push_le(self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+            fn from_le(bytes: &[u8]) -> Self {
+                <$t>::from_le_bytes(bytes.try_into().expect("a whole element"))
             }
         }
     };

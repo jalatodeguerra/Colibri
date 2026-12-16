@@ -59,6 +59,9 @@ pub(super) enum Kind {
     /// A reference to a `Ring[T]` handle (a `Value::Sync` of kind `KIND_RING`): the address of the
     /// `SyncHandle`, like [`Kind::Sync`]. The element says what a slot holds (7.4.6, 8.4).
     Ring(RingElem),
+    /// A reference to a `BufferSlot[T]` handle (a `Value::Sync` of kind `KIND_BUFFER_SLOT`): the
+    /// address of the `SyncHandle`, like [`Kind::Sync`]. The element type is the buffers' (8.4).
+    Slot(ElemKind),
     /// A string literal, by its index in the constants of the function: no machine value. It is
     /// the message of a `panic` or an `assert` (the only place a string has a compiled form,
     /// design 6.2), which the compiler turns into the index of the object's table of literals.
@@ -152,6 +155,7 @@ impl fmt::Display for Kind {
             Kind::Ring(RingElem::Int) => f.write_str("a `Ring[int]`"),
             Kind::Ring(RingElem::Float) => f.write_str("a `Ring[float]`"),
             Kind::Ring(RingElem::Obj(t)) => write!(f, "a `Ring` of the class of type {}", t.0),
+            Kind::Slot(e) => write!(f, "a `BufferSlot[{}]`", e.name()),
         }
     }
 }
@@ -242,6 +246,21 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
                 None => {
                     return Err(format!(
                         "`{}` is not an `Atomic` of a `bool`, an `int` or a `float`",
+                        ty.render(&p.types)
+                    ));
+                }
+            }
+        }
+        Ty::Adt(colibri_check::types::BUFFER_SLOT_TYPE, args) => {
+            match args
+                .first()
+                .and_then(colibri_check::types::buffer_elem_code)
+                .and_then(ElemKind::from_u8)
+            {
+                Some(e) => Kind::Slot(e),
+                None => {
+                    return Err(format!(
+                        "`{}` is not a `BufferSlot` of a buffer element type",
                         ty.render(&p.types)
                     ));
                 }
@@ -788,7 +807,14 @@ impl<'a> FnInfo<'a> {
                 table("`len`")?;
                 defs.push((x, Kind::Int));
             }
-            SyncKind::RingPush | SyncKind::RingPopInto | SyncKind::RingPopOr => {
+            SyncKind::RingPush
+            | SyncKind::RingPopInto
+            | SyncKind::RingPopOr
+            | SyncKind::SlotPublish
+            | SyncKind::SlotCollect
+            | SyncKind::SlotLatch
+            | SyncKind::SlotCurrent
+            | SyncKind::SlotSwapped => {
                 return Err(format!("{kind:?} of {}", Kind::Sync(handle)));
             }
         }
@@ -824,6 +850,33 @@ impl<'a> FnInfo<'a> {
                 defs.push((x, e.value()));
             }
             _ => return Err(format!("{kind:?} of {}", Kind::Ring(elem))),
+        }
+        Ok(())
+    }
+
+    /// The kinds of the `BufferSlot` operations the audio side runs (`latch`, `current`,
+    /// `swapped`): the slot in `h` says the element type of the view. `publish` and `collect` are
+    /// the main thread's: no compiled form.
+    fn slot_effect(
+        &self,
+        st: &[Slot],
+        kind: SyncKind,
+        x: Reg,
+        h: Reg,
+        defs: &mut Vec<(Reg, Kind)>,
+    ) -> Result<(), String> {
+        let Kind::Slot(elem) = *rd(st, h)? else {
+            return Err(format!("{kind:?} of {}", rd(st, h)?));
+        };
+        match kind {
+            SyncKind::SlotLatch | SyncKind::SlotSwapped => defs.push((x, Kind::Bool)),
+            SyncKind::SlotCurrent => defs.push((x, Kind::Buf(elem))),
+            _ => {
+                return Err(format!(
+                    "{kind:?} of {}: it is the main thread's half of the swap",
+                    Kind::Slot(elem)
+                ));
+            }
         }
         Ok(())
     }
@@ -1090,6 +1143,17 @@ impl<'a> FnInfo<'a> {
                 h,
                 a,
             } => self.ring_effect(st, kind, x, h, a, &mut defs)?,
+            Op::Sync {
+                kind:
+                    kind @ (SyncKind::SlotPublish
+                    | SyncKind::SlotCollect
+                    | SyncKind::SlotLatch
+                    | SyncKind::SlotCurrent
+                    | SyncKind::SlotSwapped),
+                x,
+                h,
+                ..
+            } => self.slot_effect(st, kind, x, h, &mut defs)?,
             Op::Sync { kind, x, h, a } => self.sync_effect(st, kind, x, h, a, &mut defs)?,
             Op::Builtin { d, base, site } => {
                 let (b, argc) = super::host::builtin_site(&self.chunk, site)?;

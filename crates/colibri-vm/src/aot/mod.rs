@@ -187,6 +187,9 @@ mod tests_ring;
 mod tests_roots;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_slot;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_sync;
 #[cfg(test)]
 #[allow(unsafe_code)]
@@ -234,6 +237,7 @@ pub fn sync_handle_kind(program: &Program, ty: &colibri_check::types::Ty) -> Opt
     match kinds::kind_of(program, ty) {
         Ok(kinds::Kind::Sync(h)) => Some(h.code()),
         Ok(kinds::Kind::Ring(_)) => Some(colibri_core::sync::KIND_RING),
+        Ok(kinds::Kind::Slot(_)) => Some(colibri_core::sync::KIND_BUFFER_SLOT),
         _ => None,
     }
 }

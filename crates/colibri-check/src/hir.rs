@@ -1357,6 +1357,20 @@ pub enum Builtin {
     RingPopInto,
     /// `r.try_pop_or(default)` of a ring of scalars: the oldest element, or `default`.
     RingPopOr,
+    // ---- BufferSlot[T] (real-time design 8.4) ----
+    /// `BufferSlot[T]()`: a new buffer swap. The argument is the element kind (the number of
+    /// `colibri_core::buf::ElemKind`).
+    SlotNew,
+    /// `s.publish(b)`: hands the whole buffer `b` over; `b` is empty afterwards.
+    SlotPublish,
+    /// `s.collect()`: frees the buffers the audio side gave back; how many.
+    SlotCollect,
+    /// `s.latch()`: the audio side takes the newest published buffer (if any); whether it did.
+    SlotLatch,
+    /// `s.current()`: the latched buffer as a `Slice[T]` (empty before the first latch).
+    SlotCurrent,
+    /// `s.swapped()`: whether the last `latch` installed a new buffer.
+    SlotSwapped,
     // ---- ranges and iterators ----
     RangeContains,
     RangeLen,
