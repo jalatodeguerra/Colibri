@@ -14,9 +14,16 @@ mod clean;
 
 // The system allocator is a large share of the time of the allocation-heavy programs (`objs`, `strings`,
 // `map`); mimalloc is faster. Only the binary chooses: a library cannot pick an allocator for its host.
-// It is wrapped by the counters of `colibri test --realtime` (`rtaudit`), which count nothing in any
-// other run.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(feature = "rtaudit")))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// With the `rtaudit` feature (and so with `aot`) it is wrapped by the counters of
+// `colibri test --realtime`. They are a feature of their own because the wrapper is a check in
+// every allocation and free of the process, which a `colibri` that never audits should not pay
+// (measured: +3 to 4 instructions per allocation, 0.5% to 4% of a run, and 540 KB of code when the
+// wrapper is inlined at every allocation site).
+#[cfg(all(not(target_family = "wasm"), feature = "rtaudit"))]
 #[global_allocator]
 static ALLOC: colibri_lang::rtaudit::Audit<mimalloc::MiMalloc> =
     colibri_lang::rtaudit::Audit(mimalloc::MiMalloc);

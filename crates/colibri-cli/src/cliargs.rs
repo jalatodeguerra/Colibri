@@ -218,7 +218,7 @@ pub struct TestExtraArgs {
     /// that allocates or frees anything fails the test, naming the function and the line of the
     /// call. With the `aot` feature each call is also run as compiled code and the results and
     /// faults are compared; without it that is skipped (one line says so). Runs the interpreter
-    /// (no native tier)
+    /// (no native tier). Needs a `colibri` built with the `rtaudit` or the `aot` feature
     #[arg(long, conflicts_with_all = ["leaks", "profile", "profile_rc"])]
     pub realtime: bool,
 }

@@ -353,7 +353,7 @@ fn audit_for(
     }
     if !crate::rtaudit::installed() {
         eprintln!(
-            "error: `--realtime` needs the counting allocator, which this `colibri` does not have installed"
+            "error: `--realtime` needs the allocation counter, which this `colibri` was built without: build it with `--features rtaudit` (the counter and the interpreter) or `--features aot` (and the comparison with compiled code)"
         );
         return Err(ExitCode::from(2));
     }

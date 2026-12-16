@@ -49,7 +49,12 @@ native-test-env = ["colibri-runtime/native-test-env"]
 # `colibri build-rt`: compiles the `@realtime` code of a program to an object file (realtime design 7
 # and 9.4.3). Off by default: the compiler (Cranelift) is a large dependency that the shipped binary,
 # which only runs programs, does not need; without it the command says so.
-aot = ["dep:colibri-vm", "colibri-vm/aot-run", "colibri-runtime/aot"]
+aot = ["dep:colibri-vm", "colibri-vm/aot-run", "colibri-runtime/aot", "rtaudit"]
+# `colibri test --realtime` (realtime design 6.4): the allocator of the binary counts the allocations
+# and frees of the calls a test makes into `@realtime` functions. Off by default (the counter is a
+# check in every allocation and free); `aot` turns it on, and the compiled code is then compared too.
+# On its own it audits with the interpreter only.
+rtaudit = []
 
 [[bin]]
 name = "colibri"

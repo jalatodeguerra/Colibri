@@ -531,7 +531,11 @@ test sample::a gain of two doubles the peak ... ok
 ```
 
 `colibri test --realtime` runs the same test and prints the same thing on standard output (and the
-same JSON with `--json`, and the same exit codes). What it adds:
+same JSON with `--json`, and the same exit codes). It needs a `colibri` built with the allocation
+counter: `cargo build --features rtaudit` (the counter, and the interpreter) or `--features aot`
+(the counter, and the compiled code too, see below). The shipped release has neither, because the
+counter is a check in every allocation of the process; it says so and exits with 2. What the flag
+adds:
 
 - **An allocation counter around each call.** Every call a test makes into a `@realtime` function
   runs with a counter of allocations and frees armed, and a call that allocates or frees anything
@@ -557,7 +561,7 @@ same JSON with `--json`, and the same exit codes). What it adds:
   function that reads a module-level value, or one that returns anything but a number or `bool`,
   runs interpreted only. After the summary `colibri` writes one line to standard error for each
   function: ``realtime: `scale` compared with compiled code (3 calls)`` or ``realtime: `process`
-  interpreter only: ...`` with the reason. A `colibri` without the `aot` feature runs the
+  interpreter only: ...`` with the reason. A `colibri` built with `rtaudit` and without `aot` runs the
   interpreter with the counter and writes one line saying that the comparison with compiled code
   is unavailable (and one line for each function that says it was audited for allocations only).
 
