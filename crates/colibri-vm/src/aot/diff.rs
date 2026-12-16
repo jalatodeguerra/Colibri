@@ -385,8 +385,16 @@ impl Walk {
             CoValue::List(l) => {
                 if !self.seen(Rc::as_ptr(l) as usize) {
                     let items = l.snapshot();
-                    self.out
-                        .extend([10, u64::from(l.guard().is_frozen()), items.len() as u64]);
+                    // The guard's two counters: a `for` that did not let go of its list would
+                    // show here (a faulted call's graph is not compared, see `run_in`).
+                    let (iterations, places) = l.guard().words();
+                    self.out.extend([
+                        10,
+                        u64::from(l.guard().is_frozen()),
+                        u64::from(iterations),
+                        u64::from(places),
+                        items.len() as u64,
+                    ]);
                     for x in &items {
                         self.value(x);
                     }

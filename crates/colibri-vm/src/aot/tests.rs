@@ -2560,6 +2560,12 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
             "defer",
             "every_program_of_the_corpus_runs_the_same_compiled",
         ),
+        // Row 9 part 2: `for x in list`, in the corpus (and `tests_forlist`, which has the focused
+        // tests: the hold, the faults, the budget, the hooks).
+        (
+            "for_in_list_of_scalars",
+            "every_program_of_the_corpus_runs_the_same_compiled",
+        ),
         // Row 10: `Ring[T]`, in `tests_ring.rs` (the rings are handles that the harness's
         // `Prog` cannot make, so the differential tests there make their own).
         (

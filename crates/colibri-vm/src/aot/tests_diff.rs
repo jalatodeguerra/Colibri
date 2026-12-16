@@ -17,8 +17,8 @@ use super::diff::{Miss, Report, Spec, run_generated, run_generated_with, run_pro
 use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
 use super::{
-    tests, tests_activate, tests_buf, tests_const, tests_defer, tests_dyn, tests_num, tests_sync,
-    tests_vec,
+    tests, tests_activate, tests_buf, tests_const, tests_defer, tests_dyn, tests_forlist,
+    tests_num, tests_sync, tests_vec,
 };
 
 /// A program of the corpus.
@@ -520,6 +520,15 @@ fn corpus() -> Vec<Prog> {
         .activated("seeded_chain"),
         Prog::new("defer", &["defer"], tests_defer::SRC, &tests_defer::ROOTS).makers(&["make_log"]),
         Prog::new(
+            "for over a list",
+            &["for_in_list_of_scalars"],
+            tests_forlist::SRC,
+            &tests_forlist::ROOTS,
+        )
+        .makers(&[
+            "ints", "floats", "flags", "cells", "weighs", "make_bag", "nothing",
+        ]),
+        Prog::new(
             "an activated processor",
             &[],
             tests_activate::PROC,
@@ -671,13 +680,7 @@ fn table_rows() -> Vec<(String, String)> {
 /// source with the state passed in), the function to compile, and the text of the refusal. The
 /// test fails when one compiles, and says to move it to a program of [`corpus`]: a waiting row
 /// and a covered row are never the same row.
-const WAITING: [(&str, &str, &str, &str); 5] = [
-    (
-        "for_in_list_of_scalars",
-        "fn f(xs: List[float]) -> float {\n let mut a = 0.0\n for x in xs { a += x }\n return a\n}",
-        "f",
-        "HoldIter",
-    ),
+const WAITING: [(&str, &str, &str, &str); 4] = [
     (
         "f32_and_i32_arithmetic",
         "fn f(i: int) -> float {\n let y = f32(float(i) * 0.5)\n let z = y * y\n return float(z)\n}",
@@ -1170,6 +1173,8 @@ fn generated_programs_run_the_same_compiled() {
 fn the_generated_programs_cover_the_allow_list() {
     let wanted = [
         "for i",
+        ".xs {",
+        ".ns {",
         "while w",
         "{ break }",
         "{ continue }",

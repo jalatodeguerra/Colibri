@@ -1022,23 +1022,28 @@ fn a_realtime_host_function_passes_only_scalars_views_and_handles() {
 
 #[test]
 fn a_form_is_admitted_from_its_milestone_on() {
-    let src = "@realtime\nfn f(xs: List[float]) -> float {\n    let mut a = 0.0\n    for x in xs { a += x }\n    return a\n}\nfn main() {}\n";
     assert_eq!(
         COMPILED_SINCE,
         Since::M1,
         "the tests below assume the first compiler"
     );
-    // `for x in list` is lowered from M2.
+    // `for x in list` of scalars is lowered at M1 (it was M2 until the compiler held the guard).
+    let list = "@realtime\nfn f(xs: List[float]) -> float {\n    let mut a = 0.0\n    for x in xs { a += x }\n    return a\n}\nfn main() {}\n";
+    let f = check(list);
+    assert!(f.errors.is_empty(), "{:?}", f.errors);
+    assert!(f.forms.contains(&Form::ForList));
+    // `none` and `some(object)` of a class are lowered from M2.
+    let src = "class G { g: float = 0.5 }\n@realtime\nfn f(g: G, yes: bool) -> float {\n    let o: Option[G] = if yes { some(g) } else { none }\n    match o {\n        some(x) => { return x.g }\n        none => { return 0.0 }\n    }\n}\nfn main() {}\n";
     let f = check(src);
     assert_eq!(f.kinds, vec![Kind::NotYet], "{:?}", f.errors);
     let m = message(src);
     assert!(
-        m.contains("for over a list of scalars is not yet supported by the compiler (since M2)"),
+        m.contains("none and some(object) is not yet supported by the compiler (since M2)"),
         "{m}"
     );
     let f = check_with(src, &HostEnv::new(), Some(Since::M2));
     assert!(f.errors.is_empty(), "{:?}", f.errors);
-    assert!(f.forms.contains(&Form::ForList));
+    assert!(f.forms.contains(&Form::OptionObject));
     // Strings are M3.
     let s = "@realtime\nfn f(a: str) -> bool => a == \"x\"\nfn main() {}\n";
     assert_eq!(

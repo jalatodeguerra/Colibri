@@ -1141,6 +1141,18 @@ impl<'a, 'b> Em<'a, 'b> {
         self.b.switch_to_block(cont);
     }
 
+    /// Adds `by` (1 or -1) to the iteration count of the list's guard: the low half of the word
+    /// `check_list_writable` reads, whose top bit is the frozen mark.
+    fn guard_count(&mut self, list: Value, by: i64) {
+        let ct = self.ct;
+        let g = self.ld(I64, flags(), list, ct.list_guard);
+        let at = ct.rc_data + ct.guard_iterations;
+        let n = self.ld(I32, flags(), g, at);
+        let k = self.b.ins().iconst(I32, by);
+        let n = self.b.ins().iadd(n, k);
+        self.st(flags(), n, g, at);
+    }
+
     // ---- the `Atomic` and `ParamValues` handles ----
 
     /// The address of the payload of the handle in register `h`: one load of the handle's
@@ -2214,6 +2226,48 @@ impl<'a, 'b> Em<'a, 'b> {
             }
             Op::ReturnUnit => {
                 self.ret(&[]);
+                return Ok(true);
+            }
+            // `for x in list`: the guard's iteration count goes up for the whole loop, so a write
+            // to the list in the body is the held-list fault (`check_list_writable`); the frozen
+            // bit above the count is left alone, as `GuardToken` does (a frozen list may be
+            // iterated). The count cannot reach the interpreter's "too many concurrent
+            // iterations" (2^31 holds of one list) in compiled code: every hold is a live frame
+            // or a loop of one.
+            Op::HoldIter { r } => {
+                let p = self.get(st, r);
+                self.guard_count(p, 1);
+            }
+            Op::Unhold => {
+                let r = self.an.unholds[&pc];
+                let p = self.get(st, r);
+                self.guard_count(p, -1);
+            }
+            // The next item: in range, one step of the budget and the element (as `ListGetAt`,
+            // the index is in range by the compare), the position up by one, and the jump over
+            // the `Jmp` that leaves the loop; out of range, that `Jmp`.
+            Op::ForListNext { d, a } => {
+                let p = self.get(st, a);
+                let pos = self.get(st, a + 1);
+                let len = self.ld(I64, flags(), p, self.ct.list_len);
+                let more = self.b.ins().icmp(IntCC::UnsignedLessThan, pos, len);
+                let (item, done) = (self.block(pc + 2), self.block(pc + 1));
+                let take = self.b.create_block();
+                self.b.ins().brif(more, take, &[], done, &[]);
+                self.b.switch_to_block(take);
+                if self.budget {
+                    let one = self.b.ins().iconst(I64, 1);
+                    self.charge(one, pc);
+                }
+                let buf = self.ld(I64, flags(), p, self.ct.list_ptr);
+                let off = self.b.ins().imul_imm_s(pos, i64::from(self.ct.value_size));
+                let addr = self.b.ins().iadd(buf, off);
+                let k = eff.defs[0].1.clone();
+                self.load_payload(d, &k, addr, 0);
+                let one = self.b.ins().iconst(I64, 1);
+                let next = self.b.ins().iadd(pos, one);
+                self.set(a + 1, &Kind::Int, next);
+                self.b.ins().jump(item, &[]);
                 return Ok(true);
             }
             Op::ListLen { d, l } => {

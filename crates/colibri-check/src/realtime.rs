@@ -161,11 +161,12 @@ impl Form {
             | Form::CallFn
             | Form::Dyn
             | Form::Defer
+            | Form::ForList
             | Form::CallHost
             | Form::NumOps
             | Form::Panic
             | Form::Assert => Since::M1,
-            Form::ForList | Form::NarrowNum | Form::OptionObject => Since::M2,
+            Form::NarrowNum | Form::OptionObject => Since::M2,
             Form::Strings => Since::M3,
         }
     }

@@ -837,20 +837,36 @@ impl Gen {
         let i = self.name("i");
         let views = self.refs_of(|r| !matches!(r, R::Cell | R::Rack | R::Shape));
         let racks = self.refs_of(|r| r == R::Rack);
-        let range = match self.rng.below(6) {
-            0..=2 if !views.is_empty() => {
-                format!(
-                    "0..{}.len()",
-                    views[self.rng.below(views.len() as u64) as usize]
-                )
+        // A loop over the list of a rack binds its elements (the body may write the list: the
+        // held-list fault of both tiers).
+        let over_list = match racks.first() {
+            Some(r) if self.rng.chance(20) => Some(if self.rng.chance(50) {
+                (format!("{r}.xs"), T::Float)
+            } else {
+                (format!("{r}.ns"), T::Int)
+            }),
+            _ => None,
+        };
+        let (range, ty) = match over_list {
+            Some((list, ty)) => (list, ty),
+            None => {
+                let range = match self.rng.below(6) {
+                    0..=2 if !views.is_empty() => {
+                        format!(
+                            "0..{}.len()",
+                            views[self.rng.below(views.len() as u64) as usize]
+                        )
+                    }
+                    3 if !racks.is_empty() => format!("0..{}.xs.len()", racks[0]),
+                    _ => format!("{}..{}", self.rng.below(3), 1 + self.rng.below(7)),
+                };
+                (range, T::Int)
             }
-            3 if !racks.is_empty() => format!("0..{}.xs.len()", racks[0]),
-            _ => format!("{}..{}", self.rng.below(3), 1 + self.rng.below(7)),
         };
         line!(self, "for {i} in {range} {{");
         self.scopes.push(vec![Var {
             name: i,
-            ty: T::Int,
+            ty,
             mutable: false,
         }]);
         self.loops += 1;

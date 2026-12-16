@@ -44,10 +44,12 @@
 //! The numbers the Rust layer puts in `io.budget` (`base + kf * frames + ke * events`, never below
 //! `base`) are the entry's [`BudgetHint`](colibri_rt_abi::BudgetHint) in the object's record,
 //! derived by [`budget`] from the loop structure of the entry's call graph (row 15) and replaceable
-//! by [`BudgetPolicy::overrides`]. A `for` that is not a counted range (`for x in list`, anything
-//! but `for i in a..b`) charges one per back edge, as a `while` does: that is one per iteration, the
-//! exact count, so the guarantee is unchanged (a finite budget stops every runaway loop) and no
-//! hint can weaken it; what the hint decides is only how many iterations the entry is allowed.
+//! by [`BudgetPolicy::overrides`]. A `for` that is not a counted range (anything but
+//! `for i in a..b`) and is not a `for x in list` charges one per back edge, as a `while` does; a
+//! `for x in list` charges one per item, at the item (the interpreter's `ForListNext`). Either is one
+//! per iteration, the exact count, so the guarantee is unchanged (a finite budget stops every
+//! runaway loop) and no hint can weaken it; what the hint decides is only how many iterations the
+//! entry is allowed.
 //! Row 9
 //! also lowers every conversion of the allow-list (`int`, `float`, `f32` and the integer types but
 //! `u64`; `float` to an integer is the `CONVERT` fault for `nan` and out of range), every numeric
@@ -149,7 +151,24 @@
 //! differs from the interpreter's, which is why the differential runner does not compare it and
 //! why the graph is not reused after a fault (design 8.3).
 //!
-//! Not yet (M2 and later): `for x in list` holds, `f32` and the narrow
+//! **`for x in list`** (row 9, part 2; design 7.3). The interpreter's `for` holds the list's guard
+//! for the whole loop (`HoldIter` takes a `GuardToken`, `Unhold` lets go of it), so that a write to
+//! the list from the body, or from anything the body calls, is a panic. Compiled code does the same
+//! on the guard's words, which are in the object: `HoldIter` adds one to the guard's iteration count
+//! (the low half of the first word, the frozen bit above it is left alone, so a frozen list can be
+//! iterated), `Unhold` takes it off, and the one load of that word that every write to a list makes
+//! (`check_list_writable`) is the `HELD_LIST` fault of the line of the write, the interpreter's
+//! `FROZEN_WRITE` check coming first. The bytecode nests the holds of a function, so every `Unhold`
+//! (the ends of the loop, and the `break`, `continue` and `return` that leave it) is paired with its
+//! `HoldIter` at build time ([`kinds::FnInfo::unholds`]); code where two paths meet holding
+//! different lists is a build error. `ForListNext` compares the position register with the length
+//! (the length is read again every trip, as the interpreter does), pays one step of the budget,
+//! loads the element as `ListGetAt` does and goes on. A fault leaves the hold set, as it leaves
+//! every other state (design 8.3): `Activation::restore_guards` stores the recorded words back. The
+//! interpreter's "too many concurrent iterations" (2^31 holds of one list) cannot happen in compiled
+//! code. `for mut` (the place holds, the element written back) has no compiled form.
+//!
+//! Not yet (M2 and later): `f32` and the narrow
 //! integer types (and `u64`) as values of their own, string values (the messages of a `panic`
 //! and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
 
@@ -205,6 +224,9 @@ mod tests_diff;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_dyn;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_forlist;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_hints;

@@ -522,6 +522,9 @@ pub(super) struct FnInfo<'a> {
     pub effs: Vec<Option<Eff>>,
     /// The functions it calls.
     pub calls: BTreeSet<FnId>,
+    /// For each `Unhold` that can be reached, the register of the list whose `HoldIter` it
+    /// pairs with (the compiler nests the holds of a function, so the pairing is static).
+    pub unholds: std::collections::BTreeMap<usize, Reg>,
     /// The module values it reads (`GetGlobal` of a reachable pc): each is folded into the code or
     /// read through the const table, which `compile_with` decides for the whole call graph.
     pub globals: BTreeSet<GlobalId>,
@@ -635,6 +638,7 @@ impl<'a> FnInfo<'a> {
             states: Vec::new(),
             effs: Vec::new(),
             calls: BTreeSet::new(),
+            unholds: std::collections::BTreeMap::new(),
             globals: BTreeSet::new(),
             shims: BTreeSet::new(),
             uses_table: false,
@@ -825,6 +829,57 @@ impl<'a> FnInfo<'a> {
             Some(Site::Lit(l)) => Ok(l),
             _ => Err("a literal test without its literal".into()),
         }
+    }
+
+    /// Pairs every reachable `Unhold` with the `HoldIter` it lets go of: the holds of a function
+    /// are a stack (`break`, `continue` and `return` let go of the ones they leave, in order), so
+    /// a forward pass over the reached code with the list registers held at each point finds it.
+    /// Two paths that arrive with different holds, or an `Unhold` with none, are refused.
+    fn pair_holds(&mut self) -> Result<(), Refusal> {
+        let mut at: Vec<Option<Vec<Reg>>> = vec![None; self.code.len()];
+        at[0] = Some(Vec::new());
+        let mut work = vec![0usize];
+        while let Some(pc) = work.pop() {
+            let mut held = at[pc].clone().expect("a reached pc has its holds");
+            match self.code[pc] {
+                Op::HoldIter { r } => held.push(r),
+                Op::Unhold => {
+                    let Some(r) = held.pop() else {
+                        return Err(self.refusal(pc, "a release of a hold that is not held".into()));
+                    };
+                    if !matches!(
+                        self.states[pc].as_ref().map(|s| &s[usize::from(r)]),
+                        Some(Slot::Is(Kind::List(_)))
+                    ) {
+                        return Err(self.refusal(
+                            pc,
+                            "a hold released after its list register was reused".into(),
+                        ));
+                    }
+                    self.unholds.insert(pc, r);
+                }
+                _ => {}
+            }
+            let succs = self.effs[pc]
+                .as_ref()
+                .map(|e| e.succs.clone())
+                .unwrap_or_default();
+            for s in succs {
+                match &at[s] {
+                    None => {
+                        at[s] = Some(held.clone());
+                        work.push(s);
+                    }
+                    Some(old) if *old != held => {
+                        return Err(
+                            self.refusal(s, "paths that meet holding different lists".into())
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The element kind of a list register, for `ListGetAt` and `ListSetAt`.
@@ -1351,6 +1406,20 @@ impl<'a> FnInfo<'a> {
             Op::GetGlobal { d, g } | Op::GetGlobalChecked { d, g } => {
                 defs.push((d, self.global_kind(g)?))
             }
+            // The loop over a list (`for x in list`): the guard is held for the whole loop, the
+            // position is the register after the list, and a trip pays one step of the budget.
+            // `for mut` (the place holds) has no compiled form.
+            Op::HoldIter { r } => {
+                Self::element(st, r)?;
+                need(st, r + 1, &Int)?;
+            }
+            Op::ForListNext { d, a } => {
+                let el = Self::element(st, a)?;
+                need(st, a + 1, &Int)?;
+                defs.push((d, el));
+                succs = vec![pc + 2, pc + 1];
+            }
+            Op::Unhold => {}
             Op::ListLen { d, l } => {
                 Self::element(st, l)?;
                 defs.push((d, Int));
@@ -1460,6 +1529,7 @@ impl<'a> FnInfo<'a> {
             }
             self.effs[pc] = Some(eff);
         }
+        self.pair_holds()?;
         // A string literal has a compiled form only as the message of a `panic` or an `assert`
         // (a string is a value of M3): every load of one must be read there, from the register
         // it was loaded into.

@@ -249,7 +249,7 @@ fn row() {
 id = "for_in_list_of_scalars"
 form = "for x in list over a List of scalars"
 status = "ok"
-since = "M2"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0.0
