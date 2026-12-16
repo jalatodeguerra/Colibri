@@ -275,6 +275,11 @@ impl Auditor {
         let panicked;
         let interp = match result {
             colibri_runtime::RtResult::Returned(v) => Interp::Returned(v),
+            // The test's own limits (its step budget, its memory limit) stopped the interpreter:
+            // that is not what the function does, and its own panic says so.
+            colibri_runtime::RtResult::Panicked(info) if info.budget || info.memory.is_some() => {
+                return None;
+            }
             colibri_runtime::RtResult::Panicked(info) => {
                 let (function, span) = info
                     .stack

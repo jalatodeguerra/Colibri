@@ -209,6 +209,70 @@ mod audited {
         assert!(out(&o).contains("t::a buffer call"), "{}", out(&o));
     }
 
+    #[test]
+    fn calls_the_runtime_makes_for_the_test_are_audited_too() {
+        // `==` of two objects runs the `Eq` impl from the runtime, and `go f(x)` starts a
+        // coroutine in `f`: neither is a call instruction of the test, and both are audited.
+        let source = "
+    class P { x: int }
+    impl Eq for P {
+        @realtime
+        fn eq(self, o: P) -> bool => self.x == o.x
+    }
+
+    @realtime
+    fn twice(x: int) -> int => x * 2
+
+    test \"through the runtime\" {
+        assert(P { x: 1 } == P { x: 1 })
+        let co = go twice(3)
+        assert_eq(co.join(), 6)
+    }
+    ";
+        let o = run("core", source, &["--realtime"]);
+        assert_eq!(o.status.code(), Some(0), "{}\n{}", out(&o), err(&o));
+        let said = err(&o);
+        if cfg!(feature = "aot") {
+            assert!(said.contains("`P.eq` interpreter only: "), "{said}");
+            assert!(
+                said.contains("`twice` compared with compiled code (1 call)"),
+                "{said}"
+            );
+        } else {
+            assert!(said.contains("`P.eq` audited for allocations"), "{said}");
+            assert!(said.contains("`twice` audited for allocations"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_test_running_out_of_its_budget_in_a_call_is_that_and_not_a_difference() {
+        let source = "
+    @realtime
+    fn spin(n: int) -> int {
+        let mut s = 0
+        let mut i = 0
+        while i < n {
+            s += i % 7
+            i += 1
+        }
+        return s
+    }
+
+    test \"long\" {
+        assert(spin(1000000) > 0)
+    }
+    ";
+        let o = run("budget", source, &["--realtime", "--budget", "1000"]);
+        assert_eq!(o.status.code(), Some(1), "{}\n{}", out(&o), err(&o));
+        let text = out(&o);
+        assert!(
+            text.contains("the instruction budget is exhausted"),
+            "{text}"
+        );
+        assert!(text.contains("--budget"), "{text}");
+        assert!(!text.contains("realtime audit"), "{text}");
+    }
+
     #[cfg(feature = "aot")]
     #[test]
     fn what_cannot_be_compared_is_reported_as_interpreter_only_and_does_not_fail() {

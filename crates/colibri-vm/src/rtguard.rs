@@ -408,6 +408,17 @@ impl Eq for P {
     fn eq(self, o: P) -> bool => self.x == o.x
 }
 fn same_p(a: int, b: int) -> bool => P { x: a } == P { x: b }
+@realtime
+fn spin(n: int) -> int {
+    let mut s = 0
+    let mut i = 0
+    while i < n {
+        s += i % 7
+        i += 1
+    }
+    return s
+}
+fn spinning(n: int) -> int => spin(n)
 fn spawned(a: int) -> int {
     let co = go twice(a)
     return co.join()
@@ -589,6 +600,25 @@ fn spawned(a: int) -> int {
             .expect_err("the verdict");
         assert_eq!(err.message, "audited");
         assert_eq!(err.stack[0].function, "same_p");
+    }
+
+    #[test]
+    fn a_verdict_does_not_replace_the_panic_of_an_exhausted_budget() {
+        // The host must see that the budget ran out (the test's limit, not the function's
+        // doing): the verdict on such a call is dropped.
+        use colibri_core::engine::Engine;
+        let mut r = rig(true);
+        *r.rec.verdict.borrow_mut() = Some("a verdict".to_string());
+        r.m.core_mut().set_instruction_budget(Some(500));
+        let err = r
+            .call("spinning", vec![Value::Int(1_000_000)])
+            .expect_err("out of budget");
+        assert!(err.budget, "{}", err.message);
+        assert_ne!(err.message, "a verdict");
+        assert_eq!(
+            r.events()[2],
+            format!("after spin panicked {}", err.message)
+        );
     }
 
     #[test]
