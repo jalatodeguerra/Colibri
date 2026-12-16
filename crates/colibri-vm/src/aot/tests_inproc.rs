@@ -282,7 +282,6 @@ fn loud(x: int) -> int {
         &|s| line_in(&sources, s),
         &Options::default(),
     )
-    .err()
-    .expect("refused");
+    .expect_err("refused");
     assert_eq!(msg, super::inproc::describe(&err));
 }
