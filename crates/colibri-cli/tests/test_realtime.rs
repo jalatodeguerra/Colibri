@@ -245,6 +245,33 @@ mod audited {
     }
 
     #[test]
+    fn a_buffer_given_as_input_and_output_is_compared_in_place() {
+        // The guide's `gain(b, b, 2.0)`: the compiled run gets one copy for both parameters.
+        let source = "
+    @realtime
+    fn gain(inp: Slice[float], out: SliceMut[float], g: float) {
+        for i in 0..inp.len() { out[i] = inp[i] * g }
+    }
+
+    test \"in place\" {
+        let b = Buffer[float](4)
+        for i in 0..4 { b[i] = float(i) }
+        gain(b, b, 2.0)
+        assert_eq(b[3], 6.0)
+    }
+    ";
+        let o = run("inplace", source, &["--realtime"]);
+        assert_eq!(o.status.code(), Some(0), "{}\n{}", out(&o), err(&o));
+        if cfg!(feature = "aot") {
+            assert!(
+                err(&o).contains("`gain` compared with compiled code (1 call)"),
+                "{}",
+                err(&o)
+            );
+        }
+    }
+
+    #[test]
     fn the_test_running_out_of_its_budget_in_a_call_is_that_and_not_a_difference() {
         let source = "
     @realtime

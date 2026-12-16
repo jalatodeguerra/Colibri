@@ -81,7 +81,7 @@ pub enum Interp<'a> {
 }
 
 /// The arguments of one call in the form the compiled function takes them, with copies of the
-/// buffers (the compiled run writes to the copies).
+/// buffers (the compiled run writes to the copies; a buffer given twice has one copy).
 pub struct Case {
     words: Vec<u64>,
     /// The buffers the test gave and their copies, in the order of the parameters.
@@ -200,7 +200,12 @@ impl Native {
                 (Value::Float(f), Ty::Float) => words.push(f.to_bits()),
                 (Value::Bool(b), Ty::Bool) => words.push(u64::from(*b)),
                 (Value::Buf(b), Ty::Adt(id, _)) if is_buffer_family(*id) => {
-                    let copy = b.duplicate();
+                    // The same buffer given twice (`gain(b, b, 2.0)`, in place) is one copy
+                    // given twice: the compiled run sees the aliasing the interpreter does.
+                    let copy = match buffers.iter().find(|(given, _)| Rc::ptr_eq(given, b)) {
+                        Some((_, copy)) => Rc::clone(copy),
+                        None => b.duplicate(),
+                    };
                     words.extend(view_words(&copy));
                     buffers.push((Rc::clone(b), copy));
                 }

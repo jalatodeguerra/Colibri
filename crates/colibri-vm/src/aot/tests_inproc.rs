@@ -139,6 +139,9 @@ fn scale(b: Buffer[float], k: float) -> float {
 fn lower(b: Buffer[float]) {
     for i in 0..b.len() { b[i] = b[i] - 1.0 }
 }
+fn gain(inp: Slice[float], out: SliceMut[float], g: float) {
+    for i in 0..inp.len() { out[i] = inp[i] * g }
+}
 ";
 
 #[test]
@@ -319,4 +322,26 @@ fn a_panic_is_compared_by_the_message_its_aux_names() {
         &mutated(Mutation::WrongAux),
     );
     assert!(msg.contains("names no message"), "{msg}");
+}
+
+#[test]
+fn a_buffer_given_twice_is_one_buffer_in_the_compiled_run_too() {
+    // In place, as the guide shows it: the interpreter reads what it wrote, and so must the
+    // compiled run (two copies would read the old values and leave the first copy as it was).
+    let b = floats(4, |i| i as f64 + 1.0);
+    agrees(
+        BUFS,
+        "gain",
+        &[Value::Buf(Rc::clone(&b)), Value::Buf(b), Value::Float(2.0)],
+    );
+    // Two buffers stay two.
+    agrees(
+        BUFS,
+        "gain",
+        &[
+            Value::Buf(floats(4, |i| i as f64)),
+            Value::Buf(floats(4, |_| 0.0)),
+            Value::Float(2.0),
+        ],
+    );
 }
