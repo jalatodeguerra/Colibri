@@ -1,0 +1,5 @@
+fn main() {
+    let r = Ring[int](capacity: 4)
+    let mut x = 0
+    r.try_pop_into(x) // error: `Ring[int]` has no method `try_pop_into`
+}

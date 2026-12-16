@@ -1,0 +1,36 @@
+// A class goes in by its fields and comes out into an object that already exists.
+class Msg { id: int, gain: float, on: bool }
+
+fn main() {
+    let r = Ring[Msg](capacity: 4)
+    let slot = Msg { id: 0, gain: 0.0, on: false }
+    print(r.try_pop_into(slot))
+    print(r.try_push_from(Msg { id: 7, gain: -0.5, on: true }))
+    print(r.try_push_from(Msg { id: 8, gain: 2.5, on: false }))
+    print(r.try_pop_into(slot))
+    print(slot.id)
+    print(slot.gain)
+    print(slot.on)
+    let keep = slot
+    print(r.try_pop_into(slot))
+    // the same object was written again: `keep` is `slot`
+    print(keep.id)
+    print(keep.gain)
+    print(keep.on)
+    print(r.try_pop_into(slot))
+    print(keep.id)
+}
+
+// expect: false
+// expect: true
+// expect: true
+// expect: true
+// expect: 7
+// expect: -0.5
+// expect: true
+// expect: true
+// expect: 8
+// expect: 2.5
+// expect: false
+// expect: false
+// expect: 8

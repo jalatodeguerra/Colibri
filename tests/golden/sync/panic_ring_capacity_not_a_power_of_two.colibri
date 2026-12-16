@@ -1,0 +1,8 @@
+fn main() {
+    print(Ring[int](capacity: 4).try_pop_or(1))
+    let r = Ring[int](capacity: 6)
+    print(r.try_pop_or(1))
+}
+
+// expect: 1
+// panic: a `Ring` capacity must be a power of two, found 6

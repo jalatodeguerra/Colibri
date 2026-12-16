@@ -189,6 +189,8 @@ const NOOP_HOOKS: colibri_rt_abi::rt::TsanHooks = colibri_rt_abi::rt::TsanHooks 
     func_exit: noop_exit,
     read: [noop_access; 5],
     write: [noop_access; 5],
+    acquire: noop_access,
+    release: noop_access,
 };
 
 /// What a test adds to the plain harness: the interfaces of a host, the interpreter's side of its

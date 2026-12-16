@@ -5,7 +5,7 @@ use colibri_syntax::ast::{self, ExprKind};
 use colibri_syntax::{Diagnostic, Span};
 
 use crate::body::FnCtx;
-use crate::hir::{self, Builtin, Callee, Expr};
+use crate::hir::{self, Builtin, Callee, Expr, TypeDefKind};
 use crate::infer::VarKind;
 use crate::sendable::SendOrigin;
 use crate::types::Ty;
@@ -113,7 +113,7 @@ impl FnCtx<'_, '_> {
                 };
                 if !matches!(
                     id.name.as_str(),
-                    "List" | "Map" | "Set" | "Channel" | "Buffer" | "Atomic"
+                    "List" | "Map" | "Set" | "Channel" | "Buffer" | "Atomic" | "Ring"
                 ) || self.lookup_local(&id.name).is_some()
                     || self.ck.values.contains_key(&id.name)
                 {
@@ -127,6 +127,9 @@ impl FnCtx<'_, '_> {
                 }
                 if id.name == "Atomic" {
                     return Some(self.check_atomic_new(callee, args, span));
+                }
+                if id.name == "Ring" {
+                    return Some(self.check_ring_new(callee, args, span));
                 }
                 Some(self.check_empty_constructor(callee, &id.name, args, span))
             }
@@ -164,6 +167,14 @@ impl FnCtx<'_, '_> {
                         Some(self.error_expr(span))
                     }
                     "ParamValues" => Some(self.check_param_values_new(args, span)),
+                    "Ring" => {
+                        self.check_args_loosely(args);
+                        self.ck.report(
+                            Diagnostic::error("`Ring` needs its type to be made", callee.span)
+                                .with_hint("write the type: `Ring[float](capacity: 256)`"),
+                        );
+                        Some(self.error_expr(span))
+                    }
                     "Shared" => Some(self.check_shared_new(args, expected, span)),
                     "Mutex" => Some(self.check_mutex_new(args, expected, span)),
                     "CoGroup" | "Signal" => {
@@ -468,6 +479,125 @@ impl FnCtx<'_, '_> {
             span,
         );
         self.builtin_call(Builtin::AtomicNew, vec![init, kind], ty, span)
+    }
+
+    /// `Ring[T](capacity: n)` (real-time design 8.4): a bounded single-producer single-consumer
+    /// queue with room for `n` elements, a power of two. `T` is a `bool`, an `int`, a `float` or a
+    /// class whose fields are those (the resolver says so for another type of scalar; the
+    /// fields of a class are checked here, where they are known). A plug-in's rings come from
+    /// the host (`Link`); this makes one for tests and plain programs.
+    fn check_ring_new(&mut self, callee: &ast::Expr, args: &[ast::Arg], span: Span) -> Expr {
+        let Some(texpr) = expr_as_type(callee) else {
+            self.check_args_loosely(args);
+            self.ck
+                .report(Diagnostic::error("expected a type here", callee.span));
+            return self.error_expr(span);
+        };
+        let ty = self.ck.resolve_type(&texpr);
+        let Ty::Adt(crate::types::RING_TYPE, a) = &ty else {
+            self.check_args_loosely(args);
+            if !ty.is_error() {
+                self.ck.report(Diagnostic::error(
+                    "`Ring` takes one type: the type of its elements",
+                    callee.span,
+                ));
+            }
+            return self.error_expr(span);
+        };
+        let Some(elem) = a.first().cloned() else {
+            self.check_args_loosely(args);
+            return self.error_expr(span);
+        };
+        let shape = match self.ring_shape(&elem) {
+            Ok(s) => s,
+            Err(why) => {
+                self.check_args_loosely(args);
+                self.ck.report(
+                    Diagnostic::error(why, callee.span).with_hint(
+                        "a `Ring` holds a `bool`, an `int`, a `float`, or an instance of a class whose fields are those",
+                    ),
+                );
+                return self.error_expr(span);
+            }
+        };
+        let [arg] = args else {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error(
+                    format!(
+                        "`Ring` takes one argument, its capacity, found {}",
+                        args.len()
+                    ),
+                    span,
+                )
+                .with_hint("write `Ring[float](capacity: 256)`"),
+            );
+            return self.error_expr(span);
+        };
+        if arg.name.as_ref().is_none_or(|n| n.name != "capacity") {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error("`Ring` takes its capacity by name, `capacity`", span)
+                    .with_hint("write `Ring[float](capacity: 256)`"),
+            );
+            return self.error_expr(span);
+        }
+        let cap = self.check_expr(&arg.value, Some(&Ty::INT));
+        let reason = Some((
+            arg.value.span,
+            "the capacity is a number of elements".to_string(),
+        ));
+        if !self.expect(&cap, &Ty::INT, reason) {
+            return self.error_expr(span);
+        }
+        let lit =
+            |this: &mut Self, v: i64| this.mk(hir::ExprKind::Lit(hir::Lit::Int(v)), Ty::INT, span);
+        let (count, codes) = (lit(self, shape.0), lit(self, shape.1));
+        self.builtin_call(Builtin::RingNew, vec![cap, count, codes], ty, span)
+    }
+
+    /// The shape of the elements of a `Ring[elem]` as the two numbers `RingNew` takes: the count
+    /// of words (plus 256 for a class) and the kind of each word, two bits each (1 `bool`,
+    /// 2 `int`, 3 `float`); or why `elem` is not allowed.
+    fn ring_shape(&self, elem: &Ty) -> Result<(i64, i64), String> {
+        let code = |t: &Ty| crate::types::atomic_kind_code(t).map(i64::from);
+        if let Some(c) = code(elem) {
+            return Ok((1, c));
+        }
+        let shown = self.show(elem);
+        let Ty::Adt(id, targs) = elem else {
+            return Err(format!("a `Ring` cannot hold `{shown}`"));
+        };
+        let def = &self.ck.types[id.0 as usize];
+        let is_user_class = id.0 >= crate::types::FIRST_USER_TYPE
+            && matches!(def.kind, TypeDefKind::Class { .. })
+            && targs.is_empty()
+            && def.params.is_empty();
+        if !is_user_class {
+            return Err(format!("a `Ring` cannot hold `{shown}`"));
+        }
+        let fields = def.fields();
+        if fields.is_empty() || fields.len() > crate::types::RING_MAX_FIELDS {
+            return Err(format!(
+                "a `Ring` of `{shown}` needs a class of 1 to {} fields, `{shown}` has {}",
+                crate::types::RING_MAX_FIELDS,
+                fields.len()
+            ));
+        }
+        let mut codes = 0i64;
+        for (i, f) in fields.iter().enumerate() {
+            match code(&f.ty).filter(|_| !f.weak) {
+                Some(c) => codes |= c << (2 * i),
+                None => {
+                    return Err(format!(
+                        "a `Ring` of `{shown}` needs fields that are numbers or `bool`s, but `{}` is a `{}`",
+                        f.name,
+                        self.show(&f.ty)
+                    ));
+                }
+            }
+        }
+        Ok((fields.len() as i64 | 256, codes))
     }
 
     /// `ParamValues(n)` (real-time design 8.4): a table of `n` parameters, all `0.0`. A plug-in

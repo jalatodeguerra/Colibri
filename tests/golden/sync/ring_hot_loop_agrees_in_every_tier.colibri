@@ -1,0 +1,28 @@
+// A producer and a consumer on one thread, in a hot loop: the same answer in every tier.
+class Ev { t: int, v: float }
+
+fn pump(r: Ring[Ev], inbox: Ring[int], n: int) -> float {
+    let out = Ev { t: 0, v: 0.0 }
+    let mut s = 0.0
+    let mut i = 0
+    while i < n {
+        if r.try_push_from(Ev { t: i, v: float(i) * 0.5 }) { s += 1.0 }
+        if i % 3 == 0 {
+            if r.try_pop_into(out) { s += out.v + float(out.t) }
+        }
+        if inbox.try_push_from(i) { s += 0.25 }
+        s += float(inbox.try_pop_or(-1)) * 0.001
+        i += 1
+    }
+    return s
+}
+
+fn main() {
+    let r = Ring[Ev](capacity: 16)
+    let q = Ring[int](capacity: 4)
+    print(pump(r, q, 1000))
+    print(pump(r, q, 1000))
+}
+
+// expect: 228665.00000000003
+// expect: 250334.0

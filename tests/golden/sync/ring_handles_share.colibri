@@ -1,0 +1,31 @@
+// A clone is the same queue, and a handle crosses to a task as the same queue.
+fn main() {
+    let r = Ring[int](capacity: 8)
+    let c = r.clone()
+    print(r == c)
+    print(c.try_push_from(5))
+    print(r.try_pop_or(0))
+    print(r == Ring[int](capacity: 8))
+    let t = task.run(fn() {
+        let mut n = 0
+        while n < 3 {
+            if r.try_push_from(100 + n) { n += 1 }
+        }
+        return n
+    })
+    print(t.join())
+    print(c.try_pop_or(0))
+    print(c.try_pop_or(0))
+    print(c.try_pop_or(0))
+    print(c.try_pop_or(0))
+}
+
+// expect: true
+// expect: true
+// expect: 5
+// expect: false
+// expect: ok(3)
+// expect: 100
+// expect: 101
+// expect: 102
+// expect: 0

@@ -1,0 +1,4 @@
+fn main() {
+    let r = Ring[int](capacity: 4)
+    r.try_push_from(1.5) // error: expected `int`
+}

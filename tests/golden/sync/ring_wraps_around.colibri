@@ -1,0 +1,18 @@
+// One in and one out, many times: the slots are reused and the order never breaks.
+class P { a: int, b: int }
+
+fn main() {
+    let r = Ring[P](capacity: 2)
+    let out = P { a: 0, b: 0 }
+    let mut bad = 0
+    for i in 0..1000 {
+        if !r.try_push_from(P { a: i, b: i * 2 }) { bad += 1 }
+        if !r.try_pop_into(out) { bad += 1 }
+        if out.a != i || out.b != i * 2 { bad += 1 }
+    }
+    print(bad)
+    print(out.a)
+}
+
+// expect: 0
+// expect: 999

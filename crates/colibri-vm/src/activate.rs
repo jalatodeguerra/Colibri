@@ -86,8 +86,8 @@ use std::rc::Rc;
 
 use colibri_check::hir::{FieldDef, Program, TypeDefKind};
 use colibri_check::types::{
-    ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE, Ty, TypeId,
-    VARIANT_NONE, VARIANT_SOME, is_slice_type,
+    ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE, RING_TYPE,
+    Ty, TypeId, VARIANT_NONE, VARIANT_SOME, is_slice_type,
 };
 use colibri_core::buf::ElemKind;
 use colibri_core::dispatch::Tables;
@@ -243,6 +243,9 @@ pub enum Reason {
     WrongClass { expected: String, found: String },
     /// A `Sync` handle whose kind is not the declared type's.
     WrongHandleKind { expected: u32, found: u32 },
+    /// A `Ring` whose slots are not those of the declared element type (another number of words
+    /// or another kind of word, or a scalar where a class is declared).
+    WrongRingShape { expected: String, found: String },
     /// A handle of a type with no compiled form (an `Atomic` of something but `bool`, `int`,
     /// `float`).
     UnsupportedHandle(String),
@@ -333,6 +336,10 @@ impl fmt::Display for Reason {
             Reason::WrongHandleKind { expected, found } => write!(
                 f,
                 "holds a handle of kind {found}, the declared type needs kind {expected}"
+            ),
+            Reason::WrongRingShape { expected, found } => write!(
+                f,
+                "holds a `Ring` of {found}, the declared type needs {expected}"
             ),
             Reason::UnsupportedHandle(ty) => {
                 write!(f, "`{ty}` has no compiled form")
@@ -438,6 +445,54 @@ pub enum Expect {
     Buf(ElemKind),
     /// A `Sync` handle of this kind (`colibri_core::sync::KIND_*`, [`handle_kind`]).
     Handle(u32),
+    /// A `Ring` handle whose slots are `count` words (plus 256 for a class element), the kind of
+    /// each as two bits of `codes` (`colibri_core::sync::RingShape::decode`).
+    Ring { count: u32, codes: u64 },
+}
+
+/// The slot shape a `Ring[T]` of type `ty` must have, as the two numbers of [`Expect::Ring`], or
+/// why the element type has no compiled form (design 8.4: a number, a `bool`, or a non-generic
+/// class whose fields are those).
+fn ring_expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
+    let Ty::Adt(_, args) = ty else {
+        return Err(Reason::UnsupportedHandle(ty.render(&program.types)));
+    };
+    let unsupported = || Reason::UnsupportedHandle(ty.render(&program.types));
+    let code = |t: &Ty| match t {
+        Ty::Bool => Some(1u64),
+        Ty::Int(IntTy::I64) => Some(2),
+        Ty::Float => Some(3),
+        _ => None,
+    };
+    match args.as_slice() {
+        [t] if code(t).is_some() => Ok(Expect::Ring {
+            count: 1,
+            codes: code(t).unwrap_or(0),
+        }),
+        [Ty::Adt(id, a)] if a.is_empty() && id.0 >= FIRST_USER_TYPE => {
+            let def = program.types.get(id.0 as usize).ok_or_else(unsupported)?;
+            let fields = def.fields();
+            if !matches!(def.kind, TypeDefKind::Class { .. })
+                || !def.params.is_empty()
+                || fields.is_empty()
+                || fields.len() > colibri_check::types::RING_MAX_FIELDS
+            {
+                return Err(unsupported());
+            }
+            let mut codes = 0u64;
+            for (i, f) in fields.iter().enumerate() {
+                match code(&f.ty).filter(|_| !f.weak) {
+                    Some(c) => codes |= c << (2 * i),
+                    None => return Err(unsupported()),
+                }
+            }
+            Ok(Expect::Ring {
+                count: fields.len() as u32 | 256,
+                codes,
+            })
+        }
+        _ => Err(unsupported()),
+    }
 }
 
 /// The handle kind number (the layout contract's `sync.kind.*`: `colibri_core::sync::KIND_BOOL`,
@@ -457,6 +512,7 @@ pub fn handle_kind(ty: &Ty) -> Option<u32> {
             _ => None,
         },
         Ty::Adt(PARAM_VALUES_TYPE, _) => Some(KIND_PARAMS),
+        Ty::Adt(RING_TYPE, _) => Some(colibri_core::sync::KIND_RING),
         _ => None,
     }
 }
@@ -502,6 +558,7 @@ pub fn expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
             }
         }
         Ty::Adt(id, _) if is_slice_type(*id) => return refused("a lent slice"),
+        Ty::Adt(id, _) if *id == RING_TYPE => ring_expectation(program, ty)?,
         Ty::Adt(id, _) if *id == ATOMIC_TYPE || *id == PARAM_VALUES_TYPE => match handle_kind(ty) {
             Some(k) => Expect::Handle(k),
             None => return Err(Reason::UnsupportedHandle(ty.render(&program.types))),
@@ -931,6 +988,24 @@ impl<'a> Walk<'a> {
                     at,
                     Reason::WrongHandleKind {
                         expected: *want,
+                        found: h.kind(),
+                    },
+                )),
+                _ => Err(self.mismatch(at, &v, ty)),
+            },
+            Expect::Ring { count, codes } => match &v {
+                Value::Sync(h) if h.kind() == colibri_core::sync::KIND_RING => {
+                    match ring_shape_problem(h, *count, *codes) {
+                        None => Ok(v.clone()),
+                        Some((expected, found)) => {
+                            Err(self.err(at, Reason::WrongRingShape { expected, found }))
+                        }
+                    }
+                }
+                Value::Sync(h) => Err(self.err(
+                    at,
+                    Reason::WrongHandleKind {
+                        expected: colibri_core::sync::KIND_RING,
                         found: h.kind(),
                     },
                 )),
@@ -2032,6 +2107,40 @@ fn keep_displaced(displaced: &mut Vec<Value>, old: Value, new_at: Option<usize>)
     }
 }
 
+/// `None` when the slots of the ring in `h` are what [`Expect::Ring`] says; else the two shapes,
+/// as text.
+fn ring_shape_problem(
+    h: &colibri_core::sync::SyncHandle,
+    count: u32,
+    codes: u64,
+) -> Option<(String, String)> {
+    use colibri_core::sync::RingShape;
+    let describe = |s: &RingShape| {
+        let words: Vec<&str> = s
+            .kinds()
+            .map(|k| match k {
+                1 => "bool",
+                2 => "int",
+                _ => "float",
+            })
+            .collect();
+        format!(
+            "{} of ({})",
+            if s.is_class() { "a class" } else { "a scalar" },
+            words.join(", ")
+        )
+    };
+    let want = RingShape::decode(i64::from(count), codes as i64);
+    let have = h.ring_arc().map(|r| r.shape().clone());
+    match (want, have) {
+        (Some(w), Some(f)) if w == f => None,
+        (w, f) => Some((
+            w.map_or_else(|| "a damaged shape".to_string(), |w| describe(&w)),
+            f.map_or_else(|| "no queue".to_string(), |f| describe(&f)),
+        )),
+    }
+}
+
 /// The handle check for a parameter of an entry point: a `Sync` handle that the host passes at
 /// the call (an `Atomic`, a `ParamValues`) must have the kind its declared type needs, because
 /// compiled code never reads `kind` (design 7.4.1). The graph's own handles are checked by
@@ -2060,6 +2169,26 @@ pub fn check_handle_param(
     };
     let want = match &param.expect {
         Ok(Expect::Handle(k)) => *k,
+        Ok(Expect::Ring { count, codes }) => {
+            return match v {
+                Value::Sync(h) if h.kind() == colibri_core::sync::KIND_RING => {
+                    match ring_shape_problem(h, *count, *codes) {
+                        None => Ok(()),
+                        Some((expected, found)) => {
+                            Err(fail(Reason::WrongRingShape { expected, found }))
+                        }
+                    }
+                }
+                Value::Sync(h) => Err(fail(Reason::WrongHandleKind {
+                    expected: colibri_core::sync::KIND_RING,
+                    found: h.kind(),
+                })),
+                other => Err(fail(Reason::WrongTag {
+                    expected: param.ty.clone(),
+                    found: tag_name(other),
+                })),
+            };
+        }
         Ok(_) => return Err(fail(Reason::UnsupportedHandle(param.ty.clone()))),
         Err(reason) => return Err(fail(reason.clone())),
     };

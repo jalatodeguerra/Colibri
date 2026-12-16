@@ -64,9 +64,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::heap::OutOfBounds;
+use crate::heap::{ClassObj, OutOfBounds};
 use crate::portable::CrossesAsIs;
 use crate::value::Value;
+
+mod ring;
+pub use ring::{
+    MAX_RING_CAPACITY, MAX_RING_FIELDS, MAX_RING_WORDS, RingBuf, RingBusy, RingError, RingShape,
+};
 
 /// The kind of a handle whose cell holds a `bool` (`Atomic[bool]`): bits 0 and 1.
 pub const KIND_BOOL: u32 = 1;
@@ -77,8 +82,11 @@ pub const KIND_FLOAT: u32 = 3;
 /// `ParamValues`: an [`AtomicArray`] of `f64` bits.
 pub const KIND_PARAMS: u32 = 4;
 
+/// `Ring[T]`: a [`RingBuf`], the bounded single-producer single-consumer queue of design 8.4.
+pub const KIND_RING: u32 = 5;
+
 /// Every kind, in order (the layout contract names them).
-pub const KINDS: [u32; 4] = [KIND_BOOL, KIND_INT, KIND_FLOAT, KIND_PARAMS];
+pub const KINDS: [u32; 5] = [KIND_BOOL, KIND_INT, KIND_FLOAT, KIND_PARAMS, KIND_RING];
 
 /// The payload of an `Atomic[T]`: one atomic word.
 #[repr(C)]
@@ -193,6 +201,7 @@ impl AtomicArray {
 pub enum SyncOwner {
     Cell(Arc<AtomicCell>),
     Array(Arc<AtomicArray>),
+    Ring(Arc<RingBuf>),
 }
 
 impl SyncOwner {
@@ -200,6 +209,7 @@ impl SyncOwner {
         match self {
             SyncOwner::Cell(a) => Arc::as_ptr(a).cast(),
             SyncOwner::Array(a) => Arc::as_ptr(a).cast(),
+            SyncOwner::Ring(a) => Arc::as_ptr(a).cast(),
         }
     }
 
@@ -208,6 +218,7 @@ impl SyncOwner {
         match self {
             SyncOwner::Cell(_) => matches!(kind, KIND_BOOL | KIND_INT | KIND_FLOAT),
             SyncOwner::Array(_) => kind == KIND_PARAMS,
+            SyncOwner::Ring(_) => kind == KIND_RING,
         }
     }
 }
@@ -220,6 +231,10 @@ pub enum SyncError {
     /// A value of another type, or an operation this kind does not have (the checker rules both
     /// out, so this is an internal error).
     IllTyped,
+    /// A `Ring` end used by two calls at once (see [`RingBusy`]); `true` for the producer end.
+    RingBusy(bool),
+    /// A `try_pop_into` of a frozen object.
+    Frozen,
 }
 
 /// The object a `Value::Sync` holds. `repr(C)`: compiled code reads `kind` and `payload` by
@@ -300,7 +315,7 @@ impl SyncHandle {
     pub fn cell_arc(&self) -> Option<Arc<AtomicCell>> {
         match &self.owner {
             SyncOwner::Cell(a) => Some(Arc::clone(a)),
-            SyncOwner::Array(_) => None,
+            SyncOwner::Array(_) | SyncOwner::Ring(_) => None,
         }
     }
 
@@ -308,14 +323,27 @@ impl SyncHandle {
     pub fn array_arc(&self) -> Option<Arc<AtomicArray>> {
         match &self.owner {
             SyncOwner::Array(a) => Some(Arc::clone(a)),
-            SyncOwner::Cell(_) => None,
+            SyncOwner::Cell(_) | SyncOwner::Ring(_) => None,
         }
+    }
+
+    /// The `Arc` of the queue of a `Ring`.
+    pub fn ring_arc(&self) -> Option<Arc<RingBuf>> {
+        match &self.owner {
+            SyncOwner::Ring(a) => Some(Arc::clone(a)),
+            _ => None,
+        }
+    }
+
+    /// A `Ring[T]` over a shared queue.
+    pub fn ring(ring: Arc<RingBuf>) -> Rc<SyncHandle> {
+        Self::new(KIND_RING, SyncOwner::Ring(ring)).expect("a ring fits its kind")
     }
 
     /// The word of an `Atomic[T]`, read through `payload` like compiled code does.
     #[inline]
     fn word(&self) -> Result<&AtomicU64, SyncError> {
-        if self.kind == KIND_PARAMS {
+        if !matches!(self.kind, KIND_BOOL | KIND_INT | KIND_FLOAT) {
             return Err(SyncError::IllTyped);
         }
         // SAFETY: a handle of an `Atomic` kind has a cell for an owner (`new` checked `fits`),
@@ -426,7 +454,98 @@ impl SyncHandle {
     pub fn param_len(&self) -> Result<usize, SyncError> {
         match &self.owner {
             SyncOwner::Array(a) => Ok(a.len()),
-            SyncOwner::Cell(_) => Err(SyncError::IllTyped),
+            SyncOwner::Cell(_) | SyncOwner::Ring(_) => Err(SyncError::IllTyped),
+        }
+    }
+
+    /// The queue of a `Ring`, for the ops below.
+    #[inline]
+    fn queue(&self) -> Result<&RingBuf, SyncError> {
+        match &self.owner {
+            SyncOwner::Ring(r) => Ok(r),
+            _ => Err(SyncError::IllTyped),
+        }
+    }
+
+    /// `r.try_push_from(x)` of a `Ring`: copies `x` (a scalar, or the fields of a class
+    /// instance) into the next slot. `false` when the ring is full. No allocation.
+    pub fn ring_push(&self, v: &Value) -> Result<bool, SyncError> {
+        let q = self.queue()?;
+        let shape = q.shape();
+        let mut words = [0u64; MAX_RING_FIELDS];
+        let words = &mut words[..shape.words()];
+        if shape.is_class() {
+            let Value::Obj(o) = v else {
+                return Err(SyncError::IllTyped);
+            };
+            let ok = o.with_fields(|fields| {
+                fields.len() == words.len()
+                    && fields.iter().zip(shape.kinds()).zip(words.iter_mut()).all(
+                        |((f, kind), w)| match to_bits(kind, f) {
+                            Some(b) => {
+                                *w = b;
+                                true
+                            }
+                            None => false,
+                        },
+                    )
+            });
+            if !ok {
+                return Err(SyncError::IllTyped);
+            }
+        } else {
+            let kind = shape.kinds().next().ok_or(SyncError::IllTyped)?;
+            words[0] = to_bits(kind, v).ok_or(SyncError::IllTyped)?;
+        }
+        q.try_push(words)
+            .map_err(|b| SyncError::RingBusy(b.producer))
+    }
+
+    /// `r.try_pop_into(x)` of a `Ring` of a class: copies the oldest element into the fields of
+    /// `x`, in place. `false` when the ring is empty (and `x` is untouched). A frozen `x` is
+    /// refused before anything is taken.
+    pub fn ring_pop_into(&self, x: &ClassObj) -> Result<bool, SyncError> {
+        let q = self.queue()?;
+        let shape = q.shape();
+        if !shape.is_class() || x.field_count() != shape.words() {
+            return Err(SyncError::IllTyped);
+        }
+        if x.is_frozen() {
+            return Err(SyncError::Frozen);
+        }
+        let mut words = [0u64; MAX_RING_FIELDS];
+        let words = &mut words[..shape.words()];
+        match q.try_pop(words) {
+            Err(b) => return Err(SyncError::RingBusy(b.producer)),
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+        }
+        for (i, (kind, w)) in shape.kinds().zip(words.iter()).enumerate() {
+            let v = from_bits(kind, *w).ok_or(SyncError::IllTyped)?;
+            x.update_field(i, |slot| *slot = v)
+                .ok_or(SyncError::IllTyped)?;
+        }
+        Ok(true)
+    }
+
+    /// `r.try_pop_or(default)` of a `Ring` of scalars: the oldest element, or `None` when the
+    /// ring is empty.
+    pub fn ring_pop(&self) -> Result<Option<Value>, SyncError> {
+        let q = self.queue()?;
+        let shape = q.shape();
+        if shape.is_class() {
+            return Err(SyncError::IllTyped);
+        }
+        let mut word = [0u64; 1];
+        match q.try_pop(&mut word) {
+            Err(b) => Err(SyncError::RingBusy(b.producer)),
+            Ok(false) => Ok(None),
+            Ok(true) => {
+                let kind = shape.kinds().next().ok_or(SyncError::IllTyped)?;
+                from_bits(kind, word[0])
+                    .map(Some)
+                    .ok_or(SyncError::IllTyped)
+            }
         }
     }
 
@@ -434,6 +553,10 @@ impl SyncHandle {
     pub fn describe(&self) -> String {
         match self.kind {
             KIND_PARAMS => format!("ParamValues(len {})", self.param_len().unwrap_or(0)),
+            KIND_RING => match self.queue() {
+                Ok(q) => format!("Ring(len {} of {})", q.len(), q.capacity()),
+                Err(_) => "Ring(?)".to_string(),
+            },
             k => {
                 let (name, shown) = match (k, self.load()) {
                     (KIND_BOOL, Ok(Value::Bool(b))) => ("bool", b.to_string()),
@@ -518,7 +641,9 @@ const _: () = {
     assert!(std::mem::align_of::<AtomicArray>() >= PAYLOAD_ALIGN);
     assert!(std::mem::size_of::<AtomicCell>() >= PAYLOAD_ALIGN);
     assert!(std::mem::size_of::<AtomicArray>() >= PAYLOAD_ALIGN);
-    assert!((KIND_PARAMS as usize) < PAYLOAD_ALIGN);
+    assert!((KIND_RING as usize) < PAYLOAD_ALIGN);
+    assert!(std::mem::align_of::<RingBuf>() >= PAYLOAD_ALIGN);
+    assert!(std::mem::size_of::<RingBuf>() >= PAYLOAD_ALIGN);
 };
 
 #[cfg(test)]

@@ -1,0 +1,40 @@
+// A ring of scalars is first in, first out; a full ring refuses and an empty one gives the default.
+fn main() {
+    let r = Ring[int](capacity: 4)
+    print(r.try_pop_or(-1))
+    for i in 0..6 {
+        print(r.try_push_from(i * 10))
+    }
+    print(r)
+    for _ in 0..5 {
+        print(r.try_pop_or(-1))
+    }
+    let f = Ring[float](capacity: 2)
+    print(f.try_push_from(0.25))
+    print(f.try_pop_or(9.5))
+    print(f.try_pop_or(9.5))
+    let b = Ring[bool](capacity: 1)
+    print(b.try_push_from(true))
+    print(b.try_push_from(false))
+    print(b.try_pop_or(false))
+}
+
+// expect: -1
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: false
+// expect: false
+// expect: Ring(len 4 of 4)
+// expect: 0
+// expect: 10
+// expect: 20
+// expect: 30
+// expect: -1
+// expect: true
+// expect: 0.25
+// expect: 9.5
+// expect: true
+// expect: false
+// expect: true

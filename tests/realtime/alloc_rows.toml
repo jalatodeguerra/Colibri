@@ -92,6 +92,8 @@ impl Tick for Gain2 {
 
 class BufHolder { b: Buffer[float] }
 
+class RingMsg { id: int, gain: float, on: bool }
+
 class SyncHolder {
     level: Atomic[float]
     hits: Atomic[int]
@@ -131,6 +133,12 @@ let af = Atomic[float](0.5)
 let ai = Atomic[int](0)
 let ab = Atomic[bool](false)
 let pv = ParamValues(8)
+let ri = Ring[int](capacity: 8)
+let rf = Ring[float](capacity: 2)
+let rb = Ring[bool](capacity: 4)
+let rm = Ring[RingMsg](capacity: 4)
+let rm_in = RingMsg { id: 0, gain: 0.5, on: true }
+let rm_out = RingMsg { id: 0, gain: 0.0, on: false }
 let sh = SyncHolder { level: Atomic[float](0.25), hits: Atomic[int](0), params: ParamValues(4) }
 let buf2 = Buffer[float](64)
 let bf = Buffer[f32](64)
@@ -1589,6 +1597,65 @@ fn row() {
     }
     h.v = s
     G = sh.hits.load()
+}
+'''
+
+[[row]]
+id = "ring_scalars_push_pop"
+form = "Ring[T] of a number or a bool: try_push_from and try_pop_or (full and empty included)"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut s = 0.0
+    for i in 0..100 {
+        // 3 pushes into a ring of 2 (the third is refused), then 3 pops (the third is empty).
+        if ri.try_push_from(i) { s += 1.0 }
+        if rf.try_push_from(float(i)) { s += 1.0 }
+        if rf.try_push_from(0.5) { s += 1.0 }
+        if rf.try_push_from(1.5) { s += 1.0 }
+        if rb.try_push_from(i % 2 == 0) { s += 1.0 }
+        G = ri.try_pop_or(-1)
+        s += rf.try_pop_or(-1.0) + rf.try_pop_or(-1.0) + rf.try_pop_or(-1.0)
+        if rb.try_pop_or(false) { s += 1.0 }
+    }
+    h.v = s
+}
+'''
+
+[[row]]
+id = "ring_class_push_pop"
+form = "Ring[C] of a class of numbers and bools: try_push_from copies the fields in, try_pop_into writes them in place"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut s = 0.0
+    for i in 0..100 {
+        rm_in.id = i
+        if rm.try_push_from(rm_in) { s += 1.0 }
+        if rm.try_pop_into(rm_out) { s += rm_out.gain + float(rm_out.id) }
+        if rm.try_pop_into(rm_out) { s += 100.0 }
+    }
+    h.v = s
+}
+'''
+
+[[row]]
+id = "ring_new"
+form = "Ring[T](capacity: n): the allocation of the slots (made outside the real-time path)"
+status = "refused"
+since = "never"
+refusal = "sync_new"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        let r = Ring[int](capacity: 4)
+        G = r.try_pop_or(i)
+    }
 }
 '''
 

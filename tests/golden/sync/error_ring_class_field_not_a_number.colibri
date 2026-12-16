@@ -1,0 +1,5 @@
+class Bad { id: int, name: str }
+
+fn main() {
+    print(Ring[Bad](capacity: 4)) // error: needs fields that are numbers or `bool`s
+}

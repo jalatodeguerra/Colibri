@@ -702,10 +702,14 @@ const WAITING: [(&str, &str, &str, &str); 8] = [
 
 /// The rows that run through `colibri-std`'s program, because their functions are `math` module
 /// functions that the compiler lowers by name, which only the runtime's program has: their
-/// differential tests are in `crates/colibri-std/tests/math_compiled.rs`.
-const ELSEWHERE: [&str; 2] = [
+/// differential tests are in `crates/colibri-std/tests/math_compiled.rs`; and the `Ring` rows,
+/// whose handles the `Prog` below cannot make: their differential tests are in `tests_ring.rs`
+/// (`tests::every_m1_row_is_covered_or_waits_for_a_named_row` names the test of each).
+const ELSEWHERE: [&str; 4] = [
     "math_module_functions",
     "math_module_functions_that_check_their_arguments",
+    "ring_scalars_push_pop",
+    "ring_class_push_pop",
 ];
 
 /// Every row of the table that the design lets compiled code run (`since` is not `never`) is run
@@ -866,6 +870,74 @@ fn the_dsp_run_reports_swapped_operands() {
     spec.options.mutation = Mutation::SwapSubF;
     let r = run_program(&src, &spec, Setup::default());
     assert!(r.mismatch_count >= 2, "{r:?}");
+}
+
+// ---- Ring[T] in an activated graph ----
+
+/// A processor that keeps three rings in its fields (row 10): it pushes into a ring of ints and a
+/// ring of a class and pops from both and from a ring of floats that `make_proc` filled. It returns
+/// nothing, so what the rings hold is the only trace of a push or a pop that went wrong.
+const RING_GRAPH: &str = r#"
+class Ev { id: int, gain: float, on: bool }
+class Proc { out: Ring[int], evs: Ring[Ev], inbox: Ring[float], scratch: Ev, total: float }
+fn make_proc() -> Proc {
+    let p = Proc {
+        out: Ring[int](capacity: 4),
+        evs: Ring[Ev](capacity: 2),
+        inbox: Ring[float](capacity: 8),
+        scratch: Ev { id: 0, gain: 0.0, on: false },
+        total: 0.0,
+    }
+    for i in 0..5 { p.inbox.try_push_from(float(i) * 0.5) }
+    return p
+}
+fn tick(p: Proc, x: int) {
+    p.out.try_push_from(x)
+    p.scratch.id = x
+    p.scratch.gain = float(x % 1000) * 0.25
+    p.scratch.on = x % 2 == 0
+    p.evs.try_push_from(p.scratch)
+    p.evs.try_push_from(p.scratch)
+    if p.evs.try_pop_into(p.scratch) { p.total += p.scratch.gain }
+    p.total += p.inbox.try_pop_or(-1.0)
+}
+fn drain(p: Proc) -> int {
+    return p.out.try_pop_or(-1)
+}
+fn put(p: Proc, x: int) {
+    p.out.try_push_from(x)
+}
+"#;
+
+/// The rings of an activated graph run the same compiled and interpreted: after every call the
+/// runner compares the indices and the queued words of each ring (the calls repeat, so the rings
+/// fill, refuse and wrap), and again after `deactivate`.
+#[test]
+fn rings_in_an_activated_graph_hold_the_same_words_in_both_tiers() {
+    let roots = ["tick", "drain", "put"];
+    let mut spec = Spec::new(&roots, &["make_proc"]);
+    spec.activate = Some("make_proc");
+    spec.repeat = 3;
+    spec.cap = 40;
+    let r = run_program(RING_GRAPH, &spec, Setup::default());
+    r.assert_clean("rings in a graph");
+    assert_eq!(r.faults, 0, "{r:?}");
+    assert!(r.calls >= 40, "{r:?}");
+}
+
+/// The positive control: a compiled push that ignores a full ring overwrites the oldest slot.
+/// `put` returns nothing and changes nothing but the ring, so only the indices and the words the
+/// ring holds can show it.
+#[test]
+fn a_push_that_ignores_a_full_ring_is_seen_in_the_state_of_the_graph() {
+    let roots = ["put"];
+    let mut spec = Spec::new(&roots, &["make_proc"]);
+    spec.activate = Some("make_proc");
+    spec.repeat = 3;
+    spec.cap = 20;
+    spec.options.mutation = Mutation::RingIgnoreFull;
+    let r = run_program(RING_GRAPH, &spec, Setup::default());
+    assert!(r.mismatch_count >= 1, "{r:?}");
 }
 
 // ---- the examples ----

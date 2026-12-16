@@ -60,6 +60,13 @@ pub struct Contract {
     /// `sync.atomic_array.cells`: the word of an `AtomicArray` that points at its first cell (an
     /// 8-byte atomic word; the cells never move).
     pub sync_array_cells: i32,
+    /// `sync.ring.*` (row 10): the fields of the `Ring` payload compiled code reads, the capacity
+    /// and its mask, the slot block, and the two indices.
+    pub ring_cap: i32,
+    pub ring_mask: i32,
+    pub ring_slots: i32,
+    pub ring_tail: i32,
+    pub ring_head: i32,
     /// `io.budget`: the loop budget of the call (an `i64`).
     pub io_budget: i32,
     pub io_fault: i32,
@@ -111,6 +118,9 @@ pub struct Slots {
     pub tsan_read: [u32; 5],
     /// `__tsan_write1`, `2`, `4`, `8` and `__tsan_unaligned_write16`.
     pub tsan_write: [u32; 5],
+    /// `__tsan_acquire` and `__tsan_release` (row 10).
+    pub tsan_acquire: u32,
+    pub tsan_release: u32,
     /// The first slot of the host shims of a program.
     pub host: u32,
 }
@@ -176,6 +186,11 @@ impl Contract {
             "sync.handle.payload",
             "sync.atomic_array.len",
             "sync.atomic_array.cells",
+            "sync.ring.cap",
+            "sync.ring.mask",
+            "sync.ring.slots",
+            "sync.ring.tail",
+            "sync.ring.head",
         ] {
             let at = get(name)?;
             if at % 8 != 0 {
@@ -191,6 +206,7 @@ impl Contract {
             ("sync.kind.int", colibri_core::sync::KIND_INT),
             ("sync.kind.float", colibri_core::sync::KIND_FLOAT),
             ("sync.kind.params", colibri_core::sync::KIND_PARAMS),
+            ("sync.kind.ring", colibri_core::sync::KIND_RING),
         ] {
             let got = get(name)?;
             if got != u64::from(kind) {
@@ -239,6 +255,8 @@ impl Contract {
                 slot_of("tsan_write8")?,
                 slot_of("tsan_unaligned_write16")?,
             ],
+            tsan_acquire: slot_of("tsan_acquire")?,
+            tsan_release: slot_of("tsan_release")?,
             host: slot_of("host")?,
         };
         Ok(Contract {
@@ -263,6 +281,11 @@ impl Contract {
             sync_cell_bits: off("sync.atomic_cell.bits")?,
             sync_array_len: off("sync.atomic_array.len")?,
             sync_array_cells: off("sync.atomic_array.cells")?,
+            ring_cap: off("sync.ring.cap")?,
+            ring_mask: off("sync.ring.mask")?,
+            ring_slots: off("sync.ring.slots")?,
+            ring_tail: off("sync.ring.tail")?,
+            ring_head: off("sync.ring.head")?,
             io_budget: off("io.budget")?,
             io_fault: off("io.fault")?,
             io_fault_code: off("io.fault.code")?,

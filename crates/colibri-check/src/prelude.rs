@@ -128,6 +128,7 @@ class Slice[T] {}
 class SliceMut[T] {}
 class Atomic[T] {}
 class ParamValues {}
+class Ring[T] {}
 impl[T, U] Iter[U] for __IterMap[T, U] {
     fn next(self) -> U? {
         match self.src.next() {

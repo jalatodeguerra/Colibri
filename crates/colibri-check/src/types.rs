@@ -108,6 +108,7 @@ pub fn prelude_class_maker(id: TypeId) -> Option<&'static str> {
         SLICE_TYPE | SLICE_MUT_TYPE => Some("a `Buffer[T]` passed where a slice is expected"),
         ATOMIC_TYPE => Some("`Atomic[T](value)`"),
         PARAM_VALUES_TYPE => Some("`ParamValues(n)`"),
+        RING_TYPE => Some("`Ring[T](capacity: n)`"),
         _ => None,
     }
 }
@@ -157,6 +158,14 @@ pub const ATOMIC_TYPE: TypeId = TypeId(38);
 /// an array of atomic floats that threads share.
 pub const PARAM_VALUES_TYPE: TypeId = TypeId(39);
 
+/// The built-in `Ring[T]` (real-time design 8.4): a handle on a bounded single-producer
+/// single-consumer queue that threads share, `T` a `bool`, an `int`, a `float` or a class whose
+/// fields are those. A reference type, declared in the prelude like `Atomic`.
+pub const RING_TYPE: TypeId = TypeId(40);
+
+/// The most fields a class has to be the element of a `Ring` (two bits of the shape word each).
+pub const RING_MAX_FIELDS: usize = 30;
+
 /// The number that stands for the element type `elem` of an `Atomic` (the `KIND_*` of
 /// `colibri_core::sync`: 1 `bool`, 2 `int`, 3 `float`), if an atomic can hold it.
 pub fn atomic_kind_code(elem: &Ty) -> Option<u8> {
@@ -169,7 +178,7 @@ pub fn atomic_kind_code(elem: &Ty) -> Option<u8> {
 }
 
 /// The first id a user-defined type can have.
-pub const FIRST_USER_TYPE: u32 = 40;
+pub const FIRST_USER_TYPE: u32 = 41;
 /// The index of `ok` in the prelude `Result`.
 pub const VARIANT_OK: u32 = 0;
 /// The index of `err` in the prelude `Result`.

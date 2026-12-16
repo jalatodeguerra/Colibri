@@ -3,7 +3,7 @@
 //! This file has two halves.
 //!
 //! **Every build** (the first half): the hooks are emitted where they must be. The table of the
-//! tests holds a recorder in the twelve TSan slots, compiled code runs on one thread, and the log
+//! tests holds a recorder in the fourteen TSan slots, compiled code runs on one thread, and the log
 //! of the recorder is compared with what the layout contract says the code touches: the exact
 //! sequence for each form (a field of an inline object and of a block, a list header, an element
 //! and its guard words, a buffer element of every width, the sync handle's immutable words, the
@@ -37,6 +37,10 @@ pub(super) enum Ev {
     Exit,
     Read(u8, usize),
     Write(u8, usize),
+    /// `__tsan_acquire(addr)`: after the load of a `Ring` index (row 10).
+    Acquire(usize),
+    /// `__tsan_release(addr)`: before the store of a `Ring` index.
+    Release(usize),
 }
 
 thread_local! {
@@ -53,6 +57,12 @@ unsafe extern "C" fn rec_entry(ra: *const u8) {
 unsafe extern "C" fn rec_exit() {
     note(Ev::Exit);
 }
+unsafe extern "C" fn rec_acquire(a: *const u8) {
+    note(Ev::Acquire(a as usize));
+}
+unsafe extern "C" fn rec_release(a: *const u8) {
+    note(Ev::Release(a as usize));
+}
 macro_rules! recorders {
     ($($r:ident $w:ident $n:literal),*) => {
         $(
@@ -65,6 +75,8 @@ macro_rules! recorders {
             func_exit: rec_exit,
             read: [$($r),*],
             write: [$($w),*],
+            acquire: rec_acquire,
+            release: rec_release,
         };
     };
 }
@@ -789,4 +801,208 @@ fn the_hook_mode_build_computes_what_the_interpreter_does() {
     ] {
         h.check(name, &args);
     }
+}
+
+// ---- Ring (row 10) ----
+
+const RING_SRC: &str = r#"
+class Pr { a: int, b: float }
+fn rpush(r: Ring[int], x: int) -> bool { return r.try_push_from(x) }
+fn rpop(r: Ring[int]) -> int { return r.try_pop_or(-1) }
+fn cpush(r: Ring[Pr], m: Pr) -> bool { return r.try_push_from(m) }
+fn cpop(r: Ring[Pr], m: Pr) -> bool { return r.try_pop_into(m) }
+fn make_pr() -> Pr { return Pr { a: 7, b: 1.5 } }
+"#;
+const RING_ROOTS: [&str; 4] = ["rpush", "rpop", "cpush", "cpop"];
+
+fn ring_of(fields: &[u32], cap: usize) -> Rc<colibri_core::sync::SyncHandle> {
+    let shape = if fields.len() == 1 {
+        colibri_core::sync::RingShape::scalar(fields[0])
+    } else {
+        colibri_core::sync::RingShape::class(fields)
+    };
+    colibri_core::sync::SyncHandle::ring(
+        colibri_core::sync::RingBuf::new(cap, shape.unwrap()).unwrap(),
+    )
+}
+
+/// What the recorder saw of the ring `h` in `log`: the acquires, the releases, the writes and
+/// reads of slot words (inside the slot block), and any hook that names an index word.
+struct RingLog {
+    acquires: Vec<usize>,
+    releases: Vec<usize>,
+    slot_writes: Vec<usize>,
+    slot_reads: Vec<usize>,
+    on_indices: usize,
+}
+
+fn ring_log(h: &colibri_core::sync::SyncHandle, log: &[Ev]) -> (RingLog, usize, usize, usize) {
+    let c = ct();
+    let payload = h.payload_addr();
+    let (tail, head) = (
+        payload + c.ring_tail as usize,
+        payload + c.ring_head as usize,
+    );
+    let slots = word(payload + c.ring_slots as usize);
+    let cap = h.ring_arc().expect("a ring").capacity();
+    let words = h.ring_arc().expect("a ring").shape().words();
+    let in_slots = |a: usize| (slots..slots + 8 * cap * words).contains(&a);
+    let mut out = RingLog {
+        acquires: vec![],
+        releases: vec![],
+        slot_writes: vec![],
+        slot_reads: vec![],
+        on_indices: 0,
+    };
+    for e in log {
+        match *e {
+            Ev::Acquire(a) => out.acquires.push(a),
+            Ev::Release(a) => out.releases.push(a),
+            Ev::Write(8, a) if in_slots(a) => out.slot_writes.push(a),
+            Ev::Read(8, a) if in_slots(a) => out.slot_reads.push(a),
+            Ev::Read(_, a) | Ev::Write(_, a) if a == tail || a == head => out.on_indices += 1,
+            _ => {}
+        }
+    }
+    (out, tail, head, slots)
+}
+
+#[test]
+fn a_ring_push_and_pop_tell_tsan_the_edges_and_hook_the_slot_words_only() {
+    let mut h = hooked(RING_SRC, &RING_ROOTS);
+    // A scalar push: acquire of `head` after its load, one write of slot 0, release of `tail`
+    // before its store; the indices themselves are not read or written through a plain hook.
+    let r = ring_of(&[colibri_core::sync::KIND_INT], 4);
+    let (out, log, _) = record(
+        &h,
+        "rpush",
+        &[Arg::Ref(CoValue::Sync(Rc::clone(&r))), Arg::Int(5)],
+    );
+    assert_eq!(out, Outcome::Bool(true));
+    let (l, tail, head, slots) = ring_log(&r, &log);
+    assert_eq!(
+        l.acquires,
+        [head],
+        "the acquire is of the other side's index"
+    );
+    assert_eq!(l.releases, [tail], "the release is of the index it stores");
+    assert_eq!(
+        l.slot_writes,
+        [slots],
+        "one write of the first word of slot 0"
+    );
+    assert!(l.slot_reads.is_empty());
+    assert_eq!(l.on_indices, 0, "an atomic word has no plain hook");
+    // The release comes after the slot write and the acquire before it.
+    let pos = |ev: Ev| log.iter().position(|e| *e == ev).unwrap();
+    assert!(pos(Ev::Acquire(head)) < pos(Ev::Write(8, slots)));
+    assert!(pos(Ev::Write(8, slots)) < pos(Ev::Release(tail)));
+    // A scalar pop: acquire of `tail`, one read of the slot, release of `head`.
+    let (out, log, _) = record(&h, "rpop", &[Arg::Ref(CoValue::Sync(Rc::clone(&r)))]);
+    assert_eq!(out, Outcome::Int(5));
+    let (l, tail, head, slots) = ring_log(&r, &log);
+    assert_eq!((l.acquires, l.releases), (vec![tail], vec![head]));
+    assert_eq!((l.slot_reads, l.slot_writes), (vec![slots], vec![]));
+    assert_eq!(l.on_indices, 0);
+    // A push into a full ring and a pop from an empty one publish nothing: no release, no slot access.
+    let (_, log, _) = record(&h, "rpop", &[Arg::Ref(CoValue::Sync(Rc::clone(&r)))]);
+    let (l, ..) = ring_log(&r, &log);
+    assert!(
+        l.releases.is_empty() && l.slot_reads.is_empty(),
+        "an empty pop touches nothing"
+    );
+    assert_eq!(
+        l.acquires.len(),
+        1,
+        "but it did look at the other side's index"
+    );
+    let full = ring_of(&[colibri_core::sync::KIND_INT], 1);
+    full.ring_push(&colibri_core::value::Value::Int(1)).unwrap();
+    let (out, log, _) = record(
+        &h,
+        "rpush",
+        &[Arg::Ref(CoValue::Sync(Rc::clone(&full))), Arg::Int(2)],
+    );
+    assert_eq!(out, Outcome::Bool(false));
+    let (l, ..) = ring_log(&full, &log);
+    assert!(
+        l.releases.is_empty() && l.slot_writes.is_empty(),
+        "a refused push writes nothing"
+    );
+    // A class: one write per field of the slot, then the release.
+    let pr = made(&mut h, "make_pr");
+    let cr = ring_of(
+        &[colibri_core::sync::KIND_INT, colibri_core::sync::KIND_FLOAT],
+        2,
+    );
+    let (out, log, _) = record(
+        &h,
+        "cpush",
+        &[
+            Arg::Ref(CoValue::Sync(Rc::clone(&cr))),
+            Arg::Ref(pr.clone()),
+        ],
+    );
+    assert_eq!(out, Outcome::Bool(true));
+    let (l, tail, _, slots) = ring_log(&cr, &log);
+    assert_eq!(l.slot_writes, [slots, slots + 8]);
+    assert_eq!(l.releases, [tail]);
+    let (out, log, _) = record(
+        &h,
+        "cpop",
+        &[Arg::Ref(CoValue::Sync(Rc::clone(&cr))), Arg::Ref(pr)],
+    );
+    assert_eq!(out, Outcome::Bool(true));
+    let (l, _, head, slots) = ring_log(&cr, &log);
+    assert_eq!(l.slot_reads, [slots, slots + 8]);
+    assert_eq!(l.releases, [head]);
+}
+
+#[test]
+fn a_ring_without_hook_mode_never_calls_the_annotations() {
+    let r = ring_of(&[colibri_core::sync::KIND_INT], 4);
+    // The recorder is in the table, but the code was made without `Options::tsan`.
+    let setup = Setup {
+        tsan_hooks: Some(RECORDER),
+        ..Setup::default()
+    };
+    let h = Harness::build(&setup, RING_SRC, &RING_ROOTS).expect("the build");
+    let (out, log, _) = record(
+        &h,
+        "rpush",
+        &[Arg::Ref(CoValue::Sync(Rc::clone(&r))), Arg::Int(1)],
+    );
+    assert_eq!(out, Outcome::Bool(true));
+    assert!(log.is_empty(), "production code calls no hook: {log:?}");
+}
+
+#[test]
+fn the_release_mutation_leaves_the_annotation_out_and_nothing_else() {
+    use super::lower::Mutation;
+    let h = hooked_with(
+        RING_SRC,
+        &RING_ROOTS,
+        Options {
+            mutation: Mutation::RingNoRelease,
+            ..Options::default()
+        },
+    );
+    let r = ring_of(&[colibri_core::sync::KIND_INT], 4);
+    let (out, log, _) = record(
+        &h,
+        "rpush",
+        &[Arg::Ref(CoValue::Sync(Rc::clone(&r))), Arg::Int(5)],
+    );
+    assert_eq!(out, Outcome::Bool(true));
+    let (l, ..) = ring_log(&r, &log);
+    assert!(
+        l.releases.is_empty(),
+        "the release is the one thing left out"
+    );
+    assert_eq!(l.acquires.len(), 1);
+    assert_eq!(l.slot_writes.len(), 1);
+    assert_eq!(
+        r.ring_pop().unwrap().map(|v| format!("{v:?}")),
+        Some("Int(5)".into())
+    );
 }

@@ -25,6 +25,8 @@ windows-sys = { version = "0.61", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
+# `loom` is set by the loom model tests (RUSTFLAGS="--cfg loom")
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [workspace.lints.clippy]
 dbg_macro = "warn"

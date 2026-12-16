@@ -25,7 +25,7 @@ use colibri_syntax::{Diagnostic, SourceMap, Span};
 
 use crate::hir::*;
 use crate::types::{
-    ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE,
+    ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE, RING_TYPE,
     SLICE_MUT_TYPE, SLICE_TYPE, Ty, TypeId, is_buffer_family, is_slice_type,
 };
 
@@ -79,6 +79,9 @@ pub enum Form {
     /// `Atomic[T]` (`load`, `store`, `swap`, `fetch_add`, `compare_exchange`) and `ParamValues`
     /// (`get`, `set`, `len`): the handles of design 8.4, never their construction.
     Sync,
+    /// `Ring[T]` (`try_push_from`, `try_pop_into`, `try_pop_or`): the queue of design 8.4, never
+    /// its construction.
+    Ring,
     /// `let` bindings and reassignment of locals of a reference type.
     RefLocals,
     /// `f32` and the narrow integer types as values, locals and arithmetic.
@@ -111,13 +114,14 @@ pub enum Form {
 
 impl Form {
     /// Every form, in the order of the enum.
-    pub const ALL: [Form; 20] = [
+    pub const ALL: [Form; 21] = [
         Form::Scalars,
         Form::ForRange,
         Form::ForList,
         Form::ListAccess,
         Form::Buffers,
         Form::Sync,
+        Form::Ring,
         Form::RefLocals,
         Form::NarrowNum,
         Form::Coercions,
@@ -142,6 +146,7 @@ impl Form {
             | Form::ListAccess
             | Form::Buffers
             | Form::Sync
+            | Form::Ring
             | Form::RefLocals
             | Form::Coercions
             | Form::ClassFields
@@ -167,6 +172,7 @@ impl Form {
             Form::ListAccess => "list element, len",
             Form::Buffers => "Buffer, Slice, SliceMut",
             Form::Sync => "Atomic, ParamValues",
+            Form::Ring => "Ring",
             Form::RefLocals => "locals of a reference type",
             Form::NarrowNum => "f32 and narrow integers",
             Form::Coercions => "f32 to float, buffer to view",
@@ -229,7 +235,7 @@ pub enum Kind {
     Clone,
     /// `Buffer[T](n)`.
     BufferNew,
-    /// `Atomic[T](v)` and `ParamValues(n)`: they allocate the shared cell.
+    /// `Atomic[T](v)`, `ParamValues(n)` and `Ring[T](capacity: n)`: they allocate the shared state.
     SyncNew,
     /// `Channel`, `Mutex`, `Shared`, `task.run`, `go`, `wait*`, `join`, `recv`, `send`.
     Blocking,
@@ -395,7 +401,7 @@ impl Kind {
             Kind::Clone => "a clone allocates; copy into a buffer that exists (`copy_from`)",
             Kind::BufferNew => "allocate buffers at `activate` and pass them in",
             Kind::SyncNew => {
-                "make the `Atomic` or the `ParamValues` at `activate` (the host's `Link` hands them out) and keep it in a field"
+                "make the `Atomic`, the `ParamValues` or the `Ring` at `activate` (the host's `Link` hands them out) and keep it in a field"
             }
             Kind::Blocking => {
                 "use `Atomic`, `Ring` and the buffer swap to talk to the main thread; never wait"
@@ -1057,9 +1063,9 @@ fn is_user_type(program: &Program, id: TypeId) -> bool {
         || is_sync_type(id)
 }
 
-/// Whether `id` is `Atomic` or `ParamValues`: the core `Value::Sync` handles.
+/// Whether `id` is `Atomic`, `ParamValues` or `Ring`: the core `Value::Sync` handles.
 fn is_sync_type(id: TypeId) -> bool {
-    matches!(id, ATOMIC_TYPE | PARAM_VALUES_TYPE)
+    matches!(id, ATOMIC_TYPE | PARAM_VALUES_TYPE | RING_TYPE)
 }
 
 /// Whether a value of `id` is a class object of Colibri code (`Value::Obj`): the only payload
@@ -2423,6 +2429,12 @@ impl<'a> Walker<'a> {
             }
             AtomicLoad | AtomicStore | AtomicSwap | AtomicFetchAdd | AtomicCompareExchange
             | ParamsGet | ParamsSet | ParamsLen => self.allow(Form::Sync, span),
+            RingPushFrom | RingPopInto | RingPopOr => self.allow(Form::Ring, span),
+            RingNew => self.refuse(
+                Kind::SyncNew,
+                span,
+                "creating a `Ring` allocates its slots and is refused".to_string(),
+            ),
             AtomicNew | ParamsNew => self.refuse(
                 Kind::SyncNew,
                 span,

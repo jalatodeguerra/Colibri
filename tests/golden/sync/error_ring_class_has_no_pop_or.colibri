@@ -1,0 +1,6 @@
+class M { a: int }
+
+fn main() {
+    let r = Ring[M](capacity: 4)
+    r.try_pop_or(M { a: 1 }) // error: has no method `try_pop_or`
+}

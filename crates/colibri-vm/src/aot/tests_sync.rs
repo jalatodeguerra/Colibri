@@ -643,7 +643,7 @@ fn the_kind_a_field_type_needs_is_the_layouts_kind_number() {
 
 // ---- no undefined symbol, and the instructions that were made ----
 
-fn emit(h: &Harness, target: Target, roots: &[&str]) -> Vec<u8> {
+pub(super) fn emit(h: &Harness, target: Target, roots: &[&str]) -> Vec<u8> {
     let entries: Vec<EntrySpec> = roots
         .iter()
         .enumerate()
@@ -690,7 +690,7 @@ fn every_sync_program_is_an_object_without_undefined_symbols_on_every_target() {
 
 /// The bytes of the code sections of an object (not its headers, symbols or data, whose bytes
 /// could look like an instruction).
-fn text_of(object: &[u8]) -> Vec<u8> {
+pub(super) fn text_of(object: &[u8]) -> Vec<u8> {
     use object::{Object, ObjectSection, SectionKind};
     let file = object::File::parse(object).expect("an object");
     let text: Vec<u8> = file
@@ -702,7 +702,7 @@ fn text_of(object: &[u8]) -> Vec<u8> {
     text
 }
 
-fn words32(bytes: &[u8]) -> Vec<u32> {
+pub(super) fn words32(bytes: &[u8]) -> Vec<u32> {
     bytes
         .as_chunks::<4>()
         .0

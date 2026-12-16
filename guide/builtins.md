@@ -17,6 +17,7 @@ An optional result, `T?`, is `none` when there is nothing to return.
 - [`Buffer[T]`](#buffert)
 - [`Slice[T]` and `SliceMut[T]`](#slicet-and-slicemutt)
 - [`Atomic[T]` and `ParamValues`](#atomict-and-paramvalues)
+- [`Ring[T]`](#ringt)
 - [`@realtime`: code for an audio thread](#realtime-code-for-an-audio-thread)
 - [Optionals, `Result` and `Error`](#optionals-result-and-error)
 - [`Coroutine`, `CoGroup` and `Signal`](#coroutine-cogroup-and-signal)
@@ -929,6 +930,81 @@ In `@realtime` code every method above is allowed (the handle is a leaf of the p
 in a field), and making one (`Atomic[T](v)`, `ParamValues(n)`) is refused: the host hands them out
 when it activates the plug-in. See [embedding](embedding.md#share-numbers-with-a-script).
 
+## `Ring[T]`
+
+A `Ring[T]` is a bounded queue between **one producer and one consumer**, usually a script and
+its host or two threads of a plug-in, that never waits and never allocates after it is made. The
+producer pushes, the consumer pops, and each call answers at once: a push says whether there was
+room, a pop whether there was an element. It is how an audio thread sends events to a UI thread
+(or the other way round) without a lock.
+
+The capacity is a power of two, fixed when the ring is made, and is written by name:
+`Ring[int](capacity: 64)`. `T` is an `int`, a `float` or a `bool`, or a class whose fields are all
+numbers or bools (1 to 30 fields). The slots are allocated up front; a push **copies** the value
+(or the fields of a class instance) into a slot and a pop copies it back, so the ring never holds
+a reference to anything of the producer's.
+
+```colibri
+class Event {
+    id: int
+    gain: float
+    on: bool
+}
+
+fn main() {
+    let q = Ring[int](capacity: 4)
+    for i in 1..=5 {
+        print(q.try_push_from(i * 10))
+    }
+    print(q.try_pop_or(-1))
+    print(q.try_pop_or(-1))
+
+    let events = Ring[Event](capacity: 2)
+    let out = Event { id: 7, gain: 0.5, on: true }
+    print(events.try_push_from(out))
+    out.id = 0
+    let into = Event { id: 0, gain: 0.0, on: false }
+    print(events.try_pop_into(into))
+    print("{into.id} {into.gain} {into.on}")
+    print(events.try_pop_into(into))
+}
+```
+
+```output
+true
+true
+true
+true
+false
+10
+20
+true
+true
+7 0.5 true
+false
+```
+
+| Form | |
+| --- | --- |
+| `Ring[T](capacity: n)` | a new empty ring. `n` must be a power of two from 1 to 16777216, and `n` times the fields of a class at most 67108864 (a panic otherwise) |
+| `r.try_push_from(x)` | copy `x` (a number, a bool, or a class instance's fields) into the next slot; `false` and nothing changed when the ring is full |
+| `r.try_pop_into(x)` | a ring of a class: write the oldest element into the fields of `x`, in place; `false` when the ring is empty. `x` must not be frozen (a panic: `const` and `Shared` objects are) |
+| `r.try_pop_or(default)` | a ring of numbers or bools: the oldest element, or `default` when the ring is empty |
+
+A scalar ring has no `try_pop_into` (a number cannot be written through a parameter) and a class
+ring no `try_pop_or`; the checker says so. Like `Atomic`, a `Ring` is a handle: `=`, `clone()`
+and a field name the same queue, and it crosses to a thread task as the same queue. The two ends
+are the program's to keep apart: only one thread pushes and only one pops. The interpreter and
+the embedding API refuse a second thread that enters the same end at the same moment (the call
+panics, or answers `RingBusy` to the host) instead of racing; compiled `@realtime` code trusts
+the promise and does not check it, so in a plug-in the end that the audio code uses is never used
+by the main thread's code as well. Pushes and pops are release and acquire operations on the two
+indices, so what the producer wrote into a slot is whole and visible to the consumer that pops it.
+
+In `@realtime` code `try_push_from`, `try_pop_into` and `try_pop_or` are allowed, on a ring that
+already exists (in a field); making one is refused, the host hands it out. See
+[embedding](embedding.md#share-numbers-with-a-script).
+
 ## `@realtime`: code for an audio thread
 
 A function or method written `@realtime` promises that it can run where nothing may wait: bounded
@@ -983,6 +1059,7 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
   `scale_from`;
 - `Atomic[T]` and `ParamValues` that already exist (in a field): `load`, `store`, `swap`,
   `fetch_add`, `compare_exchange`, `get`, `set`, `len`;
+- a `Ring[T]` that already exists (in a field): `try_push_from`, `try_pop_into`, `try_pop_or`;
 - the elements of a `List` of numbers (`xs[i]`, `xs[i] = 1.0`, `xs.len()`), and the fields of a
   class: read any, write numbers and bools;
 - `let` bindings of any of these, including references that already exist (`let l = self.xs`);
@@ -996,7 +1073,7 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
 What is refused is what allocates, grows, frees or waits: building text, lists, maps, tuples,
 objects, structs, enum values (but `none` and `some(object)`) and closures; writing a struct or
 a reference into a field or an element; `push` and the other collection methods; `for mut` and
-loops over maps, sets and strings; `Buffer[T](n)`, `Atomic[T](v)`, `ParamValues(n)` and `clone()`; channels, tasks, `go` and
+loops over maps, sets and strings; `Buffer[T](n)`, `Atomic[T](v)`, `ParamValues(n)`, `Ring[T](capacity: n)` and `clone()`; channels, tasks, `go` and
 `wait`; calls of functions that are not `@realtime`, of function values and through generics;
 recursion; module-level `let mut` and module-level `let` of a list, class or struct (pass the
 processor as an argument and keep state in its fields). A class that implements a `@realtime`

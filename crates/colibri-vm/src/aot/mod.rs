@@ -181,6 +181,9 @@ mod tests_num;
 #[allow(unsafe_code)]
 mod tests_obj;
 #[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_ring;
+#[cfg(test)]
 mod tests_roots;
 #[cfg(test)]
 #[allow(unsafe_code)]
@@ -230,6 +233,7 @@ pub use roots::{RootSpec, resolve_roots};
 pub fn sync_handle_kind(program: &Program, ty: &colibri_check::types::Ty) -> Option<u32> {
     match kinds::kind_of(program, ty) {
         Ok(kinds::Kind::Sync(h)) => Some(h.code()),
+        Ok(kinds::Kind::Ring(_)) => Some(colibri_core::sync::KIND_RING),
         _ => None,
     }
 }

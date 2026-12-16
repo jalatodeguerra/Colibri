@@ -545,7 +545,7 @@ impl FnCompiler<'_> {
         }
     }
 
-    /// `Op::Sync` for a method of an `Atomic[T]` or a `ParamValues`.
+    /// `Op::Sync` for a method of an `Atomic[T]`, a `ParamValues` or a `Ring`.
     fn sync_op(&mut self, b: Builtin, args: &[&Expr], e: &Expr, dst: Option<Reg>) {
         let span = e.span;
         let kind = match b {
@@ -556,6 +556,9 @@ impl FnCompiler<'_> {
             Builtin::AtomicCompareExchange => SyncKind::CompareExchange,
             Builtin::ParamsGet => SyncKind::ParamGet,
             Builtin::ParamsSet => SyncKind::ParamSet,
+            Builtin::RingPushFrom => SyncKind::RingPush,
+            Builtin::RingPopInto => SyncKind::RingPopInto,
+            Builtin::RingPopOr => SyncKind::RingPopOr,
             _ => SyncKind::ParamLen,
         };
         // A store and a `set` give no value: the result register is the handle's, which the
@@ -671,6 +674,9 @@ impl FnCompiler<'_> {
             | Builtin::ParamsGet
             | Builtin::ParamsSet
             | Builtin::ParamsLen
+            | Builtin::RingPushFrom
+            | Builtin::RingPopInto
+            | Builtin::RingPopOr
                 if args.len() == sync_arity(b) + 1 =>
             {
                 self.sync_op(b, args, e, dst)

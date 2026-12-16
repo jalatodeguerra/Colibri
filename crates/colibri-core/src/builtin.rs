@@ -446,7 +446,11 @@ pub trait Builtins: Engine {
             | Builtin::ParamsNew
             | Builtin::ParamsGet
             | Builtin::ParamsSet
-            | Builtin::ParamsLen => return self.sync_op(fiber, op, args, span),
+            | Builtin::ParamsLen
+            | Builtin::RingNew
+            | Builtin::RingPushFrom
+            | Builtin::RingPopInto
+            | Builtin::RingPopOr => return self.sync_op(fiber, op, args, span),
             Builtin::SetNew => Value::Set(SetObj::new(OrderedMap::new())),
             Builtin::ListWithCapacity => {
                 let Some(Value::Int(n)) = args.first() else {

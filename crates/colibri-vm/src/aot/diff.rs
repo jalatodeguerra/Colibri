@@ -305,6 +305,20 @@ impl Walk {
                 self.float(a.get(i).expect("in range"));
             }
         }
+        // A ring: its two indices and the words it holds, oldest first (taken with the consumer
+        // end, which nothing else uses while the runner compares).
+        if let Some(r) = h.ring_arc() {
+            let (tail, head, words) = r.snapshot().expect("no pop is in progress");
+            self.out.extend([tail, head, words.len() as u64]);
+            let kinds: Vec<u32> = r.shape().kinds().collect();
+            for (i, w) in words.iter().enumerate() {
+                if self.loose && kinds[i % kinds.len()] == KIND_FLOAT {
+                    self.float(f64::from_bits(*w));
+                } else {
+                    self.out.push(*w);
+                }
+            }
+        }
     }
 
     fn value(&mut self, v: &CoValue) {

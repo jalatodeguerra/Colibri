@@ -79,6 +79,10 @@ class Syn { a: Atomic[int], p: ParamValues, l: List[Atomic[float]] }
 fn make_syn() -> Syn {
     return Syn { a: Atomic[int](1), p: ParamValues(4), l: [Atomic[float](0.5), Atomic[float](1.5)] }
 }
+class Msg { id: int, gain: float }
+class Rings { q: Ring[int], m: Ring[Msg] }
+fn make_rings() -> Rings { return Rings { q: Ring[int](capacity: 4), m: Ring[Msg](capacity: 2) } }
+fn feed(q: Ring[int], m: Ring[Msg]) -> int { return q.try_pop_or(0) }
 class BufHold { b: Buffer[float], f: Buffer[f32] }
 fn make_buf() -> BufHold { return BufHold { b: Buffer[float](4), f: Buffer[f32](4) } }
 class CfgB { buf: Buffer[float], n: int }
@@ -1443,4 +1447,111 @@ fn an_interface_value_must_be_for_the_declared_type_arguments() {
         matches!(&e.reason, Reason::Dyn(w) if w.contains("another interface")),
         "{e}"
     );
+}
+
+// ---- rings ----
+
+fn ring_value(shape: colibri_core::sync::RingShape) -> CoValue {
+    CoValue::Sync(SyncHandle::ring(
+        colibri_core::sync::RingBuf::new(4, shape).expect("a ring"),
+    ))
+}
+
+#[test]
+fn a_ring_has_the_kind_and_the_element_shape_the_type_declares() {
+    use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, RingShape};
+    let mut h = proc_harness();
+    let root = build(&mut h, "make_rings");
+    go(&mut h, root)
+        .expect("rings of the declared shapes")
+        .deactivate(&mut h.machine);
+    let scalar = |k| RingShape::scalar(k).unwrap();
+    let msg = |kinds: &[u32]| RingShape::class(kinds).unwrap();
+    let cases: [(&str, usize, CoValue, &str); 6] = [
+        (
+            "a Ring[float] for a Ring[int]",
+            0,
+            ring_value(scalar(KIND_FLOAT)),
+            "root.q",
+        ),
+        (
+            "a Ring[bool] for a Ring[int]",
+            0,
+            ring_value(scalar(KIND_BOOL)),
+            "root.q",
+        ),
+        (
+            "a ring of a class for a Ring[int]",
+            0,
+            ring_value(msg(&[KIND_INT])),
+            "root.q",
+        ),
+        (
+            "a Ring[int] for a Ring[Msg]",
+            1,
+            ring_value(scalar(KIND_INT)),
+            "root.m",
+        ),
+        (
+            "fields in the wrong order",
+            1,
+            ring_value(msg(&[KIND_FLOAT, KIND_INT])),
+            "root.m",
+        ),
+        (
+            "a ring with a field too many",
+            1,
+            ring_value(msg(&[KIND_INT, KIND_FLOAT, KIND_FLOAT])),
+            "root.m",
+        ),
+    ];
+    for (what, i, v, path) in cases {
+        let root = build(&mut h, "make_rings");
+        set(&mut h, &root, i, v);
+        let e = go(&mut h, root).expect_err(what);
+        assert_eq!(e.path, path, "{what}");
+        assert!(
+            matches!(e.reason, Reason::WrongRingShape { .. }),
+            "{what}: {e}"
+        );
+    }
+    // A handle of another kind, and a number, where a ring is declared.
+    let root = build(&mut h, "make_rings");
+    set(&mut h, &root, 0, syn_handle(KIND_INT));
+    let e = go(&mut h, root).expect_err("an Atomic where a Ring is declared");
+    assert_eq!(e.path, "root.q");
+    assert_eq!(
+        e.reason,
+        Reason::WrongHandleKind {
+            expected: colibri_core::sync::KIND_RING,
+            found: KIND_INT
+        }
+    );
+    let root = build(&mut h, "make_rings");
+    set(&mut h, &root, 0, CoValue::Int(3));
+    let e = go(&mut h, root).expect_err("an int where a ring is declared");
+    assert!(matches!(e.reason, Reason::WrongTag { .. }), "{e}");
+}
+
+#[test]
+fn the_ring_check_for_a_parameter_reads_the_plan_and_the_plan_round_trips() {
+    use crate::activate::Plan;
+    use colibri_core::sync::{KIND_FLOAT, KIND_INT, RingShape};
+    let h = proc_harness();
+    let feed = h.fn_id("feed").0;
+    let plan = Plan::from_program(&h.program, &[]).with_entries(&h.program, &[h.fn_id("feed")]);
+    let encoded = plan.encode();
+    let plan = Plan::decode(&encoded).expect("the plan decodes");
+    let q = ring_value(RingShape::scalar(KIND_INT).unwrap());
+    let m = ring_value(RingShape::class(&[KIND_INT, KIND_FLOAT]).unwrap());
+    check_handle_param(&plan, feed, 0, &q).expect("a Ring[int]");
+    check_handle_param(&plan, feed, 1, &m).expect("a Ring[Msg]");
+    for (i, v) in [(0, &m), (1, &q)] {
+        let e = check_handle_param(&plan, feed, i, v).expect_err("the other shape");
+        assert!(matches!(e.reason, Reason::WrongRingShape { .. }), "{e}");
+    }
+    // A cut record is refused, not read.
+    for cut in 0..encoded.len() {
+        assert!(Plan::decode(&encoded[..cut]).is_err(), "cut at {cut}");
+    }
 }

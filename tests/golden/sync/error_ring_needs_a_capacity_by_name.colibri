@@ -1,0 +1,3 @@
+fn main() {
+    print(Ring[int](8)) // error: `Ring` takes its capacity by name
+}

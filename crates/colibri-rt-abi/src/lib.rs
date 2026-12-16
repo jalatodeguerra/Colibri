@@ -42,7 +42,12 @@ use core::mem::{offset_of, size_of};
 /// 5: the TSan hook slots of the table (`slot::TSAN_*`, 192..204, row 14) are named in the layout
 /// numbers (`io.rt.slot.tsan_*`); a hook-mode object reaches the sanitizer's functions through
 /// them, a production table has them null.
-pub const IOBLOCK_ABI: u32 = 5;
+///
+/// 6: two more TSan hook slots (`slot::TSAN_ACQUIRE`, `slot::TSAN_RELEASE`, row 10): the
+/// release and acquire annotations (`__tsan_release(addr)`, `__tsan_acquire(addr)`) that a
+/// hook-mode object calls around the index accesses of a `Ring`, which are atomic instructions
+/// TSan cannot see. The Rust side of the ring uses real atomics, so the annotations pair with them.
+pub const IOBLOCK_ABI: u32 = 6;
 
 /// The loop budget of one call, as the compiler derives it for an entry (design 7.4.4):
 /// `base + per_frame * frames + per_event * events`, at most `max`. The object record holds one
@@ -347,7 +352,7 @@ impl IoBlock {
 /// | `0..64` | math and rounding wrappers, below | 7b |
 /// | `64..128` | the buffer kernels (`fill`, `copy_from`, `scale`, `add_from`, `scale_from`), `64..69` | 8 |
 /// | `128..192` | the `Sync` helpers (atomics, `ParamValues`, `Ring`, `BufferSlot`) | 7c, 10 |
-/// | `192..224` | the TSan hooks (`__tsan_func_entry/exit`, `read1..8`, `unaligned_read16`, and the writes: `192..204`), null in production | 14 |
+/// | `192..224` | the TSan hooks (`__tsan_func_entry/exit`, `read1..8`, `unaligned_read16`, the writes, `acquire` and `release`: `192..206`), null in production | 14 |
 /// | `224..256` | spare | |
 /// | `256..` | the realtime host shims of one program, numbered from [`HOST`] in the order the compiler first meets them | 7b |
 ///
@@ -421,7 +426,7 @@ pub mod slot {
     pub const BUFFER_END: u32 = BUFFER + 5;
     pub const SYNC: u32 = 128;
     /// The first slot of the TSan hooks (row 14; design 7.6): the range `192..224` is reserved,
-    /// the twelve slots below are used. Compiled code reaches them only when the object was made in
+    /// the fourteen slots below are used. Compiled code reaches them only when the object was made in
     /// hook mode (`Options::tsan`); a production table has them all null and a production object
     /// has no call through them.
     pub const TSAN: u32 = 192;
@@ -450,14 +455,20 @@ pub mod slot {
     /// `__tsan_unaligned_write16(addr)`: one 128-bit vector store (see
     /// [`TSAN_UNALIGNED_READ16`]).
     pub const TSAN_UNALIGNED_WRITE16: u32 = TSAN + 11;
+    /// `__tsan_acquire(addr)`: an acquire of the synchronisation object at `addr`, called after
+    /// the (invisible to TSan) atomic load of a `Ring` index in hook mode.
+    pub const TSAN_ACQUIRE: u32 = TSAN + 12;
+    /// `__tsan_release(addr)`: a release on the synchronisation object at `addr`, called before
+    /// the atomic store of a `Ring` index in hook mode.
+    pub const TSAN_RELEASE: u32 = TSAN + 13;
     /// One past the last slot the TSan range uses.
-    pub const TSAN_END: u32 = TSAN + 12;
+    pub const TSAN_END: u32 = TSAN + 14;
     /// The first slot of the host shims of a program.
     pub const HOST: u32 = 256;
 
     /// Every named slot, `(layout name without the `io.` prefix, number)`, in slot order; the
     /// range starts follow. The names are what the layout contract records.
-    pub const NAMED: [(&str, u32); 46] = [
+    pub const NAMED: [(&str, u32); 48] = [
         ("rt.slot.sin", SIN),
         ("rt.slot.cos", COS),
         ("rt.slot.tan", TAN),
@@ -503,6 +514,8 @@ pub mod slot {
         ("rt.slot.tsan_write4", TSAN_WRITE4),
         ("rt.slot.tsan_write8", TSAN_WRITE8),
         ("rt.slot.tsan_unaligned_write16", TSAN_UNALIGNED_WRITE16),
+        ("rt.slot.tsan_acquire", TSAN_ACQUIRE),
+        ("rt.slot.tsan_release", TSAN_RELEASE),
         ("rt.slot.host", HOST),
     ];
 
@@ -676,7 +689,8 @@ mod tests {
             ],
             [64, 65, 66, 67, 68, 69]
         );
-        // The TSan range: twelve hooks from 192, in the order of the sanitizer's own names.
+        // The TSan range: fourteen hooks from 192, in the order of the sanitizer's own names (the last
+        // two are the acquire and release annotations of the ring's indices).
         assert_eq!(
             [
                 slot::TSAN_FUNC_ENTRY,
@@ -687,12 +701,14 @@ mod tests {
                 slot::TSAN_WRITE1,
                 slot::TSAN_WRITE8,
                 slot::TSAN_UNALIGNED_WRITE16,
+                slot::TSAN_ACQUIRE,
+                slot::TSAN_RELEASE,
                 slot::TSAN_END
             ],
-            [192, 193, 194, 197, 198, 199, 202, 203, 204]
+            [192, 193, 194, 197, 198, 199, 202, 203, 204, 205, 206]
         );
         const { assert!(slot::TSAN_END <= 224) };
-        assert_eq!(IOBLOCK_ABI, 5);
+        assert_eq!(IOBLOCK_ABI, 6);
         assert_eq!(slot::name(slot::POW), Some("pow"));
         assert_eq!(slot::name(slot::HOST), None);
     }

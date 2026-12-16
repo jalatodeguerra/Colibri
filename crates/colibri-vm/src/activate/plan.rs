@@ -34,7 +34,7 @@
 //! u32 n_consts  { u32 global, str name, str ty, expect }*
 //! u32 n_entries { u32 fn_id, u32 n_params { str ty, expect }* }*
 //! expect = u8 tag, then: List: expect | Option, Class: u32 | Dyn: u32, str | Buf: u8
-//!        | Handle: u32 | Refused, GenericClass, UnsupportedHandle: str
+//!        | Handle: u32 | Ring: u32 count, u64 codes | Refused, GenericClass, UnsupportedHandle: str
 //! ```
 //!
 //! The decoder is a cursor: every read checks what is left, a count is checked against the bytes
@@ -459,6 +459,11 @@ fn put_expect(o: &mut Vec<u8>, e: &Expect) {
             o.push(15);
             put_u32(o, *k);
         }
+        Expect::Ring { count, codes } => {
+            o.push(16);
+            put_u32(o, *count);
+            o.extend_from_slice(&codes.to_le_bytes());
+        }
     }
 }
 
@@ -546,6 +551,19 @@ impl<'a> Cursor<'a> {
                     return Err(PlanError("an unknown handle kind"));
                 }
                 Ok(Expect::Handle(k))
+            }
+            16 => {
+                let count = self.u32()?;
+                let codes = u64::from_le_bytes(
+                    self.take(8)?
+                        .try_into()
+                        .map_err(|_| PlanError("it ends early"))?,
+                );
+                // The shape must be one the core can make: no garbage reaches the walk.
+                if colibri_core::sync::RingShape::decode(i64::from(count), codes as i64).is_none() {
+                    return Err(PlanError("a damaged ring shape"));
+                }
+                Ok(Expect::Ring { count, codes })
             }
             TAG_REFUSED => Err(Reason::Refused(self.str()?)),
             TAG_OPTION_PAYLOAD => Err(Reason::OptionPayload),

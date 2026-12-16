@@ -56,6 +56,9 @@ pub(super) enum Kind {
     /// leaf of the graph: the only things compiled code does with it are the atomic accesses of
     /// [`Handle`] (7.4.6 and 7.4.9).
     Sync(Handle),
+    /// A reference to a `Ring[T]` handle (a `Value::Sync` of kind `KIND_RING`): the address of the
+    /// `SyncHandle`, like [`Kind::Sync`]. The element says what a slot holds (7.4.6, 8.4).
+    Ring(RingElem),
     /// A string literal, by its index in the constants of the function: no machine value. It is
     /// the message of a `panic` or an `assert` (the only place a string has a compiled form,
     /// design 6.2), which the compiler turns into the index of the object's table of literals.
@@ -74,6 +77,28 @@ pub(super) enum Handle {
     Float,
     /// `ParamValues`.
     Params,
+}
+
+/// The element of a [`Kind::Ring`]: a scalar, or an instance of a class whose fields are all
+/// `bool`, `int` or `float` (checked when the kind is made).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RingElem {
+    Bool,
+    Int,
+    Float,
+    Obj(TypeId),
+}
+
+impl RingElem {
+    /// The kind of the value a push takes and a `try_pop_or` gives (a class: the object).
+    pub(super) fn value(self) -> Kind {
+        match self {
+            RingElem::Bool => Kind::Bool,
+            RingElem::Int => Kind::Int,
+            RingElem::Float => Kind::Float,
+            RingElem::Obj(t) => Kind::Obj(t),
+        }
+    }
 }
 
 impl Handle {
@@ -123,6 +148,10 @@ impl fmt::Display for Kind {
             Kind::Sync(Handle::Int) => f.write_str("an `Atomic[int]`"),
             Kind::Sync(Handle::Float) => f.write_str("an `Atomic[float]`"),
             Kind::Sync(Handle::Params) => f.write_str("a `ParamValues`"),
+            Kind::Ring(RingElem::Bool) => f.write_str("a `Ring[bool]`"),
+            Kind::Ring(RingElem::Int) => f.write_str("a `Ring[int]`"),
+            Kind::Ring(RingElem::Float) => f.write_str("a `Ring[float]`"),
+            Kind::Ring(RingElem::Obj(t)) => write!(f, "a `Ring` of the class of type {}", t.0),
         }
     }
 }
@@ -139,6 +168,38 @@ pub(super) fn ret_kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
         )),
         k => Ok(k),
     }
+}
+
+/// The kinds of the fields of class `id`, in order, for a `Ring` of it: each a `bool`, an `int` or
+/// a `float`, and at least one.
+pub(super) fn ring_fields(p: &Program, id: TypeId) -> Result<Vec<Kind>, String> {
+    let def = &p.types[id.0 as usize];
+    let TypeDefKind::Class { fields } = &def.kind else {
+        return Err(format!("a `Ring` of `{}`, which is not a class", def.name));
+    };
+    if id.0 < colibri_check::types::FIRST_USER_TYPE
+        || !def.params.is_empty()
+        || fields.is_empty()
+        || fields.len() > colibri_check::types::RING_MAX_FIELDS
+    {
+        return Err(format!(
+            "a `Ring` of `{}`: the element is a class of 1 to {} fields",
+            def.name,
+            colibri_check::types::RING_MAX_FIELDS
+        ));
+    }
+    fields
+        .iter()
+        .map(|f| match (&f.ty, f.weak) {
+            (Ty::Bool, false) => Ok(Kind::Bool),
+            (Ty::Int(IntTy::I64), false) => Ok(Kind::Int),
+            (Ty::Float, false) => Ok(Kind::Float),
+            _ => Err(format!(
+                "a `Ring` of `{}`: field `{}` is not a number or a `bool`",
+                def.name, f.name
+            )),
+        })
+        .collect()
 }
 
 pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
@@ -186,6 +247,21 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
                 }
             }
         }
+        Ty::Adt(colibri_check::types::RING_TYPE, args) => match args.as_slice() {
+            [Ty::Bool] => Kind::Ring(RingElem::Bool),
+            [Ty::Int(IntTy::I64)] => Kind::Ring(RingElem::Int),
+            [Ty::Float] => Kind::Ring(RingElem::Float),
+            [Ty::Adt(id, a)] if a.is_empty() => {
+                ring_fields(p, *id)?;
+                Kind::Ring(RingElem::Obj(*id))
+            }
+            _ => {
+                return Err(format!(
+                    "`{}` is not a `Ring` of a `bool`, an `int`, a `float` or a class of those",
+                    ty.render(&p.types)
+                ));
+            }
+        },
         Ty::Adt(id, args) if args.is_empty() => match &p.types[id.0 as usize].kind {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
             TypeDefKind::HostClass => {
@@ -712,6 +788,42 @@ impl<'a> FnInfo<'a> {
                 table("`len`")?;
                 defs.push((x, Kind::Int));
             }
+            SyncKind::RingPush | SyncKind::RingPopInto | SyncKind::RingPopOr => {
+                return Err(format!("{kind:?} of {}", Kind::Sync(handle)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The kinds of the ring operations (`RingPush`, `RingPopInto`, `RingPopOr`): the ring in `h`
+    /// says the element; the argument is that element (or the object to write into) and the
+    /// result a `bool`, or for `try_pop_or` the element.
+    fn ring_effect(
+        &self,
+        st: &[Slot],
+        kind: SyncKind,
+        x: Reg,
+        h: Reg,
+        a: Reg,
+        defs: &mut Vec<(Reg, Kind)>,
+    ) -> Result<(), String> {
+        let Kind::Ring(elem) = *rd(st, h)? else {
+            return Err(format!("{kind:?} of {}", rd(st, h)?));
+        };
+        match (kind, elem) {
+            (SyncKind::RingPush, e) => {
+                need(st, a, &e.value())?;
+                defs.push((x, Kind::Bool));
+            }
+            (SyncKind::RingPopInto, RingElem::Obj(t)) => {
+                need(st, a, &Kind::Obj(t))?;
+                defs.push((x, Kind::Bool));
+            }
+            (SyncKind::RingPopOr, e) if !matches!(e, RingElem::Obj(_)) => {
+                need(st, a, &e.value())?;
+                defs.push((x, e.value()));
+            }
+            _ => return Err(format!("{kind:?} of {}", Kind::Ring(elem))),
         }
         Ok(())
     }
@@ -972,6 +1084,12 @@ impl<'a> FnInfo<'a> {
                     }
                 }
             }
+            Op::Sync {
+                kind: kind @ (SyncKind::RingPush | SyncKind::RingPopInto | SyncKind::RingPopOr),
+                x,
+                h,
+                a,
+            } => self.ring_effect(st, kind, x, h, a, &mut defs)?,
             Op::Sync { kind, x, h, a } => self.sync_effect(st, kind, x, h, a, &mut defs)?,
             Op::Builtin { d, base, site } => {
                 let (b, argc) = super::host::builtin_site(&self.chunk, site)?;
