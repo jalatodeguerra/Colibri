@@ -766,7 +766,7 @@ fn row() {
 id = "defer"
 form = "defer, if its statement is allowed"
 status = "ok"
-since = "M2"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {

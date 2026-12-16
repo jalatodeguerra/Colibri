@@ -139,7 +139,17 @@
 //! budget hint takes the largest of the implementations' costs. `mut self` interface methods
 //! (`CallIfaceInout`) and generic interfaces stay refused.
 //!
-//! Not yet (M2 and later): `defer`, `for x in list` holds, `f32` and the narrow
+//! **`defer`** (row 9, part 2; design 7.3, open question 19). The bytecode compiler puts the
+//! deferred statement inline at every normal exit of its scope (the end of the block, a `return`,
+//! a `break` or `continue` out of it), guarded by `SkipIfDead`, which is the interpreter's
+//! "cancelled coroutine with its budget grace used up" and never holds in compiled code: so the
+//! statement is ordinary code, analysed and lowered as any other, and a refusal inside it names
+//! its own line. What a panic runs (the landing pads) is not reachable from the entry: a fault
+//! returns at once through every frame and runs no `defer`, so the state of a faulted graph
+//! differs from the interpreter's, which is why the differential runner does not compare it and
+//! why the graph is not reused after a fault (design 8.3).
+//!
+//! Not yet (M2 and later): `for x in list` holds, `f32` and the narrow
 //! integer types (and `u64`) as values of their own, string values (the messages of a `panic`
 //! and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
 
@@ -186,6 +196,9 @@ mod tests_buf;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_const;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_defer;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_diff;

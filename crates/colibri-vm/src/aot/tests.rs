@@ -652,7 +652,7 @@ fn what_cannot_be_typed_is_refused_with_function_and_line() {
 }
 
 #[test]
-fn a_mutating_receiver_defer_and_generics_are_refused() {
+fn a_mutating_receiver_a_defer_of_a_host_call_and_generics_are_refused() {
     let src = "struct P { n: int }\nimpl P {\n    fn bump(mut self) { self.n = self.n + 1 }\n}\n";
     let (program, _) = crate::source::check_source(src).unwrap();
     let name = &program
@@ -664,8 +664,10 @@ fn a_mutating_receiver_defer_and_generics_are_refused() {
     let r = refusal(src, name);
     assert!(r.reason.contains("mut self"), "{r}");
     let src = "fn f(a: int) -> int {\n    defer print(a)\n    return a\n}\n";
+    // A `defer` compiles (row 9, part 2); what it holds is held to the same rules, at its line.
     let r = refusal(src, "f");
-    assert!(r.reason.contains("defer"), "{r}");
+    assert_eq!(r.line, 2, "{r}");
+    assert!(r.op.starts_with("Print"), "{r}");
     let r = refusal("fn id[T](a: T) -> T { return a }\n", "id");
     assert!(r.reason.contains("generic"), "{r}");
 }
@@ -2551,6 +2553,11 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         ),
         (
             "call_dyn_second_impl_at_one_site",
+            "every_program_of_the_corpus_runs_the_same_compiled",
+        ),
+        // Row 9 part 2: `defer`, in the corpus (and `tests_defer`, which has the focused tests).
+        (
+            "defer",
             "every_program_of_the_corpus_runs_the_same_compiled",
         ),
         // Row 10: `Ring[T]`, in `tests_ring.rs` (the rings are handles that the harness's

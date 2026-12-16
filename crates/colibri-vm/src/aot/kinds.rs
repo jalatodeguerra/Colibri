@@ -612,11 +612,6 @@ impl<'a> FnInfo<'a> {
         if !def.body.captures.is_empty() {
             return Err(refuse("a closure body".into()));
         }
-        if !chunk.defers.is_empty() {
-            return Err(refuse(
-                "`defer` (not yet supported by the compiler, since M2)".into(),
-            ));
-        }
         let mut params = Vec::new();
         for (i, p) in def.sig.params.iter().enumerate() {
             params.push(
@@ -1004,6 +999,13 @@ impl<'a> FnInfo<'a> {
         }
         match op {
             Op::Step { .. } | Op::Mark | Op::CheckHooks | Op::FoldHooks => {}
+            // The deferred statement of a `defer`, which the bytecode compiler put inline at every
+            // normal exit of its scope: its code is ordinary code of the function. What guards it
+            // is the interpreter's budget grace (`SkipIfDead`, a coroutine that was cancelled):
+            // compiled code has none, so the statement always runs and there is nothing to skip.
+            // The landing pads (what a panic runs) are not reachable from the entry: a fault
+            // returns at once and no `defer` runs on it (design 7.3, open question 19).
+            Op::SkipIfDead { .. } => {}
             // A back edge: the lowering charges the budget (`Em::charge`).
             Op::Loop { off, .. } => succs = vec![jt(i64::from(off))],
             Op::DropCheck { r } | Op::Drop { r } | Op::DropInert { r } => defs.push((r, Unit)),

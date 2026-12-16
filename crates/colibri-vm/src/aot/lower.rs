@@ -1861,6 +1861,7 @@ impl<'a, 'b> Em<'a, 'b> {
             | Op::Mark
             | Op::CheckHooks
             | Op::FoldHooks
+            | Op::SkipIfDead { .. }
             | Op::DropCheck { .. }
             | Op::Drop { .. }
             | Op::DropInert { .. }

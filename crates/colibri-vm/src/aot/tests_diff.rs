@@ -17,7 +17,8 @@ use super::diff::{Miss, Report, Spec, run_generated, run_generated_with, run_pro
 use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
 use super::{
-    tests, tests_activate, tests_buf, tests_const, tests_dyn, tests_num, tests_sync, tests_vec,
+    tests, tests_activate, tests_buf, tests_const, tests_defer, tests_dyn, tests_num, tests_sync,
+    tests_vec,
 };
 
 /// A program of the corpus.
@@ -517,6 +518,7 @@ fn corpus() -> Vec<Prog> {
         )
         .makers(&["seeded_chain", "seeded_tick", "make_many", "make_nest"])
         .activated("seeded_chain"),
+        Prog::new("defer", &["defer"], tests_defer::SRC, &tests_defer::ROOTS).makers(&["make_log"]),
         Prog::new(
             "an activated processor",
             &[],
@@ -669,7 +671,7 @@ fn table_rows() -> Vec<(String, String)> {
 /// source with the state passed in), the function to compile, and the text of the refusal. The
 /// test fails when one compiles, and says to move it to a program of [`corpus`]: a waiting row
 /// and a covered row are never the same row.
-const WAITING: [(&str, &str, &str, &str); 6] = [
+const WAITING: [(&str, &str, &str, &str); 5] = [
     (
         "for_in_list_of_scalars",
         "fn f(xs: List[float]) -> float {\n let mut a = 0.0\n for x in xs { a += x }\n return a\n}",
@@ -687,12 +689,6 @@ const WAITING: [(&str, &str, &str, &str); 6] = [
         "fn f(x: f32) -> float {\n let mut a = 0.0\n for i in 0..10 { a = a + x }\n return a\n}",
         "f",
         "`f32` has no compiled form",
-    ),
-    (
-        "defer",
-        "class H { n: int }\nfn f(h: H) {\n defer h.n += 1\n h.n += 2\n}",
-        "f",
-        "`defer`",
     ),
     (
         "string_literal_and_const_compared",
