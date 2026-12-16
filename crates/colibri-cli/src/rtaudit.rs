@@ -57,29 +57,33 @@ fn count(allocs: u64, frees: u64) {
     }
 }
 
+// The methods are never inlined: with fat LTO the global allocator is inlined at every allocation
+// site of the binary, and the check then costs about 500 KB of code (measured); out of line there
+// is one copy and the sites are as they were.
+//
 // SAFETY: every method forwards to the wrapped allocator unchanged, with the caller's arguments,
 // so the contract of `GlobalAlloc` is the one it already keeps; the counters are `const`
 // thread-local `Cell`s, which never allocate.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Audit<A> {
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         note(1, 0);
         // SAFETY: the caller upholds `GlobalAlloc`'s contract, and it is passed on.
         unsafe { self.0.alloc(l) }
     }
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         note(1, 0);
         // SAFETY: the caller upholds `GlobalAlloc`'s contract, and it is passed on.
         unsafe { self.0.alloc_zeroed(l) }
     }
-    #[inline]
+    #[inline(never)]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         note(1, 1);
         // SAFETY: the caller upholds `GlobalAlloc`'s contract, and it is passed on.
         unsafe { self.0.realloc(p, l, n) }
     }
-    #[inline]
+    #[inline(never)]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         note(0, 1);
         // SAFETY: the caller upholds `GlobalAlloc`'s contract, and it is passed on.
