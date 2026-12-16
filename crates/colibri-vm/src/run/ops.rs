@@ -111,7 +111,8 @@ impl Machine {
     ) -> Result<Rc<Chunk>, Ctl> {
         let span = chunk.spans[pc - 1];
         match self.chunk_of(f) {
-            Some(Ok(c)) => Ok(c),
+            // A guarded function is called through its stub, which the compile just made.
+            Some(Ok(c)) => Ok(self.fns[f.0 as usize].chunk.get().map_or(c, Rc::clone)),
             Some(Err(msg)) => {
                 Err(self.internal(fiber, span, &format!("cannot compile a function: {msg}")))
             }

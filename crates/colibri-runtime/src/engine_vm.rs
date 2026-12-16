@@ -222,6 +222,10 @@ impl RuntimeEngine for VmEngine {
         self.machine.set_compile_all(on);
     }
 
+    fn set_rt_guard(&mut self, hooks: Option<std::rc::Rc<dyn colibri_vm::RtHooks>>) {
+        self.machine.set_rt_guard(hooks);
+    }
+
     fn set_native(&mut self, mode: colibri_vm::NativeMode) {
         self.machine.set_native(mode);
     }

@@ -153,7 +153,7 @@ impl Machine {
 
     /// The chunk of the frame a call of host function `id` gets: it has no code, and its body is
     /// the host function's empty one, which names it in a trace and holds what it borrows.
-    fn shim(&mut self, id: HostFnId, body: &Rc<Body>) -> Rc<Chunk> {
+    pub(crate) fn shim(&mut self, id: HostFnId, body: &Rc<Body>) -> Rc<Chunk> {
         let slot = id.0 as usize;
         if self.host_impls.shims.len() <= slot {
             self.host_impls.shims.resize(slot + 1, None);

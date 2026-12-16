@@ -10,7 +10,7 @@ code, and building an executable. [Debugging](debugging.md), [testing](testing.m
 | `colibri run [file or folder]` | check, then run (`--watch`, `--leaks`, `--profile`, `--profile-rc`) |
 | `colibri check [file or folder]` | type-check only |
 | `colibri fmt [paths]` | format files in place (`--check` only reports) |
-| `colibri test [file or folder]` | run the tests, see [testing](testing.md) |
+| `colibri test [file or folder]` | run the tests, see [testing](testing.md) (`--realtime` audits the calls into `@realtime` functions, see [real-time functions](testing.md#real-time-functions---realtime)) |
 | `colibri repl` | an interactive session |
 | `colibri lsp` | the language server, for editors |
 | `colibri debug` | the debug adapter, see [debugging](debugging.md) |

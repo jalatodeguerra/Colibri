@@ -13,6 +13,9 @@ colibri-runtime/src/convert.rs::CONVERT_DEPTH | const-cell | depth of the conver
 colibri-runtime/src/convert.rs::CONVERT_ROOM | const-cell | bytes a conversion may still copy; its guard restores it on drop and on unwind
 colibri-vm/src/stacks.rs::SKIP_HEADROOM | const-cell | test toggle of the Windows coroutine switch headroom
 colibri-vm/src/stacks.rs::NO_WALK_STACK | const-cell | test toggle: walks behave as if no stack could be mapped
+colibri-cli/src/rtaudit.rs::ARMED | const-cell | whether the allocation audit of `colibri test --realtime` counts on this thread: a bool, set by the auditor around one call and read by the global allocator, so it cannot allocate
+colibri-cli/src/rtaudit.rs::ALLOCS | const-cell | the allocations the audit counted on the thread that armed it
+colibri-cli/src/rtaudit.rs::FREES | const-cell | the frees the audit counted on the thread that armed it
 
 # ---- const but with a destructor: justified ----
 colibri-vm/src/stacks.rs::WALK_POOL | const-destructor | the walk stacks of a thread (RefCell<Vec<DefaultStack>>, has a destructor that registers on first touch). Reached only through `on_walk_stack`: channels, Shared, Mutex, thread tasks and worker transfer, all of which a thread-free Vm refuses (VmBuilder::thread_free), so a Vm that is moved between threads never touches it

@@ -48,6 +48,7 @@ mod places;
 mod profile;
 mod quiesce;
 mod rc;
+mod rtguard;
 mod run;
 mod safepoint;
 mod shared;
@@ -107,6 +108,7 @@ pub use machine::{
 pub use native::native_totals;
 pub use profile::{PROFILE_SLICE, Profile, ProfileSample, ProfileWeight};
 pub use rc::{RcLine, RcProfile};
+pub use rtguard::{RtCall, RtHooks, RtResult};
 pub use source::{
     Options, Outcome, compile_source, run_source, run_source_native, run_source_with,
 };

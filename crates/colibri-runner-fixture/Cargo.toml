@@ -16,6 +16,11 @@ colibri-lsp = { version = "0.1.0", path = "../colibri-lsp" }
 clap = { workspace = true }
 mimalloc = { workspace = true }
 
+# `colibri-under-test` is `colibri`'s own `main.rs`, which installs the counting allocator of
+# `colibri test --realtime` under this feature (and the library has to be built with it too).
+[features]
+rtaudit = ["colibri-lang/rtaudit"]
+
 [[bin]]
 name = "colibri-runner-fixture"
 path = "src/main.rs"

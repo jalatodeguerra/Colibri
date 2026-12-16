@@ -595,6 +595,17 @@ impl Machine {
         span: Span,
     ) -> Result<Option<Value>, Ctl> {
         match self.chunk_of(f) {
+            // `go f(x)` of a `@realtime` function, with an audit installed (`rtguard`): the call
+            // is made now, in its window, on the coroutine's fiber. It cannot pause, so it is
+            // over before this resumption is.
+            Some(Ok(chunk)) if self.rt_guard.is_some() && self.is_guarded(f) => {
+                let (result, _) =
+                    self.enter_guarded(fiber, chunk, values, closure, false, Some(span));
+                if let Some(k) = keep {
+                    self.release(k);
+                }
+                result.map(Some)
+            }
             Some(Ok(chunk)) => self.begin_chunk(fiber, chunk, values, closure, keep),
             other => {
                 self.release_all(values);

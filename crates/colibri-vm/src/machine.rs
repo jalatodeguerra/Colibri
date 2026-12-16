@@ -73,7 +73,11 @@ pub const NATIVE_AVAILABLE: bool = cfg!(native_tier);
 /// A body and its chunk, compiled the first time it is called.
 pub(crate) struct Slot {
     pub body: Rc<Body>,
+    /// What a call runs. For a guarded function (`rtguard`) it is the stub, which no dispatch
+    /// loop runs, and the compiled body is in `real`.
     pub chunk: OnceCell<Rc<Chunk>>,
+    /// The body of a guarded function; empty for every other slot.
+    pub real: OnceCell<Rc<Chunk>>,
 }
 
 impl Slot {
@@ -81,20 +85,43 @@ impl Slot {
         Slot {
             body,
             chunk: OnceCell::new(),
+            real: OnceCell::new(),
         }
     }
 
-    /// The compiled chunk, compiling it on first use.
+    /// The compiled chunk, compiling it on first use: what a call of the function runs (the stub
+    /// of a guarded function, see [`Slot::runnable`] for the one to enter from Rust).
     pub fn chunk(&self, id: Option<FnId>, env: &CompileEnv) -> Result<Rc<Chunk>, String> {
         if let Some(c) = self.chunk.get() {
             return Ok(Rc::clone(c));
         }
-        let chunk = Rc::new(compile_body(&self.body, id, env)?);
+        let chunk = compile_body(&self.body, id, env)?;
+        let guarded =
+            id.is_some_and(|f| env.rt_guarded.get(f.0 as usize).copied().unwrap_or(false));
+        let chunk = if guarded {
+            // The real chunk, and beside it the stub: the same code with nothing verified, which
+            // a call refuses into the guard (`rtguard`).
+            let mut stub = compile_body(&self.body, id, env)?;
+            stub.verified_len = 0;
+            let _ = self.real.set(Rc::new(chunk));
+            Rc::new(stub)
+        } else {
+            Rc::new(chunk)
+        };
         if let Some(debug) = &env.debug {
-            debug.adopt(&chunk);
+            // The chunk that runs gets the breakpoints: the body of a guarded function, whose
+            // stub is never run.
+            debug.adopt(self.real.get().unwrap_or(&chunk));
         }
         let _ = self.chunk.set(Rc::clone(&chunk));
         Ok(chunk)
+    }
+
+    /// The chunk that may be entered from Rust or run as a frame: the body of a guarded function,
+    /// else the chunk.
+    pub fn runnable(&self, id: Option<FnId>, env: &CompileEnv) -> Result<Rc<Chunk>, String> {
+        let chunk = self.chunk(id, env)?;
+        Ok(self.real.get().map_or(chunk, Rc::clone))
     }
 }
 
@@ -174,6 +201,8 @@ pub struct Machine {
     pub(crate) rc: Option<Box<crate::rc::RcCounter>>,
     /// The debugger's state while debug mode is on (`Machine::set_debug`).
     pub(crate) debug: Option<Box<crate::debug::DebugState>>,
+    /// The audit of `@realtime` calls (`Machine::set_rt_guard`).
+    pub(crate) rt_guard: Option<Box<crate::rtguard::RtGuard>>,
     /// Tests only: runs at every `print`, so a test can call back into Colibri from inside the
     /// dispatch loop (a native re-entry, like a user `Show` or a `Drop` hook would).
     #[cfg(test)]
@@ -220,6 +249,7 @@ impl Machine {
             profiler: None,
             rc: None,
             debug: None,
+            rt_guard: None,
             scratch: String::new(),
             #[cfg(test)]
             print_hook: None,
@@ -362,6 +392,7 @@ impl Machine {
         self.env = CompileEnv::for_program(program);
         self.env.count_rc = self.rc.is_some();
         self.env.debug = self.debug.as_ref().map(|d| Rc::clone(&d.shared));
+        self.guard_program(program, worker);
         if worker {
             // Only the constants are initialised; every other value is checked on each use.
             self.inits = program
@@ -394,17 +425,37 @@ impl Machine {
         self.globals.get(g.0 as usize)
     }
 
+    /// Which functions of `program` the audit of `@realtime` calls guards (`rtguard`): the
+    /// `@realtime` ones when an audit is installed, and none in a worker or without one. Part of
+    /// every installation of a program (a load, a patch, a session's extension), after `env` is
+    /// made.
+    pub(crate) fn guard_program(&mut self, program: &Program, worker: bool) {
+        self.env.rt_guarded = if self.rt_guard.is_some() && !worker {
+            program.fns.iter().map(|f| f.realtime).collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(g) = &mut self.rt_guard {
+            g.realtime = self.env.rt_guarded.clone();
+        }
+    }
+
     /// The chunk of function `f`, compiled on first use.
     pub(crate) fn chunk_of(&self, f: FnId) -> Option<Result<Rc<Chunk>, String>> {
         let slot = self.fns.get(f.0 as usize)?;
-        Some(slot.chunk(Some(f), &self.env))
+        Some(slot.runnable(Some(f), &self.env))
     }
 
     /// Whether `chunk` is the one a slot of the loaded program holds, so it was compiled with
     /// this load's `env` against this load's bodies. A frame keeps its chunk across a patch or a
     /// session's extension (`embed.rs`); such a chunk is not.
     pub(crate) fn compiled_for_this_load(&self, chunk: &Chunk) -> bool {
-        let is = |s: &Slot| s.chunk.get().is_some_and(|c| std::ptr::eq(&**c, chunk));
+        let is = |s: &Slot| {
+            s.real
+                .get()
+                .or_else(|| s.chunk.get())
+                .is_some_and(|c| std::ptr::eq(&**c, chunk))
+        };
         match chunk.fn_id {
             Some(f) => self.fns.get(f.0 as usize).is_some_and(is),
             None => self.script.iter().chain(&self.global_inits).any(is),

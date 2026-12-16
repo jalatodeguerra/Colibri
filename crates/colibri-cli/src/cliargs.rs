@@ -213,6 +213,14 @@ pub struct TestExtraArgs {
     /// Match `--filter` against the exact test name instead of a substring
     #[arg(long)]
     pub exact: bool,
+    /// Audit the calls the tests make into `@realtime` functions: each runs with an allocation
+    /// and free counter armed around the call (and not around the rest of the test), and a call
+    /// that allocates or frees anything fails the test, naming the function and the line of the
+    /// call. With the `aot` feature each call is also run as compiled code and the results and
+    /// faults are compared; without it that is skipped (one line says so). Runs the interpreter
+    /// (no native tier). Needs a `colibri` built with the `rtaudit` or the `aot` feature
+    #[arg(long, conflicts_with_all = ["leaks", "profile", "profile_rc"])]
+    pub realtime: bool,
 }
 
 /// The arguments of `new`.

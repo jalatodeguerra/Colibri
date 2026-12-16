@@ -44,6 +44,7 @@ pub struct VmBuilder {
     clock: Option<Box<dyn Clock>>,
     cfg: BuildCfg,
     compile_all: bool,
+    rt_audit: Option<Rc<dyn colibri_vm::RtHooks>>,
     safepoint_slice: Option<u32>,
     worker_threads: Option<usize>,
     worker_extra_cap: Option<usize>,
@@ -238,6 +239,16 @@ impl VmBuilder {
         self
     }
 
+    /// Audits the calls into `@realtime` functions that code which is not `@realtime` makes (real-time
+    /// design 6.4; `colibri test --realtime`): `hooks` runs at the two ends of each such call, with
+    /// nothing added to any other call. The program is loaded after this, and the `Vm` should run
+    /// the interpreter ([`colibri_vm::NativeMode::Off`]): native code is not a run of the
+    /// reference. Thread tasks are not audited.
+    pub fn realtime_audit(mut self, hooks: Rc<dyn colibri_vm::RtHooks>) -> Self {
+        self.rt_audit = Some(hooks);
+        self
+    }
+
     /// Limits the memory this `Vm`'s entries may hold to `bytes` (approximately: see
     /// [`Vm::set_memory_limit`]). **The program must have installed the counting allocator**
     /// ([`crate::CountingAlloc`]) as its global allocator, or [`VmBuilder::build`] panics, with a
@@ -311,6 +322,7 @@ impl VmBuilder {
         };
         let mut engine = engine_vm::new_engine(out, self.max_call_depth, self.native_stack_budget);
         engine.set_compile_all(self.compile_all);
+        engine.set_rt_guard(self.rt_audit.clone());
         if let Some(mode) = self.native {
             engine.set_native(mode);
         }
@@ -424,6 +436,7 @@ impl Vm {
             clock: None,
             cfg: BuildCfg::default(),
             compile_all: false,
+            rt_audit: None,
             safepoint_slice: None,
             worker_threads: None,
             worker_extra_cap: None,

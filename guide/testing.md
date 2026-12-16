@@ -13,6 +13,7 @@ something in it panics.
 - [Tests in a package](#tests-in-a-package)
 - [Choosing tests, and seeing their output](#choosing-tests-and-seeing-their-output)
 - [Limits, leaks and profiles](#limits-leaks-and-profiles)
+- [Real-time functions: `--realtime`](#real-time-functions---realtime)
 - [Time in tests](#time-in-tests)
 
 ## Writing a test
@@ -493,6 +494,85 @@ hint says that it is one large call, not necessarily a loop.
 The same flags that `colibri run` has work here: `--leaks` reports the reference cycles that
 each test leaked (`--leaks=error` fails the test), and `--profile` and `--profile-rc` make one
 profile of all the tests. See [the tools page](tools.md).
+
+## Real-time functions: `--realtime`
+
+A [`@realtime`](builtins.md#realtime-code-for-an-audio-thread) function promises to allocate and
+free nothing. `colibri test --realtime` holds it to that in the tests. The tests are the ones you
+already have; the flag changes how the calls into `@realtime` functions are run:
+
+```colibri,test
+@realtime
+fn scale(samples: Buffer[float], gain: float) -> float {
+    let mut peak = 0.0
+    for i in 0..samples.len() {
+        samples[i] = samples[i] * gain
+        if samples[i] > peak {
+            peak = samples[i]
+        }
+    }
+    return peak
+}
+
+test "a gain of two doubles the peak" {
+    let block = Buffer[float](4)
+    for i in 0..4 {
+        block[i] = 0.25 * float(i + 1)
+    }
+    assert_eq(scale(block, 2.0), 2.0)
+}
+```
+
+```output
+running 1 test
+test sample::a gain of two doubles the peak ... ok
+
+1 passed, 0 failed
+```
+
+`colibri test --realtime` runs the same test and prints the same thing on standard output (and the
+same JSON with `--json`, and the same exit codes). It needs a `colibri` built with the allocation
+counter: `cargo build --features rtaudit` (the counter, and the interpreter) or `--features aot`
+(the counter, and the compiled code too, see below). The shipped release has neither, because the
+counter is a check in every allocation of the process; it says so and exits with 2. What the flag
+adds:
+
+- **An allocation counter around each call.** Every call a test makes into a `@realtime` function
+  runs with a counter of allocations and frees armed, and a call that allocates or frees anything
+  fails the test, with the function's name, the counts and the line of the call in the test:
+  ``realtime audit: `scale` allocated 3 times and freed 3 times in this call; a `@realtime`
+  function allocates and frees nothing``. The counter is armed around the call and not around the
+  test: the test builds its buffers and checks its results with whatever it needs, and only what
+  the function does itself is counted. Calls the function makes to other functions are inside the
+  window; a call from one `@realtime` function to another is not counted twice. The calls the
+  runtime makes for the test are audited the same way: `==` that runs a `@realtime` `eq`, an
+  operator of a type parameter, a callback a host function calls, `go f(x)`. A call that panics
+  fails the test with its own panic, not an audit message (and so does a test that runs out of its
+  `--budget` inside a call). The checker already refuses every form that allocates in a
+  `@realtime` function, so this finds what it cannot see: a host function declared `@realtime`
+  that allocates, or the interpreter itself.
+- **The compiled code, side by side.** A `colibri` built with the `aot` feature (the one
+  [`build-rt`](tools.md#building-real-time-code-build-rt) needs) also compiles each `@realtime`
+  function the tests call, in the process, with the options `build-rt` uses, and runs every call
+  twice: interpreted, and compiled on a copy of the arguments, with the budget the entry records
+  (a call that uses it up is a `BUDGET` fault). The two must agree on the result, on every buffer
+  argument afterwards and on a fault (the function, the line, the kind of fault and its detail,
+  such as the message of a `panic`). A difference fails the test and says what differs, in place
+  of the call's own panic if it had one. A buffer given twice (`gain(b, b, 2.0)`) is one buffer in
+  both runs. A function the compiler refuses fails the test with the
+  message `build-rt` prints (`not compilable: NAME: line N: pc P (op): reason`).
+- **What cannot be compared is said, not failed.** Only `int`, `float`, `bool` and `Buffer`
+  arguments can be copied for the second run, so a call with an object, a list or a handle, a
+  function that reads a module-level value, or one that returns anything but a number or `bool`,
+  runs interpreted only. After the summary `colibri` writes one line to standard error for each
+  function: ``realtime: `scale` compared with compiled code (3 calls)`` or ``realtime: `process`
+  interpreter only: ...`` with the reason. A `colibri` built with `rtaudit` and without `aot` runs the
+  interpreter with the counter and writes one line saying that the comparison with compiled code
+  is unavailable (and one line for each function that says it was audited for allocations only).
+
+The counting is for the thread that runs the test: work a test hands to another thread is not
+counted, and the calls a thread task (`task.run`) makes are not audited. `--realtime` runs the interpreter (there is no native tier in this mode), and cannot be
+combined with `--leaks`, `--profile` or `--profile-rc`.
 
 ## Time in tests
 

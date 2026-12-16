@@ -173,6 +173,7 @@ pub fn runner_main(table: &'static [Binding]) -> ExitCode {
                     fail_fast,
                     list,
                     exact,
+                    realtime,
                 },
             json,
         } => {
@@ -195,6 +196,7 @@ pub fn runner_main(table: &'static [Binding]) -> ExitCode {
                     list,
                     exact,
                     json,
+                    realtime,
                 },
             )
         }

@@ -360,6 +360,19 @@ impl Vm {
         self.program.as_deref()
     }
 
+    /// The checked program that is loaded, shared: what the hooks of
+    /// [`VmBuilder::realtime_audit`] keep to name functions and compile them.
+    #[doc(hidden)]
+    pub fn program_shared(&self) -> Option<Rc<Program>> {
+        self.program.clone()
+    }
+
+    /// The sources of the loaded program, shared (see [`Vm::program_shared`]).
+    #[doc(hidden)]
+    pub fn sources_shared(&self) -> Rc<SourceMap> {
+        Rc::clone(&self.sources)
+    }
+
     /// The sources of the loaded program.
     pub fn sources(&self) -> &SourceMap {
         &self.sources

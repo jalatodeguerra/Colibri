@@ -350,6 +350,9 @@ pub use class::{
 /// }
 /// ```
 pub use colibri_bind::{export, module};
+/// The checked program, for the audit of `@realtime` calls (not part of the embedding interface).
+#[doc(hidden)]
+pub use colibri_check::hir::Program;
 pub use colibri_check::package::{
     AssetPatterns, Build, GitSpec, Manifest, RustDependency, RustSource, asset_path_problem,
     parse_manifest,
@@ -378,7 +381,7 @@ pub use colibri_syntax::{Diagnostic, Severity, SourceMap, Span};
 #[doc(hidden)]
 pub use colibri_vm::{
     NATIVE_AVAILABLE, NativeMode, NativeStats, Profile, ProfileSample, ProfileWeight, RcLine,
-    RcProfile, native_totals,
+    RcProfile, RtCall, RtHooks, RtResult, native_totals,
 };
 #[doc(hidden)]
 pub use convert::ArgBuf;
