@@ -1178,6 +1178,7 @@ fn the_generated_programs_cover_the_allow_list() {
         "while w",
         "{ break }",
         "{ continue }",
+        "defer ",
         "match ",
         "{ return ",
         "} else {",

@@ -3,20 +3,20 @@
 //! the seeded test that runs a bounded number of them in every test run (`tests_diff.rs`).
 //!
 //! A program has a prelude (two classes and their constructors) and a few functions, each of which
-//! may call the ones before it. A function takes scalars (`int`, `float`, `bool`), objects
-//! (`Cell`, `Rack`: scalar fields, lists, `Atomic` and `ParamValues` handles), interface values
-//! (`Shape`: a call dispatched on the class of the `Cell` or `Rack` it holds) and buffers and
-//! slices of every element type, and has: scalar locals and control flow (`if`, `match`, counted
-//! `for` loops over a literal or over a length, `while` loops with a counter, `break`, `continue`,
-//! early `return`), integer and float arithmetic with the edges (division by a value that may be
-//! zero, `+` that may overflow, `int(float)` that may be out of range, narrowing conversions), the
-//! numeric methods and the math functions, element reads and writes with indices that may be out
-//! of bounds, field and list writes, the bulk operations of buffers (lengths that may differ),
-//! the handles' operations, `assert` and `panic` with literals, module values (folded `const`s,
-//! and the lists and values of the const table, which an activated graph's table gives compiled
-//! code), and calls. Every loop is bounded
-//! by a literal or by the length of a buffer or list the runner made, so that a program ends; the
-//! calls, the faults and the state they leave are what the runner compares.
+//! may call the ones before it. A function takes scalars (`int`, `float`, `bool`), objects (`Cell`,
+//! `Rack`: scalar fields, lists, `Atomic` and `ParamValues` handles), interface values (`Shape`: a
+//! call dispatched on the class of the `Cell` or `Rack` it holds) and buffers and slices of every
+//! element type, and has: scalar locals and control flow (`if`, `match`, counted `for` loops over a
+//! literal or over a length, `for x in` a rack's list, `while` loops with a counter, `break`,
+//! `continue`, early `return`, `defer`), integer and float arithmetic with the edges (division by a
+//! value that may be zero, `+` that may overflow, `int(float)` that may be out of range, narrowing
+//! conversions), the numeric methods and the math functions, element reads and writes with indices
+//! that may be out of bounds, field and list writes, the bulk operations of buffers (lengths that
+//! may differ), the handles' operations, `assert` and `panic` with literals, module values (folded
+//! `const`s, and the lists and values of the const table, which an activated graph's table gives
+//! compiled code), and calls. Every loop is bounded by a literal or by the length of a buffer or
+//! list the runner made, so that a program ends; the calls, the faults and the state they leave are
+//! what the runner compares.
 //!
 //! Every draw of the generator is one `u16`: [`Rng::seeded`] makes them from a seed and records
 //! them, [`Rng::from_bytes`] reads them (two bytes each, little endian, zero once the bytes are
@@ -821,8 +821,50 @@ impl Gen {
                     }
                 }
             }
+            24 => self.defer_stmt(),
             _ => self.write_stmt(),
         }
+    }
+
+    /// A `defer` of a write: it runs at every normal exit of its scope (in a loop body at the
+    /// end of every trip, and on `break`, `continue` and `return`) and on no fault, after the
+    /// value of a `return` is computed.
+    fn defer_stmt(&mut self) {
+        let cells = self.refs_of(|r| r == R::Cell);
+        let racks = self.refs_of(|r| r == R::Rack);
+        let f64s = self.refs_of(|r| matches!(r, R::F64(V::Buf | V::Mut)));
+        let vars: Vec<Var> = self
+            .scopes
+            .iter()
+            .flatten()
+            .filter(|v| v.mutable && v.ty != T::Bool)
+            .cloned()
+            .collect();
+        let text = match self.rng.below(4) {
+            0 if !cells.is_empty() => {
+                let c = &cells[0];
+                format!("{c}.v = {c}.v * 0.5 + {}", self.float(2))
+            }
+            1 if !racks.is_empty() => {
+                let r = &racks[0];
+                if self.rng.chance(50) {
+                    format!("{r}.k = {r}.k + {}", self.float(2))
+                } else {
+                    format!("{r}.ns[{}] = {}", self.index(1), self.int(2))
+                }
+            }
+            2 if !f64s.is_empty() => {
+                let b = &f64s[0];
+                format!("{b}[{}] = {}", self.index(1), self.float(2))
+            }
+            3 if !vars.is_empty() => {
+                let v = vars[self.rng.below(vars.len() as u64) as usize].clone();
+                let e = self.expr_of(v.ty, 2);
+                format!("{} = {e}", v.name)
+            }
+            _ => return self.write_stmt(),
+        };
+        line!(self, "defer {text}");
     }
 
     fn expr_of(&mut self, ty: T, d: u32) -> String {
