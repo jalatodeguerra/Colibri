@@ -172,10 +172,12 @@ pub(crate) fn new_engine(
 }
 
 impl RuntimeEngine for VmEngine {
+    #[cfg(feature = "activate")]
     fn quiesce(&mut self) -> Result<colibri_vm::QuiesceReport, colibri_vm::QuiesceError> {
         self.machine.quiesce(&mut self.fiber)
     }
 
+    #[cfg(feature = "activate")]
     fn activate(
         &mut self,
         program: &Program,
@@ -194,6 +196,7 @@ impl RuntimeEngine for VmEngine {
         )
     }
 
+    #[cfg(feature = "activate")]
     fn activate_record(
         &mut self,
         object: &[u8],
@@ -214,6 +217,7 @@ impl RuntimeEngine for VmEngine {
         )
     }
 
+    #[cfg(feature = "activate")]
     fn deactivate(&mut self, activation: colibri_vm::activate::Activation) {
         activation.deactivate(&mut self.machine);
     }

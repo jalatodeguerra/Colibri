@@ -1,16 +1,16 @@
 //! `activate`: the hand-over of a processor graph to compiled code (real-time design 8.3; plan
 //! row 12, parts 1 and 2).
 //!
-//! It is built in every configuration: the walk needs no compiler. A runner (a plugin's host
-//! without the `aot` feature) has no `Program`, and activates from **the object record** the
-//! build linked into the plugin ([`activate_record`]): the record carries an activation plan
-//! ([`Plan`]: the class names and field names, each field's [`Expect`] or the reason its declared
-//! type is refused, the implementation table, the const table) and the layout numbers the
-//! compiled code was built against, which the runner compares with its own binary's before
-//! anything is walked ([`check_layout`]: the `IoBlock` abi and size, then every number and the
-//! hash; a mismatch is [`Reason::Layout`]). [`activate`] is the same walk over the plan of a
-//! loaded program (embedders and tests); in a test build it encodes and decodes that plan and
-//! asserts the round trip, so the two paths cannot drift apart.
+//! It is built with the `activate` feature (which `aot` includes): the walk needs no compiler. A
+//! runner (a plugin's host with `activate` and without the `aot` feature) has no `Program`, and
+//! activates from **the object record** the build linked into the plugin ([`activate_record`]): the
+//! record carries an activation plan ([`Plan`]: the class names and field names, each field's
+//! [`Expect`] or the reason its declared type is refused, the implementation table, the const
+//! table) and the layout numbers the compiled code was built against, which the runner compares
+//! with its own binary's before anything is walked ([`check_layout`]: the `IoBlock` abi and size,
+//! then every number and the hash; a mismatch is [`Reason::Layout`]). [`activate`] is the same walk
+//! over the plan of a loaded program (embedders and tests); in a test build it encodes and decodes
+//! that plan and asserts the round trip, so the two paths cannot drift apart.
 //!
 //! **A field is refused by its declared type, up front.** The plan decides each field's promise
 //! from the declared type alone, so a class that declares a field of a refused type (a `Map`, a

@@ -1045,8 +1045,11 @@ does not accept (`root.voices[3].cb`) and an `ActivateReason` that you can match
 another kind than the field's type, a closure or a map in the graph, a reference from outside,
 a layout that is not the running binary's, and so on; the enum is `#[non_exhaustive]`).
 
-`activate`, `activate_object`, `deactivate` and `ActivateReason` are in every build: they need no
-compiler, so a plugin's runner built without the `aot` feature can hand a graph over. Such a
+`quiesce`, `activate`, `activate_object`, `deactivate` and `ActivateReason` are behind the
+`activate` feature of `colibri-runtime`, which is off by default: a plain program has no compiled
+code to hand a graph to, and the walk and the record reader would be dead weight in every binary.
+A plugin's runner turns it on (`colibri-runtime = { version = "0.1", features = ["activate"] }`).
+It needs no compiler, so a runner built without the `aot` feature can hand a graph over. Such a
 runner has the **object record** that the build linked into the plugin (the bytes of the symbol
 `colibri_object`) and no compiled program; `Vm::activate_object(root, record)` takes what to
 expect from the record's activation plan (each field's declared type, the implementations, the
@@ -1722,7 +1725,8 @@ command line, and none of the engine's default features either (no libffi, no C 
 ```toml
 [dependencies]
 colibri-pack = "0.1"
-colibri-runtime = { version = "0.1", default-features = false }
+# `activate` only if the plugin hands object graphs to compiled `@realtime` code (see above)
+colibri-runtime = { version = "0.1", default-features = false, features = ["activate"] }
 
 [lib]
 crate-type = ["cdylib"]

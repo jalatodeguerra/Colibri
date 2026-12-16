@@ -12,7 +12,9 @@ publish = false
 # the engine's default features (no libffi, no C compiler step).
 [dependencies]
 colibri-pack = { version = "0.1.0", path = "../colibri-pack" }
-colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false }
+# `activate`: a plugin's runner hands object graphs to compiled real-time code, which is the one
+# thing an embedder of a plain program does not need (it is off by default).
+colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false, features = ["activate"] }
 
 [lib]
 crate-type = ["cdylib", "rlib"]

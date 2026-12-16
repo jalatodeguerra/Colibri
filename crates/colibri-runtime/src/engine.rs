@@ -156,10 +156,12 @@ pub(crate) trait RuntimeEngine: HostCx {
     fn set_host_stack_size(&mut self, bytes: usize);
 
     /// Drops what the finished calls left in the main fiber's registers (`Machine::quiesce`).
+    #[cfg(feature = "activate")]
     fn quiesce(&mut self) -> Result<colibri_vm::QuiesceReport, colibri_vm::QuiesceError>;
 
     /// Hands `root` to compiled code (`colibri_vm::activate`), the expectations from `program`;
     /// `consts` are the module values compiled code reads through the const table, in its order.
+    #[cfg(feature = "activate")]
     fn activate(
         &mut self,
         program: &Program,
@@ -169,6 +171,7 @@ pub(crate) trait RuntimeEngine: HostCx {
 
     /// [`RuntimeEngine::activate`] with the expectations from an object record
     /// (`colibri_vm::activate::activate_record`).
+    #[cfg(feature = "activate")]
     fn activate_record(
         &mut self,
         object: &[u8],
@@ -178,6 +181,7 @@ pub(crate) trait RuntimeEngine: HostCx {
     ) -> Result<colibri_vm::activate::Activation, colibri_vm::activate::ActivateError>;
 
     /// Takes the graph back from compiled code, on the main thread.
+    #[cfg(feature = "activate")]
     fn deactivate(&mut self, activation: colibri_vm::activate::Activation);
 
     /// Puts a checked program to work: the code tables, the host function slots. Module

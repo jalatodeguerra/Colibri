@@ -13,10 +13,10 @@ colibri-check = { version = "0.1.0", path = "../colibri-check" }
 colibri-core = { version = "0.1.0", path = "../colibri-core" }
 colibri-ffi = { version = "0.1.0", path = "../colibri-ffi", optional = true }
 # The block that compiled real-time code and its host share, and the format of the object record
-# that `activate` reads (real-time design 3.6, 7.2; no dependencies, `no_std`). Always built: the
-# runner of a plugin has no compiler and activates from the record. The run-time half of the crate
-# (the math wrappers over `libm`, the table builder) is the `aot` feature's, below.
-colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi" }
+# that `activate` reads (real-time design 3.6, 7.2; no dependencies, `no_std`). Only with the
+# `activate` feature, below. The run-time half of the crate (the math wrappers over `libm`, the
+# table builder) is the `aot` feature's.
+colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", optional = true }
 
 # Native stacks for host functions that a coroutine calls (`stacks`). corosensei has no
 # wasm32 target: on the web a host function cannot suspend.
@@ -54,10 +54,16 @@ libc = { workspace = true }
 # Calls into C libraries (`extern` blocks, `ptr[T]`): libffi and dlopen. Without it, a program
 # with an `extern` block fails to load with a message that says so.
 ffi = ["dep:colibri-ffi"]
+# Handing an object graph to compiled real-time code and taking it back (real-time design 8.3:
+# `activate`, `quiesce`, the object record reader). Only a plugin's runner (a host of compiled code)
+# and the build tooling need it, so a plain `colibri` and a program built by `colibri build` leave
+# it out (about 0.2 MB). Off by default; `aot` turns it on.
+activate = ["dep:colibri-rt-abi"]
 # The ahead-of-time compiler of the `@realtime` call graph (real-time design 7): bytecode to standalone
 # Cranelift functions that take an `IoBlock` and nothing of the Vm. A library for build time, used
 # by `colibri build --clap` (row 11); the `colibri` binary does not enable it. Off by default.
 aot = [
+    "activate",
     "colibri-rt-abi/rt",
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",

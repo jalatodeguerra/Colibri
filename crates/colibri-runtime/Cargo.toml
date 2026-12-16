@@ -24,16 +24,26 @@ ffi = ["colibri-vm/ffi"]
 native = ["colibri-vm/native"]
 native-test-env = ["native", "colibri-vm/native-test-env"]
 # The ahead-of-time compiler (realtime design 7), for `colibri-vm`'s `aot` feature: hands the compiler
-# to a host that builds objects. `Vm::activate` and `Vm::activate_object` (design 8.3) are in every
-# build: they need no compiler, so a plugin's runner has them. Cranelift exists only on the targets
-# the `native` tier supports.
-aot = ["colibri-vm/aot"]
+# to a host that builds objects (it includes `activate`). Cranelift exists only on the targets the
+# `native` tier supports.
+aot = ["activate", "colibri-vm/aot"]
+# `Vm::activate`, `Vm::activate_object`, `Vm::deactivate` and `Vm::quiesce` (realtime design 8.3):
+# handing an object graph to compiled code and taking it back. They need no compiler, so a plugin's
+# runner (a host of compiled `@realtime` code) turns this on and activates from the object record
+# its build linked in. Off by default: a plain program has no compiled code to hand a graph to, and
+# the walk and the record reader are about 0.2 MB of every binary that has them.
+activate = ["colibri-vm/activate"]
 
 [dev-dependencies]
 # The writer of the object record, for the test of the runner's path (`Vm::activate_object`),
-# which runs in a build without the compiler.
+# which runs in a build without the compiler (feature `activate`).
 colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", features = ["rt"] }
 colibri-ffi-testlib = { version = "0.1.0", path = "../colibri-ffi-testlib" }
+
+# The test of the embedding door of the activation: it needs the feature.
+[[test]]
+name = "activate"
+required-features = ["activate"]
 
 [lints]
 workspace = true

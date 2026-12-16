@@ -499,10 +499,15 @@ jobs:
       # (`aot::tests_inproc`, whose positive controls inject a defect with `Options::mutation`).
       - name: The ahead-of-time compiler and its object files
         run: 'bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features aot-run --lib aot::'
-      # Built without the compiler on purpose: `Vm::activate` and `Vm::activate_object` are in every
-      # build, and the runner of a plugin activates from the object record alone.
+      # Built without the compiler on purpose: `Vm::activate` and `Vm::activate_object` are behind
+      # the `activate` feature, which a plugin's runner turns on (a plain program leaves it out),
+      # and the runner of a plugin activates from the object record alone.
+      - run: cargo clippy -p colibri-vm --features activate --all-targets -- -D warnings
+      - run: cargo clippy -p colibri-runtime --features activate --all-targets -- -D warnings
+      - name: The hand-over of the object graph (colibri-vm activate module), no compiler
+        run: 'bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features activate --lib activate::'
       - name: The embedding door of the activation (`Vm::activate`, `Vm::activate_object`, `Vm::quiesce`), no compiler
-        run: bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --test activate
+        run: bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --features activate --test activate
       # `colibri build-rt` (the `aot` feature of the CLI): the object and pack it writes are the same
       # bytes twice, and on Linux the object is linked with `cc`, activated against the pack's hash
       # and run; with `CI` set a missing `cc` fails that test.

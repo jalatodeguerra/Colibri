@@ -71,12 +71,12 @@
 //!
 //! The hand-over of the object graph is [`crate::activate`] (row 12, part 1: the ownership walk,
 //! the private frozen copies, the guard words). It is outside this module and needs no Cranelift,
-//! so that the runner, which is built without the `aot` feature, can use it; its expectations are
-//! a function of the program ([`crate::activate::expectation`]) and the handle kinds come from
-//! [`crate::activate::handle_kind`], which [`sync_handle_kind`] and the kind analysis use too.
-//! `tests_activate` is its suite (it runs compiled code), and the embedding door is
-//! `colibri_runtime::Vm::activate` (and `activate_object`, from the record, for a runner that has
-//! no compiler), in every build.
+//! so that the runner, which is built with the `activate` feature but not `aot`, can use it; its
+//! expectations are a function of the program ([`crate::activate::expectation`]) and the handle
+//! kinds come from [`crate::activate::handle_kind`], which [`sync_handle_kind`] and the kind
+//! analysis use too. `tests_activate` is its suite (it runs compiled code), and the embedding door
+//! is `colibri_runtime::Vm::activate` (and `activate_object`, from the record, for a runner that
+//! has no compiler), with the `activate` feature of `colibri-runtime`.
 //!
 //! **Hook mode** (row 14, design 7.6; [`Options::tsan`]). ThreadSanitizer cannot see machine code
 //! it did not instrument, so a plain run of compiled code proves nothing about races with the Vm

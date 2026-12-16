@@ -18,6 +18,7 @@
 // `colibri/phase7/unsafe-audit.md`.
 #![deny(unsafe_code)]
 
+#[cfg(feature = "activate")]
 pub mod activate;
 #[cfg(aot_tier)]
 pub mod aot;
@@ -46,6 +47,7 @@ mod native;
 mod patterns;
 mod places;
 mod profile;
+#[cfg(feature = "activate")]
 mod quiesce;
 mod rc;
 mod rtguard;
@@ -67,6 +69,7 @@ pub use embed::SessionUndo;
 pub use fiber::VmFiber;
 pub use host::{HostClassHooks, HostFault, HostImpl};
 pub use load::EntryPart;
+#[cfg(feature = "activate")]
 pub use quiesce::{QuiesceError, QuiesceReport};
 
 /// Runs the probe of the layout of `Value` that the native tier relies on now, if nothing has:
