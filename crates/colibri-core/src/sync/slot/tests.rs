@@ -381,20 +381,64 @@ fn a_script_buffer_moves_into_the_slot_and_comes_out_as_a_view() {
     );
     // The view is this handle's one object: no allocation per call.
     assert!(Rc::ptr_eq(&view, &h.slot_current().unwrap()));
-    // Replacing the buffer and collecting the old one leaves the view valid until the next
-    // `current()`.
+    // The handle's latch moves the view on to the new buffer (a slice kept across it shows the
+    // new one), and the old buffer is the return queue's alone: the main side's `collect` is
+    // what frees it, not the audio side's next `current()`.
+    let old = Arc::downgrade(&h.slot_arc().unwrap().current_shared().unwrap().unwrap());
     let c = BufObj::zeroed(ElemKind::I64, 2).unwrap();
     c.fill(&Value::Int(5)).unwrap();
     h.slot_publish(&c).unwrap();
     assert_eq!(h.slot_latch(), Ok(true));
+    assert_eq!((view.len(), view.get(1).unwrap()), (2, Value::Int(5)));
+    assert!(old.upgrade().is_some(), "given back, not collected yet");
     assert_eq!(h.slot_collect(), Ok(1));
-    assert_eq!(
-        view.get(2).unwrap(),
-        Value::Int(12),
-        "the held view reads freed memory"
+    assert!(
+        old.upgrade().is_none(),
+        "the collect freed the old buffer (the view let go of it at the latch)"
     );
     let now = h.slot_current().unwrap();
+    assert!(Rc::ptr_eq(&now, &view));
     assert_eq!((now.len(), now.get(0).unwrap()), (2, Value::Int(5)));
+}
+
+/// A slice from `current()` may outlive its handle (a script keeps it in a local and reassigns
+/// the slot's variable): the handle's going empties the view before it lets go of the buffer,
+/// so the slice reads nothing that was freed.
+#[test]
+fn a_view_that_outlives_its_handle_is_empty() {
+    let h = SyncHandle::slot(SlotBuf::new(ElemKind::I64));
+    let b = BufObj::zeroed(ElemKind::I64, 3).unwrap();
+    b.fill(&Value::Int(7)).unwrap();
+    h.slot_publish(&b).unwrap();
+    assert_eq!(h.slot_latch(), Ok(true));
+    let view = h.slot_current().unwrap();
+    let buffer = Arc::downgrade(&h.slot_arc().unwrap().current_shared().unwrap().unwrap());
+    assert_eq!(view.get(2).unwrap(), Value::Int(7));
+    drop(h);
+    assert!(buffer.upgrade().is_none(), "the slot and its buffer are gone");
+    assert_eq!(view.len(), 0, "the view still names the freed buffer");
+    assert!(view.get(0).is_err());
+}
+
+/// A latch made elsewhere (by the host, or through another handle) leaves this handle's view on
+/// the buffer it held, which stays alive until the view moves on at its next `current()`.
+#[test]
+fn a_view_holds_its_buffer_while_another_latch_and_the_collect_go_by() {
+    let s = SlotBuf::new(ElemKind::I64);
+    let h = SyncHandle::slot(Arc::clone(&s));
+    let (a, wa) = ints(2, 3);
+    s.publish(a).unwrap();
+    assert_eq!(s.latch(), Ok(true));
+    let view = h.slot_current().unwrap();
+    let (b, _) = ints(1, 4);
+    s.publish(b).unwrap();
+    assert_eq!(s.latch(), Ok(true), "the host's latch");
+    assert_eq!(s.collect(), Ok(1));
+    assert!(wa.upgrade().is_some(), "the view still holds the first buffer");
+    assert_eq!((view.len(), view.get(1).unwrap()), (2, Value::Int(3)));
+    let now = h.slot_current().unwrap();
+    assert_eq!((now.len(), now.get(0).unwrap()), (1, Value::Int(4)));
+    assert!(wa.upgrade().is_none(), "freed when the view moved on");
 }
 
 #[test]

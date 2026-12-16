@@ -102,15 +102,19 @@ impl<T: Sample> BufferSlot<T> {
     ///
     /// [`SlotError::Full`] when the audio side gave back buffers that were not
     /// [collected](BufferSlot::collect) (call that first), [`SlotError::Busy`] when another
-    /// thread is on the main side at this moment. Nothing is copied then. A buffer of more than
-    /// a gigabyte is also refused (`SlotError::Elem` is not possible here).
+    /// thread is on the main side at this moment. Nothing is copied then. [`SlotError::TooLarge`]
+    /// for more than a gigabyte of elements (the limit of a buffer).
     pub fn publish(&self, data: &[T]) -> Result<bool, SlotError> {
-        let turn = self.slot.begin_publish()?;
-        let mut bytes = Vec::with_capacity(std::mem::size_of_val(data));
-        for x in data {
-            x.push_le(&mut bytes);
+        let n = std::mem::size_of_val(data);
+        if n > colibri_core::buf::MAX_BYTES {
+            return Err(SlotError::TooLarge);
         }
-        let new = Published::from_bytes(T::KIND, &bytes).ok_or(SlotError::Elem)?;
+        let turn = self.slot.begin_publish()?;
+        let mut bytes = Vec::with_capacity(n);
+        for x in data {
+            x.push_ne(&mut bytes);
+        }
+        let new = Published::from_bytes(T::KIND, &bytes).ok_or(SlotError::TooLarge)?;
         Ok(turn.send(new))
     }
 
@@ -155,7 +159,7 @@ impl<T: Sample> BufferSlot<T> {
         let bytes = p.to_bytes();
         let out = bytes
             .chunks_exact(std::mem::size_of::<T>())
-            .map(T::from_le)
+            .map(T::from_ne)
             .collect();
         Ok(out)
     }

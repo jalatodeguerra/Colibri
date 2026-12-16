@@ -202,6 +202,8 @@ pub enum SlotError {
     Full,
     /// The side is in use by another call at this moment.
     Busy(SlotBusy),
+    /// More bytes of elements than a buffer may hold ([`MAX_BYTES`]).
+    TooLarge,
 }
 
 /// One side of the slot is in use by another call at this moment.
@@ -217,6 +219,10 @@ impl fmt::Display for SlotError {
             SlotError::Elem => f.write_str("a buffer of another element type than the slot's"),
             SlotError::Full => f.write_str(
                 "the `BufferSlot` has buffers the audio side gave back that were not collected: call `collect()` first",
+            ),
+            SlotError::TooLarge => write!(
+                f,
+                "a buffer of more than {MAX_BYTES} bytes, the most a buffer may hold"
             ),
             SlotError::Busy(b) => write!(
                 f,

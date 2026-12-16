@@ -61,6 +61,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::mem::{offset_of, size_of};
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -277,13 +278,61 @@ pub struct SyncHandle {
 
 /// The interpreter's view of the current buffer of a `BufferSlot`: one `BufObj` that owns no
 /// memory (design 3.2), created with the handle so that `current()` allocates nothing, and
-/// pointed at the current buffer by each `current()`. It holds an owner of that buffer, so a
-/// view that a script kept never reads freed memory (the buffer is freed, on this thread, when
-/// the next `current()` replaces it); it names the *newest* current buffer once `current()` is
-/// called again, so a script must not keep one across a `latch`.
+/// pointed at the slot's current buffer by this handle's `latch()` and `current()`. Every
+/// `current()` of the handle is this one object, so a slice that a script keeps shows the
+/// buffer of the handle's latest `latch()` or `current()`.
+///
+/// It holds an owner of the buffer it names (`held`), so it never reads freed memory: not after
+/// the main side collected the buffer, and not after the handle itself is gone (`Drop` empties
+/// the view before it lets go of the buffer). The view is moved on to the new buffer by the latch
+/// itself, right after the old one went into the return queue, so letting go of the old one never
+/// frees it on the audio side: the queue still owns it, and the main side's `collect` frees it.
+/// (Only a latch made elsewhere, through another handle or by the host, leaves the view to be
+/// moved on by the next `current()`; that can free a buffer the main side collected meanwhile.)
 struct SlotView {
     buf: Rc<BufObj>,
     held: RefCell<Option<Arc<Published>>>,
+}
+
+impl SlotView {
+    /// Points the view at the slot's current buffer, if it names another one. The audio side is
+    /// taken for the read of the current buffer.
+    fn follow(&self, s: &SlotBuf) -> Result<(), SyncError> {
+        let cur = s
+            .current_shared()
+            .map_err(|b| SyncError::Slot(SlotError::Busy(b)))?;
+        let same = match (&*self.held.borrow(), &cur) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            // `cur` is a second owner of the held buffer, which the slot owns too: dropping it
+            // frees nothing.
+            return Ok(());
+        }
+        match &cur {
+            Some(p) if !p.is_empty() => {
+                // SAFETY: the view holds an owner of the buffer (`held`, below) for as long as it
+                // names it, and nothing writes a published buffer.
+                unsafe { self.buf.rebind(p.as_ptr(), p.len()) }
+            }
+            // SAFETY: a length of 0 reads no memory; the address is aligned.
+            _ => unsafe { self.buf.rebind(NonNull::<u64>::dangling().as_ptr().cast(), 0) },
+        }
+        // The previous buffer's owner goes after the view stopped naming it.
+        *self.held.borrow_mut() = cur;
+        Ok(())
+    }
+}
+
+impl Drop for SlotView {
+    fn drop(&mut self) {
+        // A slice of this view may outlive the handle (a script keeps `s.current()` in a local
+        // and reassigns `s`): it must not keep naming the buffer that `held` lets go of now.
+        // SAFETY: a length of 0 reads no memory; the address is aligned.
+        unsafe { self.buf.rebind(NonNull::<u64>::dangling().as_ptr().cast(), 0) }
+    }
 }
 
 impl fmt::Debug for SyncHandle {
@@ -425,9 +474,16 @@ impl SyncHandle {
 
     /// `s.latch()` (audio side): takes the newest published buffer; whether there was one.
     pub fn slot_latch(&self) -> Result<bool, SyncError> {
-        self.slot_buf()?
+        let s = self.slot_buf()?;
+        let r = s
             .latch()
-            .map_err(|b| SyncError::Slot(SlotError::Busy(b)))
+            .map_err(|b| SyncError::Slot(SlotError::Busy(b)))?;
+        // The old buffer is in the return queue now, which owns it: the view lets go of it here,
+        // so that its free is the main side's (see [`SlotView`]).
+        if let Some(view) = &self.view {
+            view.follow(s)?;
+        }
+        Ok(r)
     }
 
     /// `s.swapped()`: whether the last latch installed a buffer.
@@ -442,24 +498,7 @@ impl SyncHandle {
     pub fn slot_current(&self) -> Result<Rc<BufObj>, SyncError> {
         let s = self.slot_buf()?;
         let view = self.view.as_ref().ok_or(SyncError::IllTyped)?;
-        let cur = s
-            .current_shared()
-            .map_err(|b| SyncError::Slot(SlotError::Busy(b)))?;
-        match &cur {
-            Some(p) if !p.is_empty() => {
-                // SAFETY: the view holds an owner of the buffer (`held`, below), so the block
-                // stays valid until the next `current()`; nothing writes a published buffer.
-                unsafe { view.buf.rebind(p.as_ptr(), p.len()) }
-            }
-            // SAFETY: a length of 0 reads no memory; the address is aligned.
-            _ => unsafe {
-                view.buf
-                    .rebind(std::ptr::NonNull::<u64>::dangling().as_ptr().cast(), 0)
-            },
-        }
-        // The previous buffer's owner goes here; it frees the buffer only if the main side
-        // collected it already.
-        *view.held.borrow_mut() = cur;
+        view.follow(s)?;
         Ok(Rc::clone(&view.buf))
     }
 

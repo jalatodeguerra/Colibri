@@ -164,13 +164,8 @@ pub trait SyncOps: Engine {
                 h.ring_pop().map(|v| v.unwrap_or_else(|| default.clone()))
             }
             (Builtin::ParamsLen, _, _) => h.param_len().map(|n| Value::Int(n as i64)),
-            (Builtin::SlotPublish, Some(Value::Buf(b)), _) => {
-                h.slot_publish(b).map(|()| Value::Unit)
-            }
-            (Builtin::SlotCollect, _, _) => h.slot_collect().map(|n| Value::Int(n as i64)),
-            (Builtin::SlotLatch, _, _) => h.slot_latch().map(Value::Bool),
-            (Builtin::SlotSwapped, _, _) => h.slot_swapped().map(Value::Bool),
-            (Builtin::SlotCurrent, _, _) => h.slot_current().map(Value::Buf),
+            // The methods of a `BufferSlot` are always `Op::Sync` instructions (the compiler's
+            // `sync_op`, run by `Machine::op_sync`): one that reaches this call is ill-typed.
             _ => Err(SyncError::IllTyped),
         };
         done.map_err(|e| self.sync_panic(fiber, span, e))
