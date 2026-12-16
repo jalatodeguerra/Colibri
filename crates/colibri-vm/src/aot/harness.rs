@@ -449,6 +449,11 @@ impl Harness {
                 Arg::Float(f) => vec![Raw::F(*f)],
                 Arg::Bool(b) => vec![Raw::I(u64::from(*b))],
                 Arg::Ref(CoValue::Obj(o)) => vec![Raw::I(Rc::as_ptr(o) as usize as u64)],
+                // An interface value: compiled code gets the class object it wraps.
+                Arg::Ref(CoValue::Dyn(d)) => match &d.val {
+                    CoValue::Obj(o) => vec![Raw::I(Rc::as_ptr(o) as usize as u64)],
+                    other => panic!("an interface value of {other:?}"),
+                },
                 Arg::Ref(CoValue::List(l)) => vec![Raw::I(Rc::as_ptr(l) as usize as u64)],
                 // The address of the `SyncHandle`, as a field's handle is read.
                 Arg::Ref(CoValue::Sync(h)) => vec![Raw::I(Rc::as_ptr(h) as usize as u64)],

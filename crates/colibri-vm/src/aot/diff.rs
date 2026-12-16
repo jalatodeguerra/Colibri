@@ -373,6 +373,11 @@ impl Walk {
                     }
                 }
             }
+            // An interface value: the implementation it was made for, then what it wraps.
+            CoValue::Dyn(d) => {
+                self.out.extend([15, u64::from(d.impl_id)]);
+                self.value(&d.val);
+            }
             CoValue::SomeObj(o) => {
                 self.out.push(9);
                 self.value(&CoValue::Obj(Rc::clone(o)));

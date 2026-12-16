@@ -853,6 +853,11 @@ pub(super) fn contents(v: &CoValue) -> Vec<u64> {
         CoValue::Float(f) => out.push(f.to_bits()),
         CoValue::Bool(b) => out.push(u64::from(*b)),
         CoValue::Obj(_) | CoValue::List(_) => out.extend(contents(x)),
+        // An interface value: what it wraps (a class object).
+        CoValue::Dyn(d) => {
+            out.push(u64::from(d.impl_id));
+            out.extend(contents(&d.val));
+        }
         // A handle: its kind and the bits of every cell it names.
         CoValue::Sync(h) => out.extend(super::tests_sync::sync_words(h)),
         // A buffer: its length, whether it is frozen, and its elements as words (the last one
@@ -2537,6 +2542,16 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         (
             "sync_handles_in_a_field",
             "row_sync_handles_in_a_field_and_a_list_are_the_interpreters",
+        ),
+        // Row 9 part 2: calls through interface values (the corpus runs the form of the row on
+        // a graph, as `let_of_a_reference_type` does; `tests_dyn` has the focused tests).
+        (
+            "call_dyn_interface_method",
+            "every_program_of_the_corpus_runs_the_same_compiled",
+        ),
+        (
+            "call_dyn_second_impl_at_one_site",
+            "every_program_of_the_corpus_runs_the_same_compiled",
         ),
         // Row 10: `Ring[T]`, in `tests_ring.rs` (the rings are handles that the harness's
         // `Prog` cannot make, so the differential tests there make their own).

@@ -86,7 +86,7 @@ fn take_log() -> Vec<Ev> {
     LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
 
-fn hooked(src: &str, roots: &[&str]) -> Harness {
+pub(super) fn hooked(src: &str, roots: &[&str]) -> Harness {
     hooked_with(src, roots, Options::default())
 }
 
@@ -104,7 +104,11 @@ fn hooked_with(src: &str, roots: &[&str], options: Options) -> Harness {
 
 /// Runs `name` and gives the outcome, the log of the hooks, and the address range of the block
 /// the call ran with.
-fn record(h: &Harness, name: &str, args: &[Arg]) -> (Outcome, Vec<Ev>, std::ops::Range<usize>) {
+pub(super) fn record(
+    h: &Harness,
+    name: &str,
+    args: &[Arg],
+) -> (Outcome, Vec<Ev>, std::ops::Range<usize>) {
     let call = h.prepare(name, args);
     let mut io: IoBlock = h.new_io();
     let lo = std::ptr::from_ref(&io) as usize;
@@ -124,12 +128,12 @@ fn record(h: &Harness, name: &str, args: &[Arg]) -> (Outcome, Vec<Ev>, std::ops:
     (out, log, range)
 }
 
-fn ct() -> Contract {
+pub(super) fn ct() -> Contract {
     Contract::running().expect("the layout contract")
 }
 
 /// The address of the object a `CoValue` holds, as compiled code gets it.
-fn addr_of(v: &CoValue) -> usize {
+pub(super) fn addr_of(v: &CoValue) -> usize {
     match v {
         CoValue::Obj(o) => Rc::as_ptr(o) as usize,
         CoValue::List(l) => Rc::as_ptr(l) as usize,
@@ -139,7 +143,7 @@ fn addr_of(v: &CoValue) -> usize {
 }
 
 /// A word of memory the test may read (an object it made, alive).
-fn word(at: usize) -> usize {
+pub(super) fn word(at: usize) -> usize {
     // SAFETY: `at` is inside an object or a field block the test made and still holds.
     unsafe { std::ptr::read(at as *const usize) }
 }
@@ -207,17 +211,17 @@ fn made(h: &mut Harness, name: &str) -> CoValue {
     v
 }
 
-fn r(n: u8, a: usize) -> Ev {
+pub(super) fn r(n: u8, a: usize) -> Ev {
     Ev::Read(n, a)
 }
 
-fn w(n: u8, a: usize) -> Ev {
+pub(super) fn w(n: u8, a: usize) -> Ev {
     Ev::Write(n, a)
 }
 
 /// The log without the entry's address (it is somewhere in the code of the function): the exact
 /// events, with the entry as `Entry(0)`, and the entry's address checked to be set.
-fn shape(log: &[Ev]) -> Vec<Ev> {
+pub(super) fn shape(log: &[Ev]) -> Vec<Ev> {
     log.iter()
         .map(|e| match e {
             Ev::Entry(ra) => {
@@ -229,12 +233,12 @@ fn shape(log: &[Ev]) -> Vec<Ev> {
         .collect()
 }
 
-fn entry() -> Ev {
+pub(super) fn entry() -> Ev {
     Ev::Entry(0)
 }
 
 /// The address of the payload of field `i` of the object at `o` whose fields are inline.
-fn inline_field(o: usize, i: i32) -> usize {
+pub(super) fn inline_field(o: usize, i: i32) -> usize {
     let c = ct();
     o + (c.class_fields + i * c.value_size + c.value_word) as usize
 }

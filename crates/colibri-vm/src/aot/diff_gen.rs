@@ -4,7 +4,8 @@
 //!
 //! A program has a prelude (two classes and their constructors) and a few functions, each of which
 //! may call the ones before it. A function takes scalars (`int`, `float`, `bool`), objects
-//! (`Cell`, `Rack`: scalar fields, lists, `Atomic` and `ParamValues` handles) and buffers and
+//! (`Cell`, `Rack`: scalar fields, lists, `Atomic` and `ParamValues` handles), interface values
+//! (`Shape`: a call dispatched on the class of the `Cell` or `Rack` it holds) and buffers and
 //! slices of every element type, and has: scalar locals and control flow (`if`, `match`, counted
 //! `for` loops over a literal or over a length, `while` loops with a counter, `break`, `continue`,
 //! early `return`), integer and float arithmetic with the edges (division by a value that may be
@@ -118,6 +119,8 @@ enum V {
 enum R {
     Cell,
     Rack,
+    /// `Shape`: an interface value (a `Cell` or a `Rack`), called through its method.
+    Shape,
     /// `Buffer[float]`, `SliceMut[float]`, `Slice[float]`.
     F64(V),
     F32(V),
@@ -131,6 +134,7 @@ impl R {
         match self {
             R::Cell => "Cell",
             R::Rack => "Rack",
+            R::Shape => "Shape",
             R::F64(V::Buf) => "Buffer[float]",
             R::F64(V::Mut) => "SliceMut[float]",
             R::F64(V::Slice) => "Slice[float]",
@@ -199,6 +203,18 @@ class Rack {
     level: Atomic[float], hits: Atomic[int], pv: ParamValues,
 }
 fn mk_cell() -> Cell { return Cell { v: 1.5, n: 3, on: true } }
+interface Shape { fn area(self, x: float) -> float }
+impl Shape for Cell { fn area(self, x: float) -> float => x * self.v + float(self.n) }
+impl Shape for Rack {
+    fn area(self, x: float) -> float {
+        self.k = self.k + 1.0
+        return x - self.k
+    }
+}
+fn mk_shape(seed: int) -> Shape {
+    if seed % 2 == 0 { return mk_cell() }
+    return mk_rack()
+}
 const GAIN = 0.5
 const STEPS = 3
 fn seven() -> int { return 7 }
@@ -418,7 +434,7 @@ impl Gen {
                 }
             }
             4 => {
-                let views = self.refs_of(|r| !matches!(r, R::Cell | R::Rack));
+                let views = self.refs_of(|r| !matches!(r, R::Cell | R::Rack | R::Shape));
                 match views.first() {
                     Some(b) => format!("{b}.len()"),
                     None => "8".to_string(),
@@ -505,6 +521,13 @@ impl Gen {
                         1 => format!("{r}.level.swap({})", e(self)),
                         _ => format!("{r}.pv.get({})", self.index(d)),
                     },
+                    None => self.float_leaf(),
+                }
+            }
+            18 => {
+                let shapes = self.refs_of(|r| r == R::Shape);
+                match shapes.first() {
+                    Some(s) => format!("{s}.area({})", e(self)),
                     None => self.float_leaf(),
                 }
             }
@@ -812,7 +835,7 @@ impl Gen {
 
     fn for_loop(&mut self, d: u32) {
         let i = self.name("i");
-        let views = self.refs_of(|r| !matches!(r, R::Cell | R::Rack));
+        let views = self.refs_of(|r| !matches!(r, R::Cell | R::Rack | R::Shape));
         let racks = self.refs_of(|r| r == R::Rack);
         let range = match self.rng.below(6) {
             0..=2 if !views.is_empty() => {
@@ -1008,6 +1031,7 @@ impl Gen {
         let choices = [
             R::Cell,
             R::Rack,
+            R::Shape,
             R::F64(V::Buf),
             R::F64(V::Mut),
             R::F64(V::Slice),
@@ -1080,7 +1104,7 @@ pub fn program(rng: Rng) -> (Generated, Rng) {
         Generated {
             src: format!("{PRELUDE}{}", g.out),
             roots: g.fns.iter().map(|f| f.name.clone()).collect(),
-            makers: vec!["mk_cell", "mk_rack"],
+            makers: vec!["mk_cell", "mk_rack", "mk_shape"],
             activate: g.read_table.then_some("mk_rack"),
             loose: g.loose,
         },

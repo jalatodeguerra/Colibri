@@ -58,8 +58,9 @@ impl Since {
 }
 
 /// The milestone the pass admits by default: the one the compiler core (core plan row 7) builds
-/// first. A later row that lowers the forms of M2 moves this with its lowering, so that the
-/// checker accepts exactly what compiles (design 7.3).
+/// first. A form that the compiler lowers before the rest of its milestone is moved to the
+/// earlier one in [`Form::since`] (`Ring`, `BufferSlot`, `Dyn`), so that the checker accepts
+/// exactly what compiles (design 7.3); this constant moves when every form of M2 compiles.
 pub const COMPILED_SINCE: Since = Since::M1;
 
 /// A form of the allow-list: one row of the "Allowed" table of design 6.2. Each has at least one
@@ -158,13 +159,12 @@ impl Form {
             | Form::ClassFields
             | Form::ConstRead
             | Form::CallFn
+            | Form::Dyn
             | Form::CallHost
             | Form::NumOps
             | Form::Panic
             | Form::Assert => Since::M1,
-            Form::ForList | Form::NarrowNum | Form::Dyn | Form::Defer | Form::OptionObject => {
-                Since::M2
-            }
+            Form::ForList | Form::NarrowNum | Form::Defer | Form::OptionObject => Since::M2,
             Form::Strings => Since::M3,
         }
     }

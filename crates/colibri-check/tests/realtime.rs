@@ -576,7 +576,7 @@ fn making_an_interface_value_is_refused() {
          class Gain { g: float = 0.5 }\n\
          impl Tick for Gain {\n    @realtime\n    fn tick(self, x: float) -> float => x * self.g\n}\n\
          @realtime\nfn f(g: Gain) -> float {\n    let t: Tick = g\n    return 0.0\n}\nfn main() {}\n",
-        &[Kind::NotYet, Kind::CoerceDyn],
+        &[Kind::CoerceDyn],
     );
 }
 
@@ -590,12 +590,13 @@ fn function_values_and_closure_calls_are_refused() {
 
 #[test]
 fn an_interface_method_call_needs_a_realtime_interface_method() {
-    // Marked: allowed (M2: refused as "not yet" at the default milestone, accepted at M2).
+    // Marked: allowed (the compiler dispatches it on the receiver's class, so it is admitted at
+    // the default milestone).
     let src = "interface Tick {\n    @realtime\n    fn tick(self, x: float) -> float\n}\n\
                class Gain { g: float = 0.5 }\n\
                impl Tick for Gain {\n    @realtime\n    fn tick(self, x: float) -> float => x * self.g\n}\n\
                @realtime\nfn f(t: Tick) -> float => t.tick(1.0)\nfn main() {}\n";
-    let f = check_with(src, &HostEnv::new(), Some(Since::M2));
+    let f = check(src);
     assert!(f.errors.is_empty(), "{:?}", f.errors);
     assert!(f.forms.contains(&Form::Dyn));
     // Not marked on the interface: an unknown callee.
@@ -604,7 +605,7 @@ fn an_interface_method_call_needs_a_realtime_interface_method() {
          class Gain { g: float = 0.5 }\n\
          impl Tick for Gain { fn tick(self, x: float) -> float => x * self.g }\n\
          @realtime\nfn f(t: Tick) -> float => t.tick(1.0)\nfn main() {}\n",
-        &[Kind::CallUnmarked, Kind::NotYet],
+        &[Kind::CallUnmarked],
     );
 }
 
@@ -663,16 +664,16 @@ fn a_default_body_satisfies_the_impl_site_rule_when_it_is_realtime() {
 fn a_default_body_is_compiled_for_each_class_and_calls_through_self() {
     // Design 6.5: a default body is compiled once for each implementing class, so its `Self` is
     // a class, a call of another method on `self` is a call of that class's method, and a call
-    // of the inherited method on a class runs the body compiled for it. Both are interface calls
-    // (M2), and neither is generic.
+    // of the inherited method on a class runs the body compiled for it. Both are interface calls,
+    // and neither is generic. (The compiler has one body for every class, which dispatches on the
+    // class of `Self`: the same behaviour.)
     let iface = "interface Tick {\n    @realtime\n    fn tick(self, x: float) -> float\n    @realtime\n    fn twice(self, x: float) -> float => self.tick(self.tick(x))\n}\n\
                  class G { g: float = 0.5 }\nimpl Tick for G {\n    @realtime\n    fn tick(self, x: float) -> float => x * self.g\n}\n";
     let src =
         format!("{iface}@realtime\nfn use_it(g: G) -> float => g.twice(1.0)\nfn main() {{}}\n");
-    let f = check_with(&src, &HostEnv::new(), Some(Since::M2));
+    let f = check(&src);
     assert!(f.errors.is_empty(), "{:?}", f.errors);
     assert!(f.forms.contains(&Form::Dyn));
-    assert_eq!(kinds_at(&src, Since::M1), vec![Kind::NotYet]);
     // What `self` calls in a default body must be `@realtime` too.
     let unmarked = "interface Tick {\n    fn other(self) -> float\n    @realtime\n    fn twice(self, x: float) -> float => self.other()\n}\n\
                     class G { g: float = 0.5 }\nimpl Tick for G {\n    fn other(self) -> float => 1.0\n}\nfn main() {}\n";
