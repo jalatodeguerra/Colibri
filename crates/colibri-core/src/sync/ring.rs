@@ -40,10 +40,13 @@ use std::fmt;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
 
-#[cfg(not(loom))]
+// The loom versions are for this crate's own model tests only (`cfg(all(test, loom))`): `loom`
+// is a dev-dependency, and a dependent built with `--cfg loom` for its own models gets the real
+// atomics here, so that it still builds.
+#[cfg(not(all(test, loom)))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-#[cfg(loom)]
+#[cfg(all(test, loom))]
 use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{KIND_BOOL, KIND_FLOAT, KIND_INT};
@@ -58,14 +61,14 @@ pub const MAX_RING_CAPACITY: usize = 1 << 24;
 pub const MAX_RING_WORDS: usize = 1 << 26;
 
 /// One word of slot memory. Plain memory, not an atomic: the indices publish it.
-#[cfg(not(loom))]
+#[cfg(not(all(test, loom)))]
 #[repr(transparent)]
 struct SlotCell(std::cell::UnsafeCell<u64>);
 
-#[cfg(loom)]
+#[cfg(all(test, loom))]
 struct SlotCell(loom::cell::UnsafeCell<u64>);
 
-#[cfg(not(loom))]
+#[cfg(not(all(test, loom)))]
 impl SlotCell {
     fn new(v: u64) -> SlotCell {
         SlotCell(std::cell::UnsafeCell::new(v))
@@ -84,7 +87,7 @@ impl SlotCell {
     }
 }
 
-#[cfg(loom)]
+#[cfg(all(test, loom))]
 impl SlotCell {
     fn new(v: u64) -> SlotCell {
         SlotCell(loom::cell::UnsafeCell::new(v))
@@ -285,9 +288,9 @@ impl RingBuf {
         let total = Self::words_for(capacity, &shape)?;
         let words = shape.words();
         let store: Vec<SlotCell> = (0..total).map(|_| SlotCell::new(0)).collect();
-        #[cfg(not(loom))]
+        #[cfg(not(all(test, loom)))]
         let slots = store.as_ptr().cast::<u64>();
-        #[cfg(loom)]
+        #[cfg(all(test, loom))]
         let slots = std::ptr::null();
         Ok(Arc::new(RingBuf {
             cap: capacity as u64,
@@ -438,5 +441,5 @@ impl RingBuf {
 #[cfg(all(test, not(loom)))]
 mod tests;
 
-#[cfg(loom)]
+#[cfg(all(test, loom))]
 mod loom_tests;
