@@ -549,14 +549,14 @@ fn the_corpus_in_hook_mode_runs_the_same_compiled() {
     };
     let mut calls = 0;
     for p in corpus() {
-        let r = p.run_with(1, hook);
+        let r = p.run_with(1, hook.clone());
         r.assert_clean(p.name);
         calls += r.calls;
     }
     assert!(calls > 1000, "{calls}");
     for seed in 0..6 {
         let (g, _) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
-        run_generated_with(&g, seed, hook).assert_clean(&format!("generated {seed}"));
+        run_generated_with(&g, seed, hook.clone()).assert_clean(&format!("generated {seed}"));
     }
 }
 

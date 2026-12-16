@@ -7,11 +7,15 @@ use std::rc::Rc;
 use colibri_check::hir::{FnId, GlobalId, Program};
 use colibri_core::layout::Layout;
 use colibri_core::value::Value;
-use colibri_rt_abi::object::{BlobParts, PROGRAM_HASH_LEN, build_blob};
+use colibri_rt_abi::hash::{BuildOptions, HashMismatch, ProgramId};
+use colibri_rt_abi::object::{
+    BlobParts, PROGRAM_HASH_LEN, ShimSpec, build_blob, encode_shim_table,
+};
+use colibri_rt_abi::{RtShim, ShimTy};
 
 use super::{
-    ActivateError, ActivateOptions, Activation, Expect, ImplTarget, Plan, Reason, activate,
-    activate_record, contract_layout,
+    ActivateError, ActivateOptions, Activation, Expect, ImplTarget, Plan, Reason, ShimLookup,
+    activate, activate_record, contract_layout, program_id, program_id_for,
 };
 use crate::fiber::VmFiber;
 use crate::machine::{Machine, NativeMode};
@@ -128,17 +132,65 @@ fn record(plan: &Plan) -> Vec<u8> {
     record_with(&layout.to_bytes(), layout.hash(), &plan.encode())
 }
 
+/// The pack the records of these tests were "built from", and the options they were built with.
+const PACK: &[u8] = b"the pack of the tests";
+
+fn options() -> BuildOptions {
+    BuildOptions {
+        budget: true,
+        vectorize: true,
+        tsan: false,
+        rt_audit: false,
+        runtime_stack: 64 * 1024,
+        policy: [0; 32],
+    }
+}
+
+/// What the runner computes from the pack it loaded.
+fn id() -> ProgramId<'static> {
+    program_id(PACK).expect("a 64-bit target")
+}
+
 fn record_with(layout: &[u8], hash: u64, plan: &[u8]) -> Vec<u8> {
+    record_with_hash(layout, hash, plan, &options(), None)
+}
+
+/// The shim table of a record whose code calls no host function.
+const NO_SHIMS: [u8; 4] = [0; 4];
+
+/// A record whose program hash is the one of `PACK` and `options` unless `hash` says another.
+fn record_with_hash(
+    layout: &[u8],
+    layout_hash: u64,
+    plan: &[u8],
+    opts: &BuildOptions,
+    hash: Option<[u8; PROGRAM_HASH_LEN]>,
+) -> Vec<u8> {
+    record_with_shims(layout, layout_hash, plan, opts, hash, &NO_SHIMS)
+}
+
+/// [`record_with_hash`] with a shim table.
+fn record_with_shims(
+    layout: &[u8],
+    layout_hash: u64,
+    plan: &[u8],
+    opts: &BuildOptions,
+    hash: Option<[u8; PROGRAM_HASH_LEN]>,
+    shims: &[u8],
+) -> Vec<u8> {
+    let hash = hash.unwrap_or_else(|| id().hash(&opts.encode(), shims));
     build_blob(&BlobParts {
-        layout_hash: hash,
+        layout_hash,
         layout,
-        program_hash: &[7; PROGRAM_HASH_LEN],
+        program_hash: &hash,
         entries: &[],
         fns: &[],
         stack_bound: 0,
         largest_frame: 0,
+        options: &opts.encode(),
         literals: &[],
         plan,
+        shims,
     })
     .expect("a record")
     .0
@@ -169,6 +221,7 @@ fn act_record(r: &mut Rig, root: Value, object: &[u8]) -> Result<Activation, Act
         &mut r.machine,
         &mut r.fiber,
         object,
+        &id(),
         root,
         Default::default(),
     )
@@ -427,7 +480,7 @@ fn a_record_that_is_not_one_is_refused_with_the_object_reason() {
         const_roots: vec![(Value::Int(1), colibri_check::types::Ty::INT)],
         ..Default::default()
     };
-    let e = activate_record(&mut r.machine, &mut r.fiber, &good, root, opts)
+    let e = activate_record(&mut r.machine, &mut r.fiber, &good, &id(), root, opts)
         .expect_err("extra roots are not for a record");
     assert!(matches!(e.reason, Reason::Object(_)), "{e}");
     assert_eq!(r.drops(), 1);
@@ -479,8 +532,15 @@ fn a_script_value_that_has_not_been_initialised_is_not_copied_into_the_table() {
     let object = record(&Plan::from_program(&program, &[g]));
     let make = program.fn_by_name("make").expect("make");
     let root = machine.call(&mut fiber, make, Vec::new()).expect("make");
-    let e = activate_record(&mut machine, &mut fiber, &object, root, Default::default())
-        .expect_err("not initialised");
+    let e = activate_record(
+        &mut machine,
+        &mut fiber,
+        &object,
+        &id(),
+        root,
+        Default::default(),
+    )
+    .expect_err("not initialised");
     assert_eq!(e.path, "const.SCALE");
     assert!(
         matches!(&e.reason, Reason::Object(m) if m.contains("not initialised")),
@@ -489,8 +549,15 @@ fn a_script_value_that_has_not_been_initialised_is_not_copied_into_the_table() {
     // After the load the same record activates, with the value in the table.
     machine.run_module(&mut fiber).expect("the module runs");
     let root = machine.call(&mut fiber, make, Vec::new()).expect("make");
-    let act = activate_record(&mut machine, &mut fiber, &object, root, Default::default())
-        .expect("initialised");
+    let act = activate_record(
+        &mut machine,
+        &mut fiber,
+        &object,
+        &id(),
+        root,
+        Default::default(),
+    )
+    .expect("initialised");
     assert_eq!(act.const_entries().len(), 1);
     assert_eq!(f64::from_bits(act.const_entries()[0].payload), 0.25);
     act.deactivate(&mut machine);
@@ -602,7 +669,7 @@ fn a_plan_damaged_into_another_valid_plan_never_makes_the_walk_panic() {
 fn counts_that_the_bytes_cannot_hold_are_refused_before_anything_is_allocated() {
     let head = |n_types: u32| {
         let mut b = b"CPLN".to_vec();
-        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
         b.extend_from_slice(&n_types.to_le_bytes());
         b
     };
@@ -663,4 +730,253 @@ fn a_type_that_nests_without_end_or_names_a_type_that_is_not_there_is_refused() 
         Plan::decode(&bytes).unwrap_err().0,
         "bytes after the last table"
     );
+}
+
+// ---- the program hash (design 7.2): an object that was not made from this program never runs ----
+
+/// A record for the plan of `SRC` with the layout of the running binary, made with `opts` and
+/// recording `hash` when given (the hash of `PACK` and `opts` otherwise).
+fn record_for(opts: &BuildOptions, hash: Option<[u8; PROGRAM_HASH_LEN]>) -> Vec<u8> {
+    let layout = contract_layout().expect("the running layout");
+    let plan = rig(SRC).plan(&[]).encode();
+    record_with_hash(&layout.to_bytes(), layout.hash(), &plan, opts, hash)
+}
+
+/// Activates `object` against `id` and returns the refusal; the graph is released.
+fn program_refusal(object: &[u8], id: &ProgramId<'_>, allow_hook_mode: bool) -> ActivateError {
+    let mut r = rig(SRC);
+    let root = r.call("make");
+    let opts = ActivateOptions {
+        allow_hook_mode,
+        ..Default::default()
+    };
+    let e = activate_record(&mut r.machine, &mut r.fiber, object, id, root, opts)
+        .expect_err("a record that was not made from this program");
+    assert_eq!(e.path, "object");
+    assert_eq!(r.drops(), 1, "the graph was released");
+    e
+}
+
+#[test]
+fn a_record_that_matches_the_program_activates() {
+    let mut r = rig(SRC);
+    let root = r.call("make");
+    let object = record_for(&options(), None);
+    let act = act_record(&mut r, root, &object).expect("the hash matches");
+    act.deactivate(&mut r.machine);
+}
+
+#[test]
+fn a_stale_object_another_colibri_and_other_options_are_refused_with_their_own_reason() {
+    let object = record_for(&options(), None);
+    // The program changed after the object was built: another pack.
+    let stale = program_id(b"the pack of the tests, edited").unwrap();
+    let e = program_refusal(&object, &stale, false);
+    assert_eq!(e.reason, Reason::Program(HashMismatch::Differs));
+    assert!(e.to_string().contains("stale object"), "{e}");
+    // Another colibri build: the same pack and layout, another version.
+    let other = program_id_for(PACK, "0.0.0-another").unwrap();
+    let e = program_refusal(&object, &other, false);
+    assert_eq!(e.reason, Reason::Program(HashMismatch::Differs));
+    // Options that are not the ones the hash was made with: the record says vectorizer off, the
+    // hash was computed with it on.
+    let off = BuildOptions {
+        vectorize: false,
+        ..options()
+    };
+    let mixed = record_for(&off, Some(id().hash(&options().encode(), &NO_SHIMS)));
+    let e = program_refusal(&mixed, &id(), false);
+    assert_eq!(e.reason, Reason::Program(HashMismatch::Differs));
+    // A hash that is simply not the pack's.
+    let wrong = record_for(&options(), Some([0x11; PROGRAM_HASH_LEN]));
+    let e = program_refusal(&wrong, &id(), false);
+    assert_eq!(e.reason, Reason::Program(HashMismatch::Differs));
+    // Every one of those objects is fine for the program it was made from.
+    {
+        let (opts, version) = (&off, VERSION_OF_TESTS);
+        let own = program_id_for(PACK, version).unwrap();
+        let mut r = rig(SRC);
+        let root = r.call("make");
+        let object = record_for(opts, Some(own.hash(&opts.encode(), &NO_SHIMS)));
+        let act = activate_record(
+            &mut r.machine,
+            &mut r.fiber,
+            &object,
+            &own,
+            root,
+            Default::default(),
+        )
+        .expect("an object made with these options from this program");
+        act.deactivate(&mut r.machine);
+    }
+}
+
+const VERSION_OF_TESTS: &str = "7.7.7";
+
+#[test]
+fn a_hook_mode_object_is_refused_unless_the_host_is_the_sanitizers() {
+    let hook = BuildOptions {
+        tsan: true,
+        ..options()
+    };
+    let object = record_for(&hook, None);
+    let e = program_refusal(&object, &id(), false);
+    assert_eq!(e.reason, Reason::Program(HashMismatch::HookMode));
+    let mut r = rig(SRC);
+    let root = r.call("make");
+    let opts = ActivateOptions {
+        allow_hook_mode: true,
+        ..Default::default()
+    };
+    let act = activate_record(&mut r.machine, &mut r.fiber, &object, &id(), root, opts)
+        .expect("the sanitizer's host");
+    act.deactivate(&mut r.machine);
+}
+
+/// A record whose code calls `host.gain` (`fn(Float) -> Float`) through shim 0.
+fn record_calling_a_host_function(hash_of: Option<&[u8]>) -> Vec<u8> {
+    let shims = encode_shim_table(&[ShimSpec {
+        name: "host.gain",
+        params: &[ShimTy::Float],
+        ret: ShimTy::Float,
+    }])
+    .unwrap();
+    let layout = contract_layout().expect("the running layout");
+    let plan = rig(SRC).plan(&[]).encode();
+    let hash = hash_of.map(|other| id().hash(&options().encode(), other));
+    record_with_shims(
+        &layout.to_bytes(),
+        layout.hash(),
+        &plan,
+        &options(),
+        hash,
+        &shims,
+    )
+}
+
+#[test]
+fn the_host_shims_must_be_the_ones_the_record_names() {
+    extern "C" fn gain() {}
+    let object = record_calling_a_host_function(None);
+    let activate_with = |shims: Option<ShimLookup>| {
+        let mut r = rig(SRC);
+        let root = r.call("make");
+        let opts = ActivateOptions {
+            host_shims: shims,
+            ..Default::default()
+        };
+        let got = activate_record(&mut r.machine, &mut r.fiber, &object, &id(), root, opts);
+        match got {
+            Ok(act) => {
+                act.deactivate(&mut r.machine);
+                None
+            }
+            Err(e) => {
+                assert_eq!(e.path, "object");
+                assert_eq!(r.drops(), 1, "the graph was released");
+                Some(e)
+            }
+        }
+    };
+    let shim = |params: &'static [ShimTy], ret| RtShim {
+        ptr: gain as *const (),
+        params,
+        ret,
+    };
+    // A host with no shims: the record's code calls one, so it never runs.
+    let e = activate_with(None).expect("refused");
+    assert!(
+        matches!(&e.reason, Reason::Shim(m) if m.contains("`host.gain`") && m.contains("no shim")),
+        "{e}"
+    );
+    // A shim of another signature: the program was built against another interface.
+    let wrong = |name: &str| (name == "host.gain").then(|| shim(&[ShimTy::Int], ShimTy::Float));
+    let e = activate_with(Some(&wrong)).expect("refused");
+    assert!(
+        matches!(&e.reason, Reason::Shim(m) if m.contains("another interface")),
+        "{e}"
+    );
+    // A null function pointer.
+    let null = |name: &str| {
+        (name == "host.gain").then(|| RtShim {
+            ptr: std::ptr::null(),
+            ..shim(&[ShimTy::Float], ShimTy::Float)
+        })
+    };
+    let e = activate_with(Some(&null)).expect("refused");
+    assert!(
+        matches!(&e.reason, Reason::Shim(m) if m.contains("null")),
+        "{e}"
+    );
+    // The host the code was compiled for.
+    let right = |name: &str| (name == "host.gain").then(|| shim(&[ShimTy::Float], ShimTy::Float));
+    assert!(activate_with(Some(&right)).is_none(), "activates");
+}
+
+#[test]
+fn the_program_hash_covers_the_shim_table() {
+    // The record names `host.gain`, but its hash was made with no shims: the table was not the
+    // build's, and the hash says so before any shim is looked at.
+    let object = record_calling_a_host_function(Some(&NO_SHIMS));
+    let e = program_refusal(&object, &id(), false);
+    assert_eq!(e.reason, Reason::Program(HashMismatch::Differs));
+}
+
+#[test]
+fn options_that_are_not_options_are_refused() {
+    // 48 bytes of the right length that no `BuildOptions` encodes (a reserved bit set).
+    let layout = contract_layout().expect("the running layout");
+    let plan = rig(SRC).plan(&[]).encode();
+    let mut bad = options().encode();
+    bad[1] |= 0x80;
+    let object = build_blob(&BlobParts {
+        layout_hash: layout.hash(),
+        layout: &layout.to_bytes(),
+        program_hash: &id().hash(&bad, &NO_SHIMS),
+        entries: &[],
+        fns: &[],
+        stack_bound: 0,
+        largest_frame: 0,
+        options: &bad,
+        literals: &[],
+        plan: &plan,
+        shims: &NO_SHIMS,
+    })
+    .expect("a record")
+    .0;
+    let e = program_refusal(&object, &id(), false);
+    assert_eq!(e.reason, Reason::Program(HashMismatch::Options));
+}
+
+#[test]
+fn the_header_io_abi_is_compared_even_when_the_numbers_say_otherwise() {
+    // The `io_abi` of the header (offset 12) is refused on its own: the layout numbers and the
+    // program hash are all right.
+    let mut object = record_for(&options(), None);
+    object[12..16].copy_from_slice(&(colibri_rt_abi::IOBLOCK_ABI + 1).to_le_bytes());
+    let e = program_refusal(&object, &id(), false);
+    assert!(
+        matches!(&e.reason, Reason::Layout(m) if m.contains("IoBlock abi")),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_plan_of_a_record_carries_the_parameters_of_its_entries() {
+    let r = rig(SRC);
+    let plan = r.plan(&[]).with_entries(&r.program, &[r.fn_id("make")]);
+    assert_eq!(plan.entries.len(), 1);
+    let back = Plan::decode(&plan.encode()).expect("decodes");
+    assert_eq!(back, plan);
+    // A function the program lacks is left out; a repeated entry is one.
+    let plan = r.plan(&[]).with_entries(
+        &r.program,
+        &[FnId(99_999), r.fn_id("make"), r.fn_id("make")],
+    );
+    assert_eq!(plan.entries.len(), 1);
+    // The decoder refuses a count that the bytes cannot hold.
+    let mut bytes = Plan::default().encode();
+    let n = bytes.len();
+    bytes[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(Plan::decode(&bytes).is_err());
 }

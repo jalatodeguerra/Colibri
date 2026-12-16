@@ -25,6 +25,7 @@ extern crate alloc;
 #[cfg(feature = "rt")]
 extern crate std;
 
+pub mod hash;
 pub mod object;
 #[cfg(feature = "rt")]
 pub mod rt;
@@ -42,6 +43,49 @@ use core::mem::{offset_of, size_of};
 /// numbers (`io.rt.slot.tsan_*`); a hook-mode object reaches the sanitizer's functions through
 /// them, a production table has them null.
 pub const IOBLOCK_ABI: u32 = 5;
+
+/// The loop budget of one call, as the compiler derives it for an entry (design 7.4.4):
+/// `base + per_frame * frames + per_event * events`, at most `max`. The object record holds one
+/// for each entry; the Rust layer applies it before every call and stores the result in
+/// [`IoBlock::budget`]. `base` covers the fixed work of a call (channel loops, the setup of an
+/// event loop), `per_frame` the work for each frame and `per_event` the work for each event, so
+/// that an event-only part (`frames == 0`) still gets `base + per_event * events`.
+///
+/// `max` is the cap of the build (`--budget-max`): no call is given more, whatever its counts, so
+/// that a runaway loop always faults in bounded time even where the estimate is huge (nested
+/// loops whose counts the build cannot read). A build with the budget on records a `max` below
+/// `i64::MAX` and no other number above it; one with the budget switched off records
+/// [`BudgetHint::UNLIMITED`], which gives `i64::MAX` for any counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BudgetHint {
+    pub base: u64,
+    pub per_frame: u64,
+    pub per_event: u64,
+    /// The most any call is given.
+    pub max: u64,
+}
+
+impl BudgetHint {
+    /// What an object built without the budget records: no limit.
+    pub const UNLIMITED: BudgetHint = BudgetHint {
+        base: i64::MAX as u64,
+        per_frame: 0,
+        per_event: 0,
+        max: i64::MAX as u64,
+    };
+
+    /// The value for [`IoBlock::budget`] of a call with `frames` frames and `events` events:
+    /// saturating, at most `max` (and at most `i64::MAX`), never negative, and at least `base`
+    /// when `base` is within `max` (a record always has it so).
+    pub fn for_call(&self, frames: u32, events: u32) -> i64 {
+        let total = self
+            .base
+            .saturating_add(self.per_frame.saturating_mul(u64::from(frames)))
+            .saturating_add(self.per_event.saturating_mul(u64::from(events)))
+            .min(self.max);
+        i64::try_from(total).unwrap_or(i64::MAX)
+    }
+}
 
 /// `Fault::code` of a call that did not fault.
 pub const FAULT_NONE: u32 = 0;
@@ -485,6 +529,30 @@ pub enum ShimTy {
     Float,
     /// `bool`: one byte, 0 or 1.
     Bool,
+}
+
+impl ShimTy {
+    /// The byte that stands for the kind in an object's shim table
+    /// ([`object`](crate::object)): `Unit` 0, `Int` 1, `Float` 2, `Bool` 3.
+    pub const fn code(self) -> u8 {
+        match self {
+            ShimTy::Unit => 0,
+            ShimTy::Int => 1,
+            ShimTy::Float => 2,
+            ShimTy::Bool => 3,
+        }
+    }
+
+    /// The kind of a byte of a shim table, `None` for a byte that stands for none.
+    pub const fn from_code(code: u8) -> Option<ShimTy> {
+        match code {
+            0 => Some(ShimTy::Unit),
+            1 => Some(ShimTy::Int),
+            2 => Some(ShimTy::Float),
+            3 => Some(ShimTy::Bool),
+            _ => None,
+        }
+    }
 }
 
 /// What the host gives the builder for one realtime host function: the function pointer of its

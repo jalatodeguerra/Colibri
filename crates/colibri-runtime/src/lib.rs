@@ -403,7 +403,10 @@ pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplErrorKind, ReplOutput, ReplValue};
 pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
-pub use vm::{ActivateError, ActivateReason, Activation, ActivationStats};
+pub use vm::{
+    ActivateError, ActivateReason, Activation, ActivationPlan, ActivationStats, HashMismatch,
+    ParamPlan, PlanError, ProgramId, RtShim, ShimTy, check_handle_param, plan_of, program_id,
+};
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Failed, HostModule, LoopWaker,
     MainLoop, MainLoopError, Module, Quiescence, RemoteLoop, SessionCheck, SessionError, Step,
@@ -824,6 +827,18 @@ fn check_entry_lazy(
     lazy_names: &[String],
     interface: &mut dyn FnMut(&str) -> Option<Interface>,
 ) -> Result<Report, Error> {
+    check_entry_program(fs, entry, config, all_modules, lazy_names, interface).map(|(r, _)| r)
+}
+
+/// [`check_entry_lazy`] that also returns the checked program (`None` when there are errors).
+fn check_entry_program(
+    fs: &dyn SourceFs,
+    entry: Entry<'_>,
+    config: &CheckConfig,
+    all_modules: bool,
+    lazy_names: &[String],
+    interface: &mut dyn FnMut(&str) -> Option<Interface>,
+) -> Result<(Report, Option<colibri_check::hir::Program>), Error> {
     let mut env = colibri_check::HostEnv::new();
     for interface in &config.interfaces {
         env.merge(interface.env.clone());
@@ -964,6 +979,7 @@ fn check_entry_lazy(
     }
     // A tree with syntax errors would only produce follow-on errors.
     let mut realtime = None;
+    let mut program = None;
     if !loaded.has_errors() && !binding_error {
         // The loader's own warnings (an unknown `allow-ffi` name) stay.
         let checked = colibri_check::check_modules(
@@ -974,12 +990,16 @@ fn check_entry_lazy(
         );
         diagnostics.extend(checked.diagnostics);
         realtime = checked.realtime;
+        program = checked.program;
     }
-    Ok(Report {
-        sources,
-        diagnostics,
-        realtime,
-    })
+    Ok((
+        Report {
+            sources,
+            diagnostics,
+            realtime,
+        },
+        program,
+    ))
 }
 
 /// Like [`check_path_with`] (and with `all_modules`, [`check_package_all_with`]) for a host
@@ -1015,6 +1035,26 @@ pub fn check_path_lazy_on(
     };
     let all_modules = all_modules && path.is_dir();
     check_entry_lazy(fs, entry, config, all_modules, lazy_names, interface)
+}
+
+/// [`check_path_lazy_on`] that also gives the checked program (`None` when the report has
+/// errors): for the tools that compile it (`colibri build-rt`, the ahead-of-time build of
+/// `@realtime` code), which must not run the program's initialisers. Nothing in the program runs.
+#[doc(hidden)]
+pub fn check_program_lazy_on(
+    fs: &dyn SourceFs,
+    path: impl AsRef<Path>,
+    config: &CheckConfig,
+    lazy_names: &[String],
+    interface: &mut dyn FnMut(&str) -> Option<Interface>,
+) -> Result<(Report, Option<colibri_check::hir::Program>), Error> {
+    let path = path.as_ref();
+    let entry = if path.is_dir() {
+        Entry::Package(path)
+    } else {
+        Entry::File(path)
+    };
+    check_entry_program(fs, entry, config, false, lazy_names, interface)
 }
 
 /// Like [`check_source`], reading the source from a file. The file's folder is its implicit

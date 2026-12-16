@@ -7,7 +7,10 @@
 //! the build linked into it ([`Vm::activate_object`]); [`Vm::activate`] takes the expectations
 //! from the loaded program instead, for tests and for hosts that check a graph without a record.
 
-pub use colibri_vm::activate::{ActivateError, ActivationStats, Reason as ActivateReason};
+pub use colibri_vm::activate::{
+    ActivateError, ActivationStats, HashMismatch, ParamPlan, Plan as ActivationPlan, PlanError,
+    ProgramId, Reason as ActivateReason, RtShim, ShimTy,
+};
 pub use colibri_vm::{QuiesceError, QuiesceReport};
 
 use colibri_vm::activate as vm;
@@ -75,6 +78,52 @@ impl Activation {
     }
 }
 
+/// What a runner compares an object's recorded program hash with (design 7.2): the bytes of the
+/// pack it loaded (`colibri_pack::Pack::program_bytes` makes them), this `colibri`'s version and
+/// the hash of its own layout numbers. Computed without the compiler.
+///
+/// # Errors
+///
+/// [`ActivateReason::Layout`] on a target that has no layout contract (not 64-bit).
+pub fn program_id(pack_bytes: &[u8]) -> Result<ProgramId<'_>, ActivateError> {
+    vm::program_id(pack_bytes).map_err(|reason| ActivateError {
+        path: "program".to_string(),
+        reason,
+    })
+}
+
+/// The activation plan in an object record, for the checks a runner makes at a call without the
+/// program ([`check_handle_param`]). Decode it once and keep it.
+///
+/// # Errors
+///
+/// [`ActivateReason::Object`] if the record or its plan is damaged.
+pub fn plan_of(object: &[u8]) -> Result<ActivationPlan, ActivateError> {
+    vm::plan_of_record(object).map_err(|reason| ActivateError {
+        path: "object".to_string(),
+        reason,
+    })
+}
+
+/// The handle check for an argument of an entry (design 7.4.1): a `Atomic` or `ParamValues` that
+/// the host passes must have the kind its declared parameter type needs, because compiled code
+/// never reads it. `fn_id` and `index` name the parameter in the entry's signature; the declared
+/// types are in the plan the build recorded, so no program is needed.
+///
+/// # Errors
+///
+/// [`ActivateReason::WrongHandleKind`], [`ActivateReason::WrongTag`] (not a handle),
+/// [`ActivateReason::UnsupportedHandle`] (the parameter is not a handle type) or
+/// [`ActivateReason::Object`] (the plan has no such parameter).
+pub fn check_handle_param(
+    plan: &ActivationPlan,
+    fn_id: u32,
+    index: usize,
+    value: &Value,
+) -> Result<(), ActivateError> {
+    vm::check_handle_param(plan, fn_id, index, &value.0)
+}
+
 impl Vm {
     /// Checks that `root` (an object, or an interface value over one) and everything it
     /// reaches is what compiled code expects, and makes the private frozen copies, with the
@@ -126,12 +175,18 @@ impl Vm {
 
     /// [`Vm::activate`] for a runner that has the object record and needs nothing else of the
     /// compiler: `object` is the record that the build linked in (the bytes of the symbol
-    /// `colibri_object`, `colibri_rt_abi::object`). The record's layout numbers and hash, and
-    /// its `IoBlock` abi and size, are compared with this binary's first, and the activation plan
-    /// in it gives the expectations of every class, the implementation table and the const table
-    /// (which this fills from the program's module values, [`Activation::const_entries`]). A
-    /// record for another layout, or one that is damaged, is [`ActivateReason::Layout`] or
-    /// [`ActivateReason::Object`], with the path `object`.
+    /// `colibri_object`, `colibri_rt_abi::object`, of the size the linked static has).
+    /// `program` is what the runner knows of the program it loaded ([`program_id`] of the pack
+    /// bytes it read). The record's layout numbers and hash, and its `IoBlock` abi and size, are
+    /// compared with this binary's first; then its program hash with the one computed from
+    /// `program`, this `colibri`'s version and layout, and the options the record holds (design
+    /// 7.2); then the activation plan in it gives the expectations of every class, the
+    /// implementation table and the const table (which this fills from the program's module
+    /// values, [`Activation::const_entries`]). A record for another layout, or one that is
+    /// damaged, or one that was not made from this program is [`ActivateReason::Layout`],
+    /// [`ActivateReason::Object`] or [`ActivateReason::Program`], with the path `object`: it
+    /// never runs. This is for a host with no shims: a record whose code calls a host function
+    /// is [`ActivateReason::Shim`] (use [`Vm::activate_object_with_shims`]).
     ///
     /// # Errors
     ///
@@ -140,12 +195,35 @@ impl Vm {
         &mut self,
         root: Value,
         object: &[u8],
+        program: &ProgramId<'_>,
+    ) -> Result<Activation, ActivateError> {
+        self.activate_object_with_shims(root, object, program, &|_| None)
+    }
+
+    /// [`Vm::activate_object`] for a host whose table holds shims of host functions: `shims`
+    /// gives each by its `module.name` (the lookup `RtTableBuilder::with_object_shims` of
+    /// `colibri-rt-abi` fills the table with). After the program hash, which covers the record's
+    /// shim table, every shim of that table is looked up and must have the signature the code
+    /// was compiled against and a function pointer: otherwise [`ActivateReason::Shim`], which
+    /// names the function, with the path `object`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::activate_object`].
+    pub fn activate_object_with_shims(
+        &mut self,
+        root: Value,
+        object: &[u8],
+        program: &ProgramId<'_>,
+        shims: &dyn Fn(&str) -> Option<RtShim>,
     ) -> Result<Activation, ActivateError> {
         if let Some(e) = self.entry_running_error(&root) {
             self.engine.release_in_entry(root.0);
             return Err(e);
         }
-        self.engine.activate_record(object, root.0).map(Activation)
+        self.engine
+            .activate_record(object, program, shims, root.0)
+            .map(Activation)
     }
 
     /// Takes the graph back: restores the guard words and frees everything the token owns,

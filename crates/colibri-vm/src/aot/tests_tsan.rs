@@ -594,9 +594,27 @@ fn hook_mode_code_is_larger_and_the_off_mode_has_none_of_it() {
 #[test]
 fn the_hook_mode_object_has_no_undefined_symbol_and_a_hash_of_its_own() {
     use super::{EntrySpec, ObjectSpec, emit_object};
-    use colibri_rt_abi::object::{ObjectView, PROGRAM_HASH_LEN};
+    use colibri_rt_abi::hash::{HashMismatch, ProgramId};
+    use colibri_rt_abi::object::ObjectView;
     let h = Harness::new(SRC, &["big_xs_get", "top"]);
-    let hash = [0x5au8; PROGRAM_HASH_LEN];
+    // The hash is of the pack, the version and the options (hook mode among them): no masking.
+    // The program calls no host function, so its shim table is empty.
+    let pack = b"the pack bytes";
+    let hash_for = |tsan: bool| {
+        Options {
+            tsan,
+            ..Options::default()
+        }
+        .program_hash(pack, "9.9.9", &[0; 4])
+        .expect("the layout")
+    };
+    assert_ne!(hash_for(true), hash_for(false));
+    let layout_hash = super::contract_layout().expect("layout").hash();
+    let id = ProgramId {
+        pack,
+        version: "9.9.9",
+        layout_hash,
+    };
     let entries: Vec<EntrySpec> = ["big_xs_get", "top"]
         .iter()
         .enumerate()
@@ -609,7 +627,8 @@ fn the_hook_mode_object_has_no_undefined_symbol_and_a_hash_of_its_own() {
     let mut seen = Vec::new();
     for target in Target::ALL {
         let make = |tsan: bool| {
-            let mut spec = ObjectSpec::new(target, &hash, &entries);
+            let mut spec = ObjectSpec::new(target, pack, &entries);
+            spec.version = "9.9.9";
             spec.options = Options {
                 tsan,
                 ..Options::default()
@@ -623,23 +642,25 @@ fn the_hook_mode_object_has_no_undefined_symbol_and_a_hash_of_its_own() {
         let (prod, hooks) = (make(false), make(true));
         assert_ne!(prod.bytes, hooks.bytes);
         assert!(hooks.bytes.len() > prod.bytes.len());
-        let hash_of = |e: &super::Emitted| {
+        let blob_of = |e: &super::Emitted| {
             let file = object::File::parse(&*e.bytes).expect("an object file");
-            let blob = super::tests_obj::blob_of(&file);
-            *ObjectView::parse(&blob).expect("a record").program_hash()
+            super::tests_obj::blob_of(&file)
         };
-        // Production records the hash it was given; hook mode never the same one.
-        assert_eq!(hash_of(&prod), hash);
-        assert_eq!(
-            hash_of(&hooks),
-            Options {
-                tsan: true,
-                ..Options::default()
-            }
-            .bind_program_hash(&hash)
+        let (pb, hb) = (blob_of(&prod), blob_of(&hooks));
+        let (pv, hv) = (
+            ObjectView::parse(&pb).expect("a record"),
+            ObjectView::parse(&hb).expect("a record"),
         );
-        assert_ne!(hash_of(&hooks), hash);
-        seen.push(hash_of(&hooks));
+        assert_eq!(*pv.program_hash(), hash_for(false));
+        assert_eq!(*hv.program_hash(), hash_for(true));
+        assert!(!pv.options().expect("options").tsan);
+        assert!(hv.options().expect("options").tsan);
+        // The runner's comparison: production passes; hook mode is refused unless the host is
+        // the sanitizer's.
+        assert_eq!(pv.check_program(&id, false), Ok(()));
+        assert_eq!(hv.check_program(&id, false), Err(HashMismatch::HookMode));
+        assert_eq!(hv.check_program(&id, true), Ok(()));
+        seen.push(*hv.program_hash());
     }
     assert!(seen.windows(2).all(|p| p[0] == p[1]));
 }

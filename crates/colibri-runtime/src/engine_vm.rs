@@ -197,14 +197,20 @@ impl RuntimeEngine for VmEngine {
     fn activate_record(
         &mut self,
         object: &[u8],
+        program: &colibri_vm::activate::ProgramId<'_>,
+        shims: colibri_vm::activate::ShimLookup<'_>,
         root: CoreValue,
     ) -> Result<colibri_vm::activate::Activation, colibri_vm::activate::ActivateError> {
         colibri_vm::activate::activate_record(
             &mut self.machine,
             &mut self.fiber,
             object,
+            program,
             root,
-            Default::default(),
+            colibri_vm::activate::ActivateOptions {
+                host_shims: Some(shims),
+                ..Default::default()
+            },
         )
     }
 

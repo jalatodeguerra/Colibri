@@ -41,8 +41,14 @@
 //! `io.budget`, a counted `for` subtracts its trip count once, at its entry (before the vector plan
 //! is consulted, so the vector and the scalar loop charge alike), and a budget that cannot pay is
 //! the `BUDGET` fault with the function and the line of the loop; [`Options::budget`] turns it off.
-//! The numbers the Rust layer puts in `io.budget` (`base + kf * frames + ke * events`) are row 15's:
-//! they come from the loop structure of the entry points, which the `clap` package builds. Row 9
+//! The numbers the Rust layer puts in `io.budget` (`base + kf * frames + ke * events`, never below
+//! `base`) are the entry's [`BudgetHint`](colibri_rt_abi::BudgetHint) in the object's record,
+//! derived by [`budget`] from the loop structure of the entry's call graph (row 15) and replaceable
+//! by [`BudgetPolicy::overrides`]. A `for` that is not a counted range (`for x in list`, anything
+//! but `for i in a..b`) charges one per back edge, as a `while` does: that is one per iteration, the
+//! exact count, so the guarantee is unchanged (a finite budget stops every runaway loop) and no
+//! hint can weaken it; what the hint decides is only how many iterations the entry is allowed.
+//! Row 9
 //! also lowers every conversion of the allow-list (`int`, `float`, `f32` and the integer types but
 //! `u64`; `float` to an integer is the `CONVERT` fault for `nan` and out of range), every numeric
 //! method the `@realtime` pass admits on `int` and `float`, `assert(cond, "literal")` and
@@ -92,9 +98,10 @@
 //! the same gate runs on it; a production table has them null and a production object has no call
 //! through them (with the option off the machine code is byte for byte what it was before the
 //! option existed: 1389 of the 1392 objects of the corpus hash equal across the change, and the
-//! other three embed the address of a test-only probe). The recorded program hash of a hook-mode
-//! object is masked ([`Options::bind_program_hash`]), so it differs from a production one (the
-//! runner's comparison of the recorded hash with the pack's is row 15), and the stack bound counts a run-time function below every frame. `tests_tsan` checks the
+//! other three embed the address of a test-only probe). Hook mode is one of the build options that
+//! the program hash covers ([`Options::build_options`]), so a hook-mode object's recorded hash
+//! differs from a production one's, and a production runner refuses it at `activate`; the stack
+//! bound counts a run-time function below every frame. `tests_tsan` checks the
 //! hooks with a recording table (the exact sequence of each form, entry and exit on every path,
 //! none on the block); `tests_tsan_run` (a build with `-Z sanitizer=thread` only) runs the
 //! two-thread stress test and the four positive controls.
@@ -118,6 +125,7 @@
 //! and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
 
 pub use crate::activate;
+mod budget;
 pub mod contract;
 mod emit;
 mod fold;
@@ -125,6 +133,7 @@ pub mod gate;
 mod host;
 mod kinds;
 mod lower;
+mod roots;
 // The harness of the differential tests, and what runs through it outside the unit tests: the
 // generated programs of the `aot-fuzz` feature (the fuzz target and the seeded test).
 #[cfg(any(test, feature = "aot-fuzz"))]
@@ -157,10 +166,15 @@ mod tests_const;
 #[allow(unsafe_code)]
 mod tests_diff;
 #[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_hints;
+#[cfg(test)]
 mod tests_num;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_obj;
+#[cfg(test)]
+mod tests_roots;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_sync;
@@ -186,15 +200,18 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use colibri_check::hir::{FnId, GlobalId, HostFnId, Program};
-use colibri_rt_abi::{ShimTy, slot};
+use colibri_rt_abi::hash::BuildOptions;
+use colibri_rt_abi::{BudgetHint, ShimTy, slot};
 use colibri_syntax::Span;
 
+pub use budget::{BUDGET_MAX, BudgetPolicy, CapNote, LoopNote, Scale};
 pub use contract::{Contract, contract_layout};
 pub use emit::{Emitted, EntrySpec, Exports, ObjectSpec, Target, emit_object};
 pub use fold::{Folded, fold};
 pub use host::MATH_HOST_FNS;
 use kinds::FnInfo;
 pub use kinds::Refusal;
+pub use roots::{RootSpec, resolve_roots};
 
 /// The handle kind number (the layout contract's `sync.kind.*`: `colibri_core::sync::KIND_BOOL`,
 /// `KIND_INT`, `KIND_FLOAT`, `KIND_PARAMS`) that a field, parameter or element of type `ty` must
@@ -303,6 +320,39 @@ pub struct Compiled {
     /// unwind info (the object emitter writes `.eh_frame`, or `.pdata` and `.xdata`, from it), in
     /// `FnId` order.
     pub code: Vec<CodeInfo>,
+    /// The budget hint of every function (design 7.4.4, [`budget`]): what the Rust layer puts in
+    /// `io.budget` for a call that enters the graph at that function. [`BudgetHint::UNLIMITED`]
+    /// for all of them when [`Options::budget`] is off.
+    pub budget: BTreeMap<FnId, BudgetHint>,
+    /// The functions whose hint is at the cap ([`BudgetPolicy::max_budget`]) and why: the build
+    /// warns about each entry among them.
+    pub budget_capped: BTreeMap<FnId, CapNote>,
+}
+
+impl Compiled {
+    /// The shim table of the object record (format 5, [`colibri_rt_abi::object`]): every host
+    /// function the code calls through a shim, by shim number, with the signature it was
+    /// compiled against. The program hash covers it.
+    pub fn shim_table(&self) -> Result<Vec<u8>, Error> {
+        use colibri_rt_abi::object::{ShimSpec, encode_shim_table};
+        let mut specs = Vec::new();
+        for (i, s) in self.shims.iter().enumerate() {
+            if Some(s.slot) != slot::HOST.checked_add(i as u32) {
+                return Err(Error::Backend(format!(
+                    "the shim of `{}` is at slot {}, not {}",
+                    s.name,
+                    s.slot,
+                    u64::from(slot::HOST) + i as u64
+                )));
+            }
+            specs.push(ShimSpec {
+                name: &s.name,
+                params: &s.params,
+                ret: s.ret,
+            });
+        }
+        encode_shim_table(&specs).map_err(|m| Error::Backend(format!("the shim table: {m}")))
+    }
 }
 
 /// The size and the unwind info of one compiled function.
@@ -375,7 +425,7 @@ pub const RUNTIME_STACK: u64 = 64 * 1024;
 pub const STACK_LIMIT: u64 = 256 * 1024;
 
 /// How [`compile_with`] checks the stack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     /// A bound over this is [`Error::Stack`].
     pub stack_limit: u64,
@@ -383,9 +433,10 @@ pub struct Options {
     pub runtime_stack: u64,
     /// Whether compiled loops charge `io.budget` (design 7.4.4): a decrement on every `while`
     /// back edge and one charge of the trip count at the entry of a counted `for`; exhaustion is
-    /// the `BUDGET` fault. On by default; off, no loop touches the block's budget. The build
-    /// that sets it from `[realtime] budget` of `colibri.toml` is the `clap` package's (row 15):
-    /// nothing reads that key yet.
+    /// the `BUDGET` fault. On by default; off, no loop touches the block's budget, the
+    /// entries record [`BudgetHint::UNLIMITED`] and the program hash differs. `colibri build-rt`
+    /// sets it (`--no-budget`); the `[realtime] budget` key of `colibri.toml` is the `clap`
+    /// package's.
     pub budget: bool,
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have
     /// the scalar loop to compare with.
@@ -397,11 +448,18 @@ pub struct Options {
     /// (never a symbol: the object still has none). TSan cannot see uninstrumented machine code,
     /// so without the hooks a "clean" run proves nothing. **A test configuration only**: a
     /// production table has those slots null, so the object this makes is not for it; the
-    /// recorded program hash of such an object differs ([`Options::bind_program_hash`]), so the
-    /// runner's comparison with the pack's hash (row 15) will refuse it against a production pack.
+    /// recorded program hash of such an object differs ([`Options::build_options`] covers it), and
+    /// a production runner refuses it at `activate`.
     /// Off, the machine code is byte for byte what it was before the option existed (measured
     /// once over the corpus when the option was added; see the module documentation).
     pub tsan: bool,
+    /// How the budget hints of the entries are derived ([`BudgetPolicy`]); read only when
+    /// `budget` is on.
+    pub budget_policy: BudgetPolicy,
+    /// Whether the object is for a plugin built with the debug audit of the allocator (design
+    /// 6.4). The code is the same; the program hash differs, so that the two kinds of build are
+    /// never mistaken for each other.
+    pub rt_audit: bool,
     /// The linkage of the compiled functions: `Export` (the default, what an in-process module
     /// looks them up by) or `Local` (an object, which exports its tables only: [`emit_object`]
     /// sets it).
@@ -419,29 +477,40 @@ pub struct Options {
     pub mutation: lower::Mutation,
 }
 
-/// What a hook-mode object's recorded program hash is masked with (see
-/// [`Options::bind_program_hash`]): 32 bytes, none zero.
-const TSAN_HASH_MASK: [u8; 32] = [
-    0x54, 0x53, 0x41, 0x4e, 0x3a, 0x68, 0x6f, 0x6f, 0x6b, 0x73, 0x3a, 0x72, 0x6f, 0x77, 0x31, 0x34,
-    0xa5, 0x5a, 0xc3, 0x3c, 0x96, 0x69, 0xf0, 0x0f, 0x81, 0x18, 0xe7, 0x7e, 0xb4, 0x4b, 0xd2, 0x2d,
-];
-
 impl Options {
-    /// The program hash an object made with these options records, from the hash the build
-    /// computed for the program (design 7.2). The options that change the machine code without
-    /// changing the program are part of the identity of the object: a production object records
-    /// `program_hash` as it is, and a hook-mode object ([`Options::tsan`]) records it masked, so
-    /// the two can never be mistaken for each other (once the runner compares the recorded hash
-    /// with the pack's, row 15) and no hook-mode object matches the hash of a pack built for production. The mask is a bijection
-    /// (xor with a fixed pattern of non-zero bytes), so it differs in every byte.
-    pub fn bind_program_hash(&self, program_hash: &[u8; 32]) -> [u8; 32] {
-        let mut h = *program_hash;
-        if self.tsan {
-            for (b, m) in h.iter_mut().zip(TSAN_HASH_MASK) {
-                *b ^= m;
-            }
+    /// The options that go into the program hash and the object record (design 7.2): every one
+    /// that changes the bytes of the object or what its code means. Hook mode is one of them, so
+    /// a hook-mode object records a different hash from a production one with no masking; the
+    /// stack and limit options that only decide whether the build is refused are not.
+    pub fn build_options(&self) -> BuildOptions {
+        BuildOptions {
+            budget: self.budget,
+            vectorize: self.vectorize,
+            tsan: self.tsan,
+            rt_audit: self.rt_audit,
+            runtime_stack: self.runtime_stack,
+            policy: self.budget_policy.digest(),
         }
-        h
+    }
+
+    /// The program hash for the `pack` bytes ([`colibri_rt_abi::hash`]) and this `colibri`
+    /// `version`, with these options, the `shims` table of the code ([`Compiled::shim_table`])
+    /// and this binary's layout numbers. The runner computes the same without the compiler
+    /// ([`crate::activate::program_id`], with the options and the shim table its record holds).
+    pub fn program_hash(
+        &self,
+        pack: &[u8],
+        version: &str,
+        shims: &[u8],
+    ) -> Result<[u8; 32], Error> {
+        let layout = contract_layout().map_err(|e| Error::Layout(e.to_string()))?;
+        Ok(colibri_rt_abi::hash::program_hash(
+            pack,
+            version,
+            layout.hash(),
+            &self.build_options(),
+            shims,
+        ))
     }
 }
 
@@ -453,6 +522,8 @@ impl Default for Options {
             budget: true,
             vectorize: true,
             tsan: false,
+            budget_policy: BudgetPolicy::default(),
+            rt_audit: false,
             function_linkage: Linkage::Export,
             capture_unwind: false,
             #[cfg(test)]
@@ -722,6 +793,15 @@ pub fn compile_with<M: Module>(
         ans.insert(f, an);
     }
     refuse_recursion(&ans)?;
+    let (budget, budget_capped) = if options.budget {
+        let e = budget::estimate(&ans, prog, &options.budget_policy);
+        (e.hints, e.capped)
+    } else {
+        (
+            ans.keys().map(|f| (*f, BudgetHint::UNLIMITED)).collect(),
+            BTreeMap::new(),
+        )
+    };
     // The module values the call graph reads: a literal `const` is folded into the code, every
     // other one is an entry of the const table, numbered by ascending id.
     let read: BTreeSet<GlobalId> = ans
@@ -894,5 +974,7 @@ pub fn compile_with<M: Module>(
         folded,
         vectorized,
         code,
+        budget,
+        budget_capped,
     })
 }

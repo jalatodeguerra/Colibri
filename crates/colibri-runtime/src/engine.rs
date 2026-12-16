@@ -170,6 +170,8 @@ pub(crate) trait RuntimeEngine: HostCx {
     fn activate_record(
         &mut self,
         object: &[u8],
+        program: &colibri_vm::activate::ProgramId<'_>,
+        shims: colibri_vm::activate::ShimLookup<'_>,
         root: CoreValue,
     ) -> Result<colibri_vm::activate::Activation, colibri_vm::activate::ActivateError>;
 

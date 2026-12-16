@@ -472,6 +472,7 @@ jobs:
       - run: cargo clippy -p colibri-vm --features aot --all-targets -- -D warnings
       - run: cargo clippy -p colibri-vm --features aot-fuzz -- -D warnings
       - run: cargo clippy -p colibri-runtime --features aot --all-targets -- -D warnings
+      - run: cargo clippy -p colibri-lang --features aot --all-targets -- -D warnings
       # Includes the object files (row 11): every program these tests compile is also emitted for
       # x86-64 and aarch64 ELF and x86-64 COFF and passes the zero-undefined-symbol gate, and on
       # Linux an object is linked with `cc` (`-z text`: no text relocation), loaded, run and
@@ -482,6 +483,11 @@ jobs:
       # build, and the runner of a plugin activates from the object record alone.
       - name: The embedding door of the activation (`Vm::activate`, `Vm::activate_object`, `Vm::quiesce`), no compiler
         run: bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --test activate
+      # `colibri build-rt` (the `aot` feature of the CLI): the object and pack it writes are the same
+      # bytes twice, and on Linux the object is linked with `cc`, activated against the pack's hash
+      # and run; with `CI` set a missing `cc` fails that test.
+      - name: The build step of `@realtime` code (`colibri build-rt`)
+        run: bash .github/scripts/ci-test.sh cargo test -p colibri-lang --features aot --test rtbuild
       - name: The run-time functions of compiled code (the table's wrappers, `rt_shim!`)
         run: bash .github/scripts/ci-test.sh cargo test -p colibri-rt-abi --features rt
       - name: VM tests with the native tier built in (and the differential tests)

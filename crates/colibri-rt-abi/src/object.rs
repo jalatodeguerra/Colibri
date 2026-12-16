@@ -16,7 +16,7 @@
 //!
 //! # The format (version [`OBJECT_ABI`], every integer little-endian)
 //!
-//! Header, [`HEADER_SIZE`] (96) bytes:
+//! Header, [`HEADER_SIZE`] (112) bytes:
 //!
 //! | offset | size | field |
 //! |---|---|---|
@@ -33,11 +33,35 @@
 //! | 72 | 8 | `largest_frame`: the largest frame of any function, in bytes |
 //! | 80 | 4+4 | `literals`: offset and count (format 2) |
 //! | 88 | 4+4 | `plan`: offset and length of the activation plan (format 3) |
+//! | 96 | 4+4 | `options`: offset and length ([`OPTIONS_LEN`](crate::hash::OPTIONS_LEN), 48) of the build options the object was made with, as [`BuildOptions::encode`](crate::hash::BuildOptions::encode) writes them (format 4) |
+//! | 104 | 4+4 | `shims`: offset and length of the shim table (format 5, below) |
 //!
-//! An entry ([`ENTRY_SIZE`], 16 bytes): `key: u64` (what the embedder keys it by, the `TypeId` of a
+//! An entry ([`ENTRY_SIZE`], 48 bytes): `key: u64` (what the embedder keys it by, the `TypeId` of a
 //! class for `clap.Processor`), `role: u32` (what the embedder calls it: `process`, `reset`, ...),
-//! `fn_id: u32`, which names one of the functions below. The table is in the order the build
-//! gave.
+//! `fn_id: u32`, which names one of the functions below, and the entry's loop budget hint
+//! ([`BudgetHint`](crate::BudgetHint)): `base`, `per_frame`, `per_event` (format 4) and `max`
+//! (format 5), each a `u64`. No number of a hint is above its `max`, and an object built with the
+//! budget has a `max` below `i64::MAX` (`parse` checks both: a hint that would be no limit never
+//! reaches a runner). The table is in the order the build gave.
+//!
+//! The **shim table** (format 5) says which host function each host slot of the
+//! [`RtTable`](crate::RtTable) holds, so that a host that is not `colibri` fills them by name and
+//! with the signature the code was compiled against ([`ObjectView::check_shims`], and
+//! `RtTableBuilder::with_object_shims` of the `rt` feature):
+//!
+//! ```text
+//! u32 count
+//! count times, shim number i = 0, 1, .. (slot::HOST + i of the table):
+//!   u32 name length, the name (UTF-8, `module.name`, not empty),
+//!   u8 result kind, u8 parameter count, a byte per parameter (ShimTy::code)
+//! ```
+//!
+//! The bytes are canonical (one table has one encoding) and the program hash covers them.
+//!
+//! The **program hash** at offset 40 is [`crate::hash::program_hash`] of the pack, the `colibri`
+//! version, the layout hash, and the options and shim table of this record:
+//! [`ObjectView::check_program`] recomputes it from what the runner has (a
+//! [`ProgramId`](crate::hash::ProgramId)) and refuses an object that does not match.
 //!
 //! A function ([`FN_SIZE`], 32 bytes), in strictly ascending `fn_id` order: `code: u64` (the address of the function,
 //! written by the linker), `fn_id: u32`, `line_count: u32`, `name_off: u32`, `name_len: u32`,
@@ -71,6 +95,9 @@
 
 use core::fmt;
 
+use crate::hash::{BuildOptions, HashMismatch, OPTIONS_LEN, ProgramId, check_program_hash};
+use crate::{BudgetHint, RtShim, ShimTy};
+
 /// The symbol of the blob.
 pub const SYM_OBJECT: &str = "colibri_object";
 /// The symbol of the layout numbers (the bytes `Layout::to_bytes` makes).
@@ -83,13 +110,19 @@ pub const SYM_PROGRAM_HASH: &str = "colibri_program_hash";
 pub const EXPORTED_SYMBOLS: [&str; 4] = [SYM_OBJECT, SYM_LAYOUT, SYM_LAYOUT_HASH, SYM_PROGRAM_HASH];
 
 /// The version of the format of the blob.
-pub const OBJECT_ABI: u32 = 3;
+///
+/// 4: the build options the object was made with (header offset 96), and a loop budget hint in
+/// every entry.
+///
+/// 5: the shim table (header offset 104), which the program hash covers, and the cap of every
+/// entry's budget (`max`, the entry is 48 bytes).
+pub const OBJECT_ABI: u32 = 5;
 /// The first eight bytes of the blob.
 pub const MAGIC: [u8; 8] = *b"COLIBRIO";
 /// The size of the header.
-pub const HEADER_SIZE: usize = 96;
+pub const HEADER_SIZE: usize = 112;
 /// The size of an entry.
-pub const ENTRY_SIZE: usize = 16;
+pub const ENTRY_SIZE: usize = 48;
 /// The size of a function record.
 pub const FN_SIZE: usize = 32;
 /// The size of a literal's record.
@@ -127,6 +160,8 @@ pub struct Entry {
     pub key: u64,
     pub role: u32,
     pub fn_id: u32,
+    /// The loop budget of one call of this entry (design 7.4.4).
+    pub budget: BudgetHint,
 }
 
 /// One compiled function of the object.
@@ -150,6 +185,173 @@ impl FnRecord<'_> {
             .iter()
             .map(|c| u32::from_le_bytes(*c))
     }
+}
+
+/// One shim of the shim table: host shim number `index`, which slot [`ShimRecord::slot`] of the
+/// table holds, of the host function `name` (`module.name`) with the signature the code calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShimRecord<'a> {
+    pub index: u32,
+    pub name: &'a str,
+    params: &'a [u8],
+    pub ret: ShimTy,
+}
+
+impl ShimRecord<'_> {
+    /// The slot of the table: `slot::HOST + index` (the table's parse checked that it fits).
+    pub fn slot(&self) -> u32 {
+        crate::slot::HOST + self.index
+    }
+
+    /// The parameter kinds, in order.
+    pub fn params(&self) -> impl Iterator<Item = ShimTy> + '_ {
+        self.params
+            .iter()
+            .map(|c| ShimTy::from_code(*c).unwrap_or(ShimTy::Unit))
+    }
+
+    /// Whether `params -> ret` is the signature the code calls.
+    pub fn is(&self, params: &[ShimTy], ret: ShimTy) -> bool {
+        self.ret == ret
+            && self.params.len() == params.len()
+            && self.params.iter().zip(params).all(|(c, p)| *c == p.code())
+    }
+}
+
+fn write_sig(
+    f: &mut fmt::Formatter<'_>,
+    params: impl Iterator<Item = ShimTy>,
+    ret: ShimTy,
+) -> fmt::Result {
+    f.write_str("fn(")?;
+    for (i, p) in params.enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{p:?}")?;
+    }
+    write!(f, ") -> {ret:?}")
+}
+
+/// Why the host's shims are not the ones an object calls ([`ObjectView::check_shims`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShimMismatch<'a> {
+    /// The host has no shim for a function the object calls.
+    Missing(ShimRecord<'a>),
+    /// The host's shim has a null function pointer.
+    Null(ShimRecord<'a>),
+    /// The host's shim has another signature than the one the code was compiled against.
+    Signature {
+        wanted: ShimRecord<'a>,
+        got: (&'static [ShimTy], ShimTy),
+    },
+}
+
+impl fmt::Display for ShimMismatch<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ShimMismatch::Missing(s) => write!(
+                f,
+                "the object calls the host function `{}` (shim {}, slot {}) and the host has no \
+                 shim for it",
+                s.name,
+                s.index,
+                s.slot()
+            ),
+            ShimMismatch::Null(s) => write!(
+                f,
+                "the host's shim for `{}` (shim {}, slot {}) is a null function pointer",
+                s.name,
+                s.index,
+                s.slot()
+            ),
+            ShimMismatch::Signature { wanted, got } => {
+                write!(
+                    f,
+                    "the object calls the host function `{}` as `",
+                    wanted.name
+                )?;
+                write_sig(f, wanted.params(), wanted.ret)?;
+                write!(
+                    f,
+                    "` (shim {}, slot {}), and the host's shim is `",
+                    wanted.index,
+                    wanted.slot()
+                )?;
+                write_sig(f, got.0.iter().copied(), got.1)?;
+                f.write_str("`: the program was built against another interface")
+            }
+        }
+    }
+}
+
+/// The shims of a table that [`check_shim_table`] accepted, in order.
+#[derive(Clone, Debug)]
+struct Shims<'a> {
+    rest: &'a [u8],
+    index: u32,
+    left: u32,
+}
+
+impl<'a> Iterator for Shims<'a> {
+    type Item = ShimRecord<'a>;
+
+    fn next(&mut self) -> Option<ShimRecord<'a>> {
+        if self.left == 0 {
+            return None;
+        }
+        let (rec, rest) = next_shim(self.rest, self.index).ok()?;
+        self.rest = rest;
+        self.index += 1;
+        self.left -= 1;
+        Some(rec)
+    }
+}
+
+/// One shim at the start of `b`, and the bytes after it.
+fn next_shim(b: &[u8], index: u32) -> Result<(ShimRecord<'_>, &[u8]), &'static str> {
+    const SHORT: &str = "the shim table is cut short";
+    let name_len = b.get(..4).ok_or(SHORT)?;
+    let name_len = u32_at(name_len, 0) as usize;
+    let b = &b[4..];
+    let name = b.get(..name_len).ok_or(SHORT)?;
+    let name = core::str::from_utf8(name).map_err(|_| "a shim's name is not UTF-8")?;
+    if name.is_empty() {
+        return Err("a shim has no name");
+    }
+    let b = &b[name_len..];
+    let (&ret, b) = b.split_first().ok_or(SHORT)?;
+    let ret = ShimTy::from_code(ret).ok_or("a shim's result kind is not one")?;
+    let (&n, b) = b.split_first().ok_or(SHORT)?;
+    let params = b.get(..usize::from(n)).ok_or(SHORT)?;
+    if params.iter().any(|c| ShimTy::from_code(*c).is_none()) {
+        return Err("a shim's parameter kind is not one");
+    }
+    let rec = ShimRecord {
+        index,
+        name,
+        params,
+        ret,
+    };
+    Ok((rec, &b[usize::from(n)..]))
+}
+
+/// Checks a shim table (the module documentation has its format): the number of shims, or why
+/// it is not one.
+pub fn check_shim_table(table: &[u8]) -> Result<u32, &'static str> {
+    let count = table.get(..4).ok_or("the shim table is cut short")?;
+    let count = u32_at(count, 0);
+    if count > u32::MAX - crate::slot::HOST {
+        return Err("the shim table has more shims than the table has slots");
+    }
+    let mut rest = &table[4..];
+    for i in 0..count {
+        rest = next_shim(rest, i)?.1;
+    }
+    if !rest.is_empty() {
+        return Err("the shim table has bytes after its last shim");
+    }
+    Ok(count)
 }
 
 /// A checked view of a blob.
@@ -189,6 +391,12 @@ impl<'a> ObjectView<'a> {
         }
         v.range(48, ENTRY_SIZE, "entries")?;
         v.range(88, 1, "activation plan")?;
+        let (_, options_len) = v.range(96, 1, "build options")?;
+        if options_len != OPTIONS_LEN {
+            return Err(ObjectError::Malformed("the build options are not 48 bytes"));
+        }
+        v.range(104, 1, "shim table")?;
+        check_shim_table(v.shim_table()).map_err(ObjectError::Malformed)?;
         let (lit_off, lit_n) = v.range(80, LITERAL_SIZE, "literals")?;
         for i in 0..lit_n {
             let at = lit_off + i * LITERAL_SIZE;
@@ -232,6 +440,18 @@ impl<'a> ObjectView<'a> {
                 "an entry names a function the record does not have",
             ));
         }
+        let budgeted = v.options().is_some_and(|o| o.budget);
+        for e in v.entries() {
+            let b = e.budget;
+            if b.base > b.max || b.per_frame > b.max || b.per_event > b.max {
+                return Err(ObjectError::Malformed("an entry's budget is over its cap"));
+            }
+            if budgeted && b.max >= i64::MAX as u64 {
+                return Err(ObjectError::Malformed(
+                    "an entry of an object built with the budget has no cap",
+                ));
+            }
+        }
         Ok(v)
     }
 
@@ -259,6 +479,12 @@ impl<'a> ObjectView<'a> {
         }
         // SAFETY: the caller promises `total_len` readable bytes.
         ObjectView::parse(unsafe { core::slice::from_raw_parts(ptr, total) })
+    }
+
+    /// The blob this view reads (what [`ObjectView::parse`] was given), for the calls that take
+    /// the record as bytes (`Vm::activate_object`).
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
     }
 
     fn slice(&self, off: usize, len: usize, what: &'static str) -> Result<&'a [u8], ObjectError> {
@@ -311,6 +537,89 @@ impl<'a> ObjectView<'a> {
         self.bytes[off..off + PROGRAM_HASH_LEN]
             .try_into()
             .unwrap_or(&[0; PROGRAM_HASH_LEN])
+    }
+
+    /// The build options the object was made with, as the 48 bytes the hash covers
+    /// (`parse` checked the length).
+    pub fn options_bytes(&self) -> &'a [u8] {
+        let (off, n) = (
+            u32_at(self.bytes, 96) as usize,
+            u32_at(self.bytes, 100) as usize,
+        );
+        &self.bytes[off..off + n]
+    }
+
+    /// The build options, decoded; `None` if they are not in a format this crate reads.
+    pub fn options(&self) -> Option<BuildOptions> {
+        BuildOptions::decode(self.options_bytes())
+    }
+
+    /// The shim table, as the bytes the hash covers (`parse` checked them).
+    pub fn shim_table(&self) -> &'a [u8] {
+        let (off, n) = (
+            u32_at(self.bytes, 104) as usize,
+            u32_at(self.bytes, 108) as usize,
+        );
+        &self.bytes[off..off + n]
+    }
+
+    /// How many host shims the code calls.
+    pub fn shim_count(&self) -> usize {
+        self.shim_table()
+            .get(..4)
+            .map_or(0, |c| u32_at(c, 0) as usize)
+    }
+
+    /// The host shims the code calls, by shim number: what the host slots of the table must hold.
+    pub fn shims(&self) -> impl Iterator<Item = ShimRecord<'a>> + 'a {
+        let table = self.shim_table();
+        Shims {
+            rest: table.get(4..).unwrap_or(&[]),
+            index: 0,
+            left: self.shim_count() as u32,
+        }
+    }
+
+    /// Checks the host's shims against the shim table: `shim_of` is asked for each function the
+    /// code calls by its `module.name`, and must give a shim with a function pointer and the
+    /// signature the code was compiled against. The first that is missing or differs is the
+    /// error. A record with no shims needs none.
+    pub fn check_shims(
+        &self,
+        shim_of: &dyn Fn(&str) -> Option<RtShim>,
+    ) -> Result<(), ShimMismatch<'a>> {
+        for s in self.shims() {
+            let Some(shim) = shim_of(s.name) else {
+                return Err(ShimMismatch::Missing(s));
+            };
+            if !s.is(shim.params, shim.ret) {
+                return Err(ShimMismatch::Signature {
+                    wanted: s,
+                    got: (shim.params, shim.ret),
+                });
+            }
+            if shim.ptr.is_null() {
+                return Err(ShimMismatch::Null(s));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the recorded program hash against the one computed from `id` (the pack, version and
+    /// layout this runner has) and this record's own options and shim table. `allow_hook_mode`
+    /// is for the test host of the sanitizer: a production runner passes `false`.
+    pub fn check_program(
+        &self,
+        id: &ProgramId<'_>,
+        allow_hook_mode: bool,
+    ) -> Result<(), HashMismatch> {
+        check_program_hash(
+            self.program_hash(),
+            self.options_bytes(),
+            self.shim_table(),
+            id,
+            allow_hook_mode,
+        )
     }
 
     /// The static stack bound of the entries, in bytes.
@@ -369,6 +678,12 @@ impl<'a> ObjectView<'a> {
                 key: u64_at(bytes, at),
                 role: u32_at(bytes, at + 8),
                 fn_id: u32_at(bytes, at + 12),
+                budget: BudgetHint {
+                    base: u64_at(bytes, at + 16),
+                    per_frame: u64_at(bytes, at + 24),
+                    per_event: u64_at(bytes, at + 32),
+                    max: u64_at(bytes, at + 40),
+                },
             }
         })
     }
@@ -431,7 +746,7 @@ impl<'a> ObjectView<'a> {
 }
 
 #[cfg(feature = "rt")]
-pub use build::{BlobFn, BlobParts, build_blob};
+pub use build::{BlobFn, BlobParts, ShimSpec, build_blob, encode_shim_table};
 
 /// The writer of the blob (feature `rt`, which has `alloc`): the one place that knows the offsets.
 #[cfg(feature = "rt")]
@@ -440,8 +755,42 @@ mod build {
     use alloc::vec::Vec;
 
     use super::{
-        ENTRY_SIZE, Entry, FN_SIZE, HEADER_SIZE, LITERAL_SIZE, MAGIC, OBJECT_ABI, PROGRAM_HASH_LEN,
+        ENTRY_SIZE, Entry, FN_SIZE, HEADER_SIZE, LITERAL_SIZE, MAGIC, OBJECT_ABI, OPTIONS_LEN,
+        PROGRAM_HASH_LEN, check_shim_table,
     };
+    use crate::ShimTy;
+
+    /// One host shim the code calls, for [`encode_shim_table`]: shim number `i` is the `i`th.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ShimSpec<'a> {
+        /// `module.name`.
+        pub name: &'a str,
+        pub params: &'a [ShimTy],
+        pub ret: ShimTy,
+    }
+
+    /// The shim table of `shims` (the module documentation has the format), the bytes the record
+    /// holds and the program hash covers. `Err` for a shim with no name or more than 255
+    /// parameters, or a table too long for the format.
+    pub fn encode_shim_table(shims: &[ShimSpec<'_>]) -> Result<Vec<u8>, &'static str> {
+        let count = u32::try_from(shims.len()).map_err(|_| "too many shims")?;
+        let mut b = Vec::new();
+        b.extend_from_slice(&count.to_le_bytes());
+        for s in shims {
+            if s.name.is_empty() {
+                return Err("a shim has no name");
+            }
+            let len = u32::try_from(s.name.len()).map_err(|_| "a shim's name is too long")?;
+            let n = u8::try_from(s.params.len()).map_err(|_| "a shim has over 255 parameters")?;
+            b.extend_from_slice(&len.to_le_bytes());
+            b.extend_from_slice(s.name.as_bytes());
+            b.push(s.ret.code());
+            b.push(n);
+            b.extend(s.params.iter().map(|p| p.code()));
+        }
+        check_shim_table(&b)?;
+        Ok(b)
+    }
 
     /// One function of the blob.
     pub struct BlobFn {
@@ -463,10 +812,14 @@ mod build {
         pub fns: &'a [BlobFn],
         pub stack_bound: u64,
         pub largest_frame: u64,
+        /// The build options, [`BuildOptions::encode`](crate::hash::BuildOptions::encode).
+        pub options: &'a [u8; OPTIONS_LEN],
         /// The messages of `panic` and `assert`, by the index the fault's `aux` carries.
         pub literals: &'a [String],
         /// The activation plan (format 3), opaque to this crate.
         pub plan: &'a [u8],
+        /// The shim table ([`encode_shim_table`], format 5).
+        pub shims: &'a [u8],
     }
 
     fn align(v: &mut Vec<u8>, to: usize) {
@@ -494,6 +847,7 @@ mod build {
         }) {
             return Err("an entry names a function the record does not have");
         }
+        check_shim_table(parts.shims)?;
         let mut b = alloc::vec![0u8; HEADER_SIZE];
         let at =
             |v: &Vec<u8>| u32::try_from(v.len()).map_err(|_| "the object record is over 4 GiB");
@@ -504,11 +858,18 @@ mod build {
         let hash_off = at(&b)?;
         b.extend_from_slice(parts.program_hash.as_slice());
         align(&mut b, 8);
+        let options_off = at(&b)?;
+        b.extend_from_slice(parts.options);
+        align(&mut b, 8);
         let entries_off = at(&b)?;
         for e in parts.entries {
             b.extend_from_slice(&e.key.to_le_bytes());
             b.extend_from_slice(&e.role.to_le_bytes());
             b.extend_from_slice(&e.fn_id.to_le_bytes());
+            b.extend_from_slice(&e.budget.base.to_le_bytes());
+            b.extend_from_slice(&e.budget.per_frame.to_le_bytes());
+            b.extend_from_slice(&e.budget.per_event.to_le_bytes());
+            b.extend_from_slice(&e.budget.max.to_le_bytes());
         }
         debug_assert_eq!(
             b.len(),
@@ -556,6 +917,9 @@ mod build {
         let plan_off = at(&b)?;
         b.extend_from_slice(parts.plan);
         align(&mut b, 8);
+        let shims_off = at(&b)?;
+        b.extend_from_slice(parts.shims);
+        align(&mut b, 8);
         let total = b.len() as u64;
         b[..8].copy_from_slice(&MAGIC);
         put32(&mut b, 8, OBJECT_ABI);
@@ -576,6 +940,10 @@ mod build {
         put32(&mut b, 84, len32(parts.literals.len())?);
         put32(&mut b, 88, plan_off);
         put32(&mut b, 92, len32(parts.plan.len())?);
+        put32(&mut b, 96, options_off);
+        put32(&mut b, 100, len32(parts.options.len())?);
+        put32(&mut b, 104, shims_off);
+        put32(&mut b, 108, len32(parts.shims.len())?);
         Ok((b, slots))
     }
 }
@@ -587,6 +955,31 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+    use crate::hash::{BuildOptions, program_hash};
+
+    /// Two shims: `host.gain` `fn(Float) -> Float` and `host.note` `fn(Int, Bool) -> Unit`.
+    fn shim_table() -> Vec<u8> {
+        encode_shim_table(&[
+            ShimSpec {
+                name: "host.gain",
+                params: &[ShimTy::Float],
+                ret: ShimTy::Float,
+            },
+            ShimSpec {
+                name: "host.note",
+                params: &[ShimTy::Int, ShimTy::Bool],
+                ret: ShimTy::Unit,
+            },
+        ])
+        .unwrap()
+    }
+
+    const OPTIONS: [u8; OPTIONS_LEN] = {
+        let mut o = [0u8; OPTIONS_LEN];
+        o[0] = 1;
+        o[1] = 3;
+        o
+    };
 
     fn sample() -> (Vec<u8>, Vec<usize>) {
         let fns = vec![
@@ -614,13 +1007,26 @@ mod tests {
                 key: 0xdead_beef_0000_0001,
                 role: 1,
                 fn_id: 7,
+                budget: BudgetHint {
+                    base: 1000,
+                    per_frame: 11,
+                    per_event: 222,
+                    max: 1 << 32,
+                },
             },
             Entry {
                 key: 0xdead_beef_0000_0001,
                 role: 2,
                 fn_id: 40,
+                budget: BudgetHint {
+                    base: 1 << 32,
+                    per_frame: 0,
+                    per_event: 0,
+                    max: 1 << 32,
+                },
             },
         ];
+        let shims = shim_table();
         build_blob(&BlobParts {
             layout_hash: 0x1122_3344_5566_7788,
             layout: b"layout-bytes",
@@ -629,12 +1035,14 @@ mod tests {
             fns: &fns,
             stack_bound: 1234,
             largest_frame: 64,
+            options: &OPTIONS,
             literals: &[
                 "negative".to_string(),
                 "".to_string(),
                 "Béta ≠ α".to_string(),
             ],
             plan: b"plan-bytes",
+            shims: &shims,
         })
         .unwrap()
     }
@@ -659,6 +1067,42 @@ mod tests {
         assert_eq!(v.literal(3), None);
         assert_eq!(v.entries().count(), 2);
         assert_eq!(v.entry(0xdead_beef_0000_0001, 2).unwrap().fn_id, 40);
+        // The budget hints are the entries' own, and the options are the 48 bytes given.
+        assert_eq!(
+            v.entry(0xdead_beef_0000_0001, 1).unwrap().budget,
+            BudgetHint {
+                base: 1000,
+                per_frame: 11,
+                per_event: 222,
+                max: 1 << 32,
+            }
+        );
+        assert_eq!(
+            v.entry(0xdead_beef_0000_0001, 2)
+                .unwrap()
+                .budget
+                .for_call(u32::MAX, u32::MAX),
+            1 << 32
+        );
+        // The shims read back by number, with their slots and signatures, and the table is the
+        // bytes it was given.
+        assert_eq!(v.shim_table(), &shim_table()[..]);
+        assert_eq!(v.shim_count(), 2);
+        let shims: Vec<ShimRecord<'_>> = v.shims().collect();
+        assert_eq!((shims[0].index, shims[0].name), (0, "host.gain"));
+        assert_eq!((shims[1].index, shims[1].name), (1, "host.note"));
+        assert_eq!(
+            (shims[0].slot(), shims[1].slot()),
+            (crate::slot::HOST, crate::slot::HOST + 1)
+        );
+        assert!(shims[0].is(&[ShimTy::Float], ShimTy::Float));
+        assert!(shims[1].is(&[ShimTy::Int, ShimTy::Bool], ShimTy::Unit));
+        assert!(!shims[1].is(&[ShimTy::Int], ShimTy::Unit));
+        assert_eq!(
+            shims[1].params().collect::<Vec<_>>(),
+            [ShimTy::Int, ShimTy::Bool]
+        );
+        assert_eq!(v.options_bytes(), &OPTIONS);
         assert!(v.entry(0xdead_beef_0000_0001, 3).is_none());
         let a = v.function(2).unwrap();
         assert_eq!((a.name, a.frame), ("alpha", 48));
@@ -715,7 +1159,10 @@ mod tests {
             Err(ObjectError::Malformed(_))
         ));
         // Every field that holds an offset or a count, set to something huge.
-        for at in (32..64).step_by(4).chain([80, 84, 88, 92]) {
+        for at in (32..64)
+            .step_by(4)
+            .chain([80, 84, 88, 92, 96, 100, 104, 108])
+        {
             let mut bad = blob.clone();
             bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(ObjectView::parse(&bad).is_err(), "field at {at}");
@@ -783,7 +1230,13 @@ mod tests {
         }
         for e in v.entries() {
             assert!(v.entry(e.key, e.role).is_some());
+            let _ = e.budget.for_call(u32::MAX, u32::MAX);
         }
+        assert_eq!(v.shims().count(), v.shim_count());
+        for s in v.shims() {
+            let _ = (s.slot(), s.name.len(), s.params().count(), s.ret);
+        }
+        let _ = v.check_shims(&|_| None);
     }
 
     #[test]
@@ -831,6 +1284,96 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_is_base_plus_frames_and_events_and_never_below_base() {
+        let h = BudgetHint {
+            base: 100,
+            per_frame: 3,
+            per_event: 50,
+            max: u64::MAX,
+        };
+        assert_eq!(h.for_call(0, 0), 100);
+        // An event-only part (`frames == 0`) is not given a budget of zero (7.4.4).
+        assert_eq!(h.for_call(0, 1024), 100 + 50 * 1024);
+        assert_eq!(h.for_call(512, 0), 100 + 3 * 512);
+        assert_eq!(h.for_call(512, 2), 100 + 3 * 512 + 100);
+        // Saturating, never negative, never under `base`.
+        let big = BudgetHint {
+            base: u64::MAX,
+            per_frame: u64::MAX,
+            per_event: u64::MAX,
+            max: u64::MAX,
+        };
+        assert_eq!(big.for_call(u32::MAX, u32::MAX), i64::MAX);
+        assert_eq!(BudgetHint::UNLIMITED.for_call(u32::MAX, u32::MAX), i64::MAX);
+        for frames in [0, 1, 4096, u32::MAX] {
+            for events in [0, 1, 1024, u32::MAX] {
+                assert!(h.for_call(frames, events) >= 100);
+            }
+        }
+        // The cap: no call is given more, whatever its counts.
+        let capped = BudgetHint { max: 5000, ..h };
+        assert_eq!(capped.for_call(0, 0), 100);
+        assert_eq!(capped.for_call(512, 0), 100 + 3 * 512);
+        assert_eq!(capped.for_call(0, 1024), 5000);
+        assert_eq!(capped.for_call(u32::MAX, u32::MAX), 5000);
+    }
+
+    #[test]
+    fn the_record_checks_its_program_hash_against_the_pack_it_is_given() {
+        let options = BuildOptions {
+            budget: true,
+            vectorize: true,
+            tsan: false,
+            rt_audit: false,
+            runtime_stack: 0,
+            policy: [0; 32],
+        };
+        let shims = shim_table();
+        let mut hash = program_hash(b"pack", "1.2.3", 77, &options, &shims);
+        let build = |hash: &[u8; 32], opts: &[u8; OPTIONS_LEN]| {
+            build_blob(&BlobParts {
+                layout_hash: 77,
+                layout: b"x",
+                program_hash: hash,
+                entries: &[],
+                fns: &[],
+                stack_bound: 0,
+                largest_frame: 0,
+                options: opts,
+                literals: &[],
+                plan: &[],
+                shims: &shims,
+            })
+            .unwrap()
+            .0
+        };
+        let blob = build(&hash, &options.encode());
+        let v = ObjectView::parse(&blob).unwrap();
+        assert_eq!(v.options(), Some(options));
+        let id = crate::hash::ProgramId {
+            pack: b"pack",
+            version: "1.2.3",
+            layout_hash: 77,
+        };
+        assert_eq!(v.check_program(&id, false), Ok(()));
+        let stale = crate::hash::ProgramId {
+            pack: b"pack2",
+            ..id
+        };
+        assert_eq!(
+            v.check_program(&stale, false),
+            Err(crate::hash::HashMismatch::Differs)
+        );
+        // A recorded hash that is not the pack's.
+        hash[0] ^= 1;
+        let blob = build(&hash, &options.encode());
+        assert_eq!(
+            ObjectView::parse(&blob).unwrap().check_program(&id, false),
+            Err(crate::hash::HashMismatch::Differs)
+        );
+    }
+
+    #[test]
     fn functions_out_of_order_are_refused_by_the_writer() {
         let f = |id| BlobFn {
             fn_id: id,
@@ -846,8 +1389,10 @@ mod tests {
             fns: &[f(5), f(5)],
             stack_bound: 0,
             largest_frame: 0,
+            options: &OPTIONS,
             literals: &[],
             plan: &[],
+            shims: &[0; 4],
         });
         assert!(r.is_err());
         // An entry must name one of the functions.
@@ -855,6 +1400,7 @@ mod tests {
             key: 1,
             role: 1,
             fn_id,
+            budget: BudgetHint::default(),
         };
         let fns = [f(5), f(9)];
         let build = |entries: &[Entry]| {
@@ -866,8 +1412,10 @@ mod tests {
                 fns: &fns,
                 stack_bound: 0,
                 largest_frame: 0,
+                options: &OPTIONS,
                 literals: &[],
                 plan: &[],
+                shims: &[0; 4],
             })
         };
         assert!(build(&[entry(9), entry(5)]).is_ok());
@@ -912,5 +1460,213 @@ mod tests {
         bad[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
         // SAFETY: the header is readable; `from_ptr` must refuse the length before it reads on.
         assert!(unsafe { ObjectView::from_ptr(bad.as_ptr()) }.is_err());
+    }
+
+    #[test]
+    fn a_shim_table_that_is_not_one_is_refused_by_the_reader_and_the_writer() {
+        let good = shim_table();
+        assert_eq!(check_shim_table(&good), Ok(2));
+        assert_eq!(check_shim_table(&[0; 4]), Ok(0));
+        // Every prefix is cut short; a byte after the last shim is one too many.
+        for n in 0..good.len() {
+            assert!(check_shim_table(&good[..n]).is_err(), "prefix of {n}");
+        }
+        let mut long = good.clone();
+        long.push(0);
+        assert!(check_shim_table(&long).is_err());
+        // A kind that is not one, a name that is not UTF-8, a shim with no name.
+        let name = 8;
+        let ret = name + "host.gain".len();
+        for (at, with, why) in [
+            (ret, 9, "a shim's result kind is not one"),
+            (ret + 2, 4, "a shim's parameter kind is not one"),
+            (name, 0xff, "a shim's name is not UTF-8"),
+        ] {
+            let mut bad = good.clone();
+            bad[at] = with;
+            assert_eq!(check_shim_table(&bad), Err(why));
+        }
+        assert_eq!(
+            check_shim_table(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            Err("a shim has no name")
+        );
+        assert!(
+            encode_shim_table(&[ShimSpec {
+                name: "",
+                params: &[],
+                ret: ShimTy::Unit
+            }])
+            .is_err()
+        );
+        // The writer refuses a record with such a table, and the reader one that holds it.
+        let (blob, _) = sample();
+        let off = u32::from_le_bytes(blob[104..108].try_into().unwrap()) as usize;
+        let mut bad = blob.clone();
+        bad[off + ret] = 9;
+        assert_eq!(
+            ObjectView::parse(&bad).unwrap_err(),
+            ObjectError::Malformed("a shim's result kind is not one")
+        );
+        let fns = [BlobFn {
+            fn_id: 1,
+            name: "f".to_string(),
+            lines: vec![],
+            frame: 0,
+        }];
+        let parts = |shims: &[u8]| {
+            build_blob(&BlobParts {
+                layout_hash: 0,
+                layout: &[],
+                program_hash: &[0; PROGRAM_HASH_LEN],
+                entries: &[],
+                fns: &fns,
+                stack_bound: 0,
+                largest_frame: 0,
+                options: &OPTIONS,
+                literals: &[],
+                plan: &[],
+                shims,
+            })
+            .map(|_| ())
+        };
+        assert_eq!(parts(&[1, 0, 0]), Err("the shim table is cut short"));
+        assert_eq!(parts(&good), Ok(()));
+    }
+
+    #[test]
+    fn the_host_shims_are_checked_against_the_table_by_name_and_signature() {
+        extern "C" fn any() {}
+        let (blob, _) = sample();
+        let v = ObjectView::parse(&blob).unwrap();
+        let shim = |params: &'static [ShimTy], ret| RtShim {
+            ptr: any as *const (),
+            params,
+            ret,
+        };
+        let right = |name: &str| match name {
+            "host.gain" => Some(shim(&[ShimTy::Float], ShimTy::Float)),
+            "host.note" => Some(shim(&[ShimTy::Int, ShimTy::Bool], ShimTy::Unit)),
+            _ => None,
+        };
+        assert_eq!(v.check_shims(&right), Ok(()));
+        // A host with none of them: the first is missing.
+        let e = v.check_shims(&|_| None).unwrap_err();
+        assert!(matches!(e, ShimMismatch::Missing(s) if s.name == "host.gain"));
+        assert_eq!(
+            e.to_string(),
+            "the object calls the host function `host.gain` (shim 0, slot 256) and the host has \
+             no shim for it"
+        );
+        // Another signature: the interface the program was built against was another.
+        let wrong = |name: &str| match name {
+            "host.note" => Some(shim(&[ShimTy::Int], ShimTy::Unit)),
+            other => right(other),
+        };
+        let e = v.check_shims(&wrong).unwrap_err();
+        assert!(matches!(e, ShimMismatch::Signature { wanted, .. } if wanted.index == 1));
+        assert_eq!(
+            e.to_string(),
+            "the object calls the host function `host.note` as `fn(Int, Bool) -> Unit` (shim 1, \
+             slot 257), and the host's shim is `fn(Int) -> Unit`: the program was built against \
+             another interface"
+        );
+        let other_ret = |name: &str| match name {
+            "host.gain" => Some(shim(&[ShimTy::Float], ShimTy::Int)),
+            other => right(other),
+        };
+        assert!(matches!(
+            v.check_shims(&other_ret),
+            Err(ShimMismatch::Signature { .. })
+        ));
+        // A null function pointer.
+        let null = |name: &str| {
+            right(name).map(|s| RtShim {
+                ptr: core::ptr::null(),
+                ..s
+            })
+        };
+        assert!(matches!(v.check_shims(&null), Err(ShimMismatch::Null(_))));
+        // The table the builder makes from the record holds each shim at its slot.
+        let mut b = crate::rt::RtTableBuilder::new();
+        b.with_object_shims(&v, &right).unwrap();
+        let table = b.finish();
+        assert_eq!(table.get(crate::slot::HOST), any as *const ());
+        assert_eq!(table.get(crate::slot::HOST + 1), any as *const ());
+        assert!(
+            crate::rt::RtTableBuilder::new()
+                .with_object_shims(&v, &wrong)
+                .is_err()
+        );
+        assert!(
+            crate::rt::RtTableBuilder::new()
+                .with_object_shims(&v, &|_| None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_budget_over_its_cap_or_with_no_cap_is_refused() {
+        let fns = [BlobFn {
+            fn_id: 1,
+            name: "f".to_string(),
+            lines: vec![],
+            frame: 0,
+        }];
+        let blob = |budget: BudgetHint, budget_on: bool| {
+            let mut options = OPTIONS;
+            options[1] = u8::from(budget_on);
+            build_blob(&BlobParts {
+                layout_hash: 0,
+                layout: &[],
+                program_hash: &[0; PROGRAM_HASH_LEN],
+                entries: &[Entry {
+                    key: 0,
+                    role: 1,
+                    fn_id: 1,
+                    budget,
+                }],
+                fns: &fns,
+                stack_bound: 0,
+                largest_frame: 0,
+                options: &options,
+                literals: &[],
+                plan: &[],
+                shims: &[0; 4],
+            })
+            .unwrap()
+            .0
+        };
+        let capped = BudgetHint {
+            base: 10,
+            per_frame: 2,
+            per_event: 3,
+            max: 100,
+        };
+        assert!(ObjectView::parse(&blob(capped, true)).is_ok());
+        for over in [
+            BudgetHint {
+                base: 101,
+                ..capped
+            },
+            BudgetHint {
+                per_frame: 101,
+                ..capped
+            },
+            BudgetHint {
+                per_event: 101,
+                ..capped
+            },
+        ] {
+            assert_eq!(
+                ObjectView::parse(&blob(over, true)).unwrap_err(),
+                ObjectError::Malformed("an entry's budget is over its cap")
+            );
+        }
+        // No limit is what an object without the budget records, and only such an object.
+        assert!(ObjectView::parse(&blob(BudgetHint::UNLIMITED, false)).is_ok());
+        assert_eq!(
+            ObjectView::parse(&blob(BudgetHint::UNLIMITED, true)).unwrap_err(),
+            ObjectError::Malformed("an entry of an object built with the budget has no cap")
+        );
     }
 }

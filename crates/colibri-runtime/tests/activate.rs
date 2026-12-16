@@ -31,6 +31,9 @@ fn grab_make() { grab(make()) }
 fn grab_make_bad() { grab(make_bad()) }
 fn drops_seen() -> int { return drops }
 fn answer() -> int { return 42 }
+fn tick(a: Atomic[int], p: ParamValues) -> int { return 1 }
+fn grab_atomic() { grab(Atomic[int](1)) }
+fn grab_params() { grab(ParamValues(2)) }
 const RATE = 0.5
 const TABLE = [1.0, 2.0]
 fn seven() -> int { return 7 }
@@ -150,11 +153,36 @@ mod activation {
         assert!(err.to_string().contains("entry"), "{err}");
     }
 
+    /// The pack bytes the records of this file were built from, and what a runner computes from
+    /// them (no compiler is needed for that).
+    const PACK: &[u8] = b"the pack of the runtime tests";
+
+    fn id() -> colibri::ProgramId<'static> {
+        colibri::program_id(PACK).expect("a 64-bit target")
+    }
+
+    fn options() -> colibri_rt_abi::hash::BuildOptions {
+        colibri_rt_abi::hash::BuildOptions {
+            budget: true,
+            vectorize: true,
+            tsan: false,
+            rt_audit: false,
+            runtime_stack: 65536,
+            policy: [0; 32],
+        }
+    }
+
     /// The record of a build for the loaded program: the running layout, the activation plan
     /// (`consts` are module values by name), no code. What `colibri build --clap` links into a
     /// plugin, minus the functions.
     fn record(vm: &colibri::Vm, consts: &[&str]) -> Vec<u8> {
+        record_with_shims(vm, consts, &[0; 4])
+    }
+
+    /// [`record`] whose code calls the host functions of the shim table `shims`.
+    fn record_with_shims(vm: &colibri::Vm, consts: &[&str], shims: &[u8]) -> Vec<u8> {
         use colibri_vm::activate::{Plan, contract_layout};
+        let options = options().encode();
         let program = vm.program().expect("a program is loaded");
         let ids: Vec<_> = consts
             .iter()
@@ -167,13 +195,15 @@ mod activation {
         colibri_rt_abi::object::build_blob(&colibri_rt_abi::object::BlobParts {
             layout_hash: layout.hash(),
             layout: &layout.to_bytes(),
-            program_hash: &[0; colibri_rt_abi::object::PROGRAM_HASH_LEN],
+            program_hash: &id().hash(&options, shims),
             entries: &[],
             fns: &[],
             stack_bound: 0,
             largest_frame: 0,
+            options: &options,
             literals: &[],
             plan: &Plan::from_program(program, &ids).encode(),
+            shims,
         })
         .expect("a record")
         .0
@@ -186,7 +216,9 @@ mod activation {
         let (mut vm, slot) = vm();
         let object = record(&vm, &["RATE", "TABLE"]);
         let root = grabbed(&mut vm, &slot, "grab_make");
-        let act = vm.activate_object(root, &object).expect("the record fits");
+        let act = vm
+            .activate_object(root, &object, &id())
+            .expect("the record fits");
         assert!(act.root_addr().is_some());
         let entries = act.const_entries();
         assert_eq!(entries.len(), 2);
@@ -221,7 +253,9 @@ mod activation {
         let (mut a, slot_a) = vm();
         let object = record(&a, &names);
         let root = grabbed(&mut a, &slot_a, "grab_make");
-        let by_record = a.activate_object(root, &object).expect("the record fits");
+        let by_record = a
+            .activate_object(root, &object, &id())
+            .expect("the record fits");
         let (mut b, slot_b) = vm();
         let consts = ids(&b, &names);
         let root = grabbed(&mut b, &slot_b, "grab_make");
@@ -290,7 +324,7 @@ mod activation {
         object[12..16].copy_from_slice(&1u32.to_le_bytes());
         let root = grabbed(&mut vm, &slot, "grab_make");
         let err = vm
-            .activate_object(root, &object)
+            .activate_object(root, &object, &id())
             .err()
             .expect("an IoBlock of another abi");
         assert_eq!(err.path, "object");
@@ -301,7 +335,7 @@ mod activation {
         assert_eq!(drops(&mut vm), 1);
         let root = grabbed(&mut vm, &slot, "grab_make");
         let err = vm
-            .activate_object(root, b"not a record")
+            .activate_object(root, b"not a record", &id())
             .err()
             .expect("not a record");
         assert!(
@@ -309,6 +343,126 @@ mod activation {
             "{err}"
         );
         assert_eq!(drops(&mut vm), 2);
+    }
+
+    #[test]
+    fn a_record_made_from_another_program_never_runs() {
+        // No compiler here either: the runner knows the pack it loaded and the record it links.
+        let (mut vm, slot) = vm();
+        let object = record(&vm, &[]);
+        // The pack it loaded is not the one the object was made from (a stale object).
+        let stale = colibri::program_id(b"the pack, edited since").unwrap();
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let err = vm
+            .activate_object(root, &object, &stale)
+            .err()
+            .expect("a stale object");
+        assert_eq!(err.path, "object");
+        assert_eq!(
+            err.reason,
+            colibri::ActivateReason::Program(colibri::HashMismatch::Differs)
+        );
+        assert!(err.to_string().contains("stale object"), "{err}");
+        assert_eq!(drops(&mut vm), 1, "the graph was released");
+        // The right pack runs.
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let act = vm.activate_object(root, &object, &id()).expect("its own");
+        vm.deactivate(act);
+    }
+
+    /// A host that is not `colibri` gives its shims by name; the record says which the code calls
+    /// and with what signature, and a host without them, or with another signature, never runs
+    /// the code.
+    #[test]
+    fn a_record_whose_code_calls_a_host_function_needs_the_hosts_shim() {
+        use colibri::{RtShim, ShimTy};
+        extern "C" fn gain() {}
+        let shims =
+            colibri_rt_abi::object::encode_shim_table(&[colibri_rt_abi::object::ShimSpec {
+                name: "host.gain",
+                params: &[ShimTy::Float],
+                ret: ShimTy::Float,
+            }])
+            .unwrap();
+        let (mut vm, slot) = vm();
+        let object = record_with_shims(&vm, &[], &shims);
+        // `activate_object` is a host with no shims.
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let err = vm
+            .activate_object(root, &object, &id())
+            .err()
+            .expect("no shim for host.gain");
+        assert_eq!(err.path, "object");
+        assert!(
+            matches!(&err.reason, colibri::ActivateReason::Shim(m) if m.contains("`host.gain`")),
+            "{err}"
+        );
+        assert_eq!(drops(&mut vm), 1, "the graph was released");
+        let shim = |ret| RtShim {
+            ptr: gain as *const (),
+            params: &[ShimTy::Float],
+            ret,
+        };
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let err = vm
+            .activate_object_with_shims(root, &object, &id(), &|_| Some(shim(ShimTy::Int)))
+            .err()
+            .expect("another signature");
+        assert!(
+            matches!(&err.reason, colibri::ActivateReason::Shim(m) if m.contains("another interface")),
+            "{err}"
+        );
+        assert_eq!(drops(&mut vm), 2);
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let act = vm
+            .activate_object_with_shims(root, &object, &id(), &|name| {
+                (name == "host.gain").then(|| shim(ShimTy::Float))
+            })
+            .expect("the host the code was built for");
+        vm.deactivate(act);
+    }
+
+    #[test]
+    fn the_handle_check_of_an_argument_needs_the_record_and_not_the_program() {
+        use colibri_vm::activate::Plan;
+        let (mut vm, slot) = vm();
+        let program = vm.program().expect("loaded");
+        let tick = program.fn_by_name("tick").expect("tick");
+        let plan = Plan::from_program(program, &[]).with_entries(program, &[tick]);
+        // Out of the record, as a runner has it.
+        let layout = colibri_vm::activate::contract_layout().unwrap();
+        let options = options().encode();
+        let object = colibri_rt_abi::object::build_blob(&colibri_rt_abi::object::BlobParts {
+            layout_hash: layout.hash(),
+            layout: &layout.to_bytes(),
+            program_hash: &id().hash(&options, &[0; 4]),
+            entries: &[],
+            fns: &[],
+            stack_bound: 0,
+            largest_frame: 0,
+            options: &options,
+            literals: &[],
+            plan: &plan.encode(),
+            shims: &[0; 4],
+        })
+        .unwrap()
+        .0;
+        let plan = colibri::plan_of(&object).expect("the plan of the record");
+        let atomic = grabbed(&mut vm, &slot, "grab_atomic");
+        let params = grabbed(&mut vm, &slot, "grab_params");
+        colibri::check_handle_param(&plan, tick.0, 0, &atomic).expect("an Atomic[int]");
+        colibri::check_handle_param(&plan, tick.0, 1, &params).expect("a ParamValues");
+        let err = colibri::check_handle_param(&plan, tick.0, 1, &atomic).expect_err("not params");
+        assert!(
+            matches!(err.reason, colibri::ActivateReason::WrongHandleKind { .. }),
+            "{err}"
+        );
+        let err = colibri::check_handle_param(&plan, tick.0, 5, &atomic).expect_err("no such");
+        assert!(
+            matches!(err.reason, colibri::ActivateReason::Object(_)),
+            "{err}"
+        );
+        assert!(colibri::plan_of(b"nope").is_err());
     }
 
     #[test]

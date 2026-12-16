@@ -30,7 +30,8 @@ use super::gate::{GateError, Policy, Violation, check_object, check_object_with}
 use super::tests::{Harness, line_in};
 use super::{EntrySpec, Error, Exports, ObjectSpec, Options, Target, contract_layout, emit_object};
 
-pub(super) const HASH: [u8; 32] = [0xA5; 32];
+/// The pack the objects of the tests claim to be made from (the hash is computed from it).
+pub(super) const PACK: &[u8] = b"the pack of the object tests";
 
 /// Emits `roots` as an object for every target and requires that the gate passes (it is part of
 /// `emit_object`), with the options the program was compiled with. Gives the number of objects.
@@ -50,12 +51,12 @@ pub(super) fn gate_every_target(
         })
         .collect();
     for target in Target::ALL {
-        let mut spec = ObjectSpec::new(target, &HASH, &entries);
+        let mut spec = ObjectSpec::new(target, PACK, &entries);
         // The frames of another target are not the in-process module's: a test that sets the limit
         // to the module's own bound (`a_bound_over_the_limit...`) is about that bound.
         spec.options = Options {
             stack_limit: u64::MAX,
-            ..*options
+            ..options.clone()
         };
         if let Err(e) = emit_object(program, &spec, &|s| line_in(sources, s)) {
             panic!("the object for {}: {e}", target.triple());
@@ -70,6 +71,31 @@ pub(super) fn emit(
     roots: &[&str],
     exports: Exports,
 ) -> super::Emitted {
+    emit_with_pack(h, target, roots, exports, PACK)
+}
+
+/// [`emit`] with the program hash of `PACK`, the default options and this build's version: what
+/// a runner that loaded `PACK` accepts.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn emit_for_pack(
+    h: &Harness,
+    target: Target,
+    roots: &[&str],
+    exports: Exports,
+) -> super::Emitted {
+    emit(h, target, roots, exports)
+}
+
+fn emit_with_pack(
+    h: &Harness,
+    target: Target,
+    roots: &[&str],
+    exports: Exports,
+    pack: &[u8],
+) -> super::Emitted {
     let entries: Vec<EntrySpec> = roots
         .iter()
         .enumerate()
@@ -79,7 +105,7 @@ pub(super) fn emit(
             root: h.fn_id(n),
         })
         .collect();
-    let mut spec = ObjectSpec::new(target, &HASH, &entries);
+    let mut spec = ObjectSpec::new(target, pack, &entries);
     spec.exports = exports;
     emit_object(&h.program, &spec, &|s| line_in(&h.sources, s))
         .unwrap_or_else(|e| panic!("{}: {e}", target.triple()))
@@ -267,7 +293,16 @@ fn the_record_in_the_object_says_what_the_compiler_made() {
         let layout = contract_layout().unwrap();
         assert_eq!(v.layout_hash(), layout.hash());
         assert_eq!(v.layout_bytes(), layout.to_bytes());
-        assert_eq!(v.program_hash(), &HASH);
+        // The hash is the one of the pack, this version, the options and the shim table (none
+        // here), as a runner computes it.
+        assert_eq!(v.program_hash(), &e.program_hash);
+        assert_eq!(v.shim_count(), 0);
+        assert_eq!(
+            e.program_hash,
+            Options::default()
+                .program_hash(PACK, crate::activate::VERSION, v.shim_table())
+                .unwrap()
+        );
         assert_eq!(v.io_abi(), colibri_rt_abi::IOBLOCK_ABI);
         assert_eq!(v.stack_bound(), e.compiled.stack.bound);
         assert_eq!(v.largest_frame(), e.compiled.stack.largest_frame);
@@ -651,22 +686,25 @@ fn an_object_is_the_same_bytes_every_time_and_the_program_hash_is_in_them() {
             role: 1,
             root: h.fn_id("process"),
         }];
-        let other = [0x5A; 32];
-        let mut s1 = ObjectSpec::new(target, &HASH, &entries);
+        let mut s1 = ObjectSpec::new(target, PACK, &entries);
         s1.extra_roots = &[];
         let c = emit_object(&h.program, &s1, &|s| line_in(&h.sources, s)).unwrap();
-        let s2 = ObjectSpec::new(target, &other, &entries);
+        let s2 = ObjectSpec::new(target, b"another pack", &entries);
         let d = emit_object(&h.program, &s2, &|s| line_in(&h.sources, s)).unwrap();
+        assert_ne!(c.program_hash, d.program_hash);
         assert_eq!(c.bytes.len(), d.bytes.len());
         assert_ne!(c.bytes, d.bytes);
-        assert!(d.bytes.windows(32).any(|w| w == other) && !d.bytes.windows(32).any(|w| w == HASH));
+        assert!(
+            d.bytes.windows(32).any(|w| w == d.program_hash)
+                && !d.bytes.windows(32).any(|w| w == c.program_hash)
+        );
     }
 }
 
 #[test]
 fn an_object_needs_a_root_and_a_target_is_one_of_ours() {
     let h = structure_harness();
-    let spec = ObjectSpec::new(Target::X86_64LinuxGnu, &HASH, &[]);
+    let spec = ObjectSpec::new(Target::X86_64LinuxGnu, PACK, &[]);
     let err = emit_object(&h.program, &spec, &|_| 0).unwrap_err();
     assert!(matches!(err, Error::Backend(m) if m.contains("at least one entry")));
     assert_eq!(
@@ -1701,7 +1739,7 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         // SAFETY: `p` is the address of the record of the library `lib`, which stays loaded
         // until the end of the test.
         let view = unsafe { ObjectView::from_ptr(p) }.expect("the record parses");
-        assert_eq!(view.program_hash(), &HASH);
+        assert_eq!(view.program_hash(), &e.program_hash);
 
         // The layout: the hash symbol, the numbers, and the runtime's own.
         let lh = lib.sym(SYM_LAYOUT_HASH).expect("colibri_layout_hash");
@@ -1972,7 +2010,7 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         use super::super::tests_const::{ROOTS, harness};
         use crate::activate::{ActivateOptions, activate_record};
         let mut h = harness();
-        let e = emit(&h, HOST, &ROOTS, Exports::Dynamic);
+        let e = emit_for_pack(&h, HOST, &ROOTS, Exports::Dynamic);
         let dir = Dir::new();
         let Some(so) = link(&e.bytes, &dir) else {
             return;
@@ -1997,6 +2035,7 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
             &mut h.machine,
             &mut h.fiber,
             blob,
+            &crate::activate::program_id(PACK).expect("a 64-bit target"),
             root,
             ActivateOptions::default(),
         )
@@ -2223,4 +2262,146 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
             "the unwinder went on past the library into the test: {frames:?}"
         );
     }
+}
+
+/// The record's shim table (format 5) is the compiler's shims, by number, with the signatures the
+/// code calls: a host that is not `colibri` fills its table from it by name and gets the table
+/// the compiler meant (the slots of `build_table`), `activate` checks the host's shims against
+/// it, and the program hash covers it.
+#[test]
+fn the_record_names_the_host_shims_and_the_hash_covers_them() {
+    use super::tests::{SHIM_SRC, shims};
+    use colibri_rt_abi::RtShim;
+    use colibri_rt_abi::rt::RtTableBuilder;
+    let setup = shims::setup();
+    let roots = ["f_scale", "f_bools", "f_halve", "f_top", "f_boom_up"];
+    let h = Harness::build(&setup, SHIM_SRC, &roots).unwrap_or_else(|e| panic!("{e}"));
+    let entries: Vec<EntrySpec> = roots
+        .iter()
+        .enumerate()
+        .map(|(i, n)| EntrySpec {
+            key: 0,
+            role: 1 + i as u32,
+            root: h.fn_id(n),
+        })
+        .collect();
+    let shim_of = |name: &str| -> Option<RtShim> {
+        let short = name.strip_prefix("host.")?;
+        setup
+            .shims
+            .iter()
+            .find(|(n, _)| *n == short)
+            .map(|(_, s)| *s)
+    };
+    for target in Target::ALL {
+        let e = emit_object(&h.program, &ObjectSpec::new(target, PACK, &entries), &|s| {
+            line_in(&h.sources, s)
+        })
+        .unwrap();
+        let blob = blob_of(&object::File::parse(&*e.bytes).unwrap());
+        let v = ObjectView::parse(&blob).unwrap();
+        let named: Vec<(
+            u32,
+            String,
+            Vec<colibri_rt_abi::ShimTy>,
+            colibri_rt_abi::ShimTy,
+        )> = v
+            .shims()
+            .map(|s| (s.slot(), s.name.to_string(), s.params().collect(), s.ret))
+            .collect();
+        let compiled: Vec<_> = e
+            .compiled
+            .shims
+            .iter()
+            .map(|s| (s.slot, s.name.clone(), s.params.clone(), s.ret))
+            .collect();
+        assert_eq!(named, compiled);
+        assert_eq!(v.shim_count(), 7, "{named:?}");
+        // The table from the record holds what the compiler's own table holds, slot for slot.
+        let mut b = RtTableBuilder::new();
+        b.with_math().with_buffers();
+        b.with_object_shims(&v, &shim_of).unwrap();
+        let from_record = b.finish();
+        let own = super::build_table(&e.compiled, &shim_of).unwrap();
+        assert_eq!(from_record.len(), own.len());
+        for slot in 0..own.len() as u32 {
+            assert_eq!(from_record.get(slot), own.get(slot), "slot {slot}");
+        }
+        assert_eq!(v.check_shims(&shim_of), Ok(()));
+        // The hash is of the pack, the version, the options and this shim table.
+        assert_eq!(v.program_hash(), &e.program_hash);
+        let id = crate::activate::program_id(PACK).unwrap();
+        assert_eq!(v.check_program(&id, false), Ok(()));
+        assert_ne!(
+            e.program_hash,
+            Options::default()
+                .program_hash(PACK, crate::activate::VERSION, &[0; 4])
+                .unwrap(),
+            "the shims are in the hash"
+        );
+    }
+}
+
+/// One program text, two host interfaces that both check it: the host function's result is
+/// dropped, so `-> int` and `-> bool` both do. The pack (the program's sources) is the same; the
+/// shim tables differ, and so do the hashes (two builds against two interfaces are two programs).
+/// A runner recomputes the hash from the record's own table, so what refuses a host of the other
+/// interface is the shim check, which the hash makes sure is made against the build's table.
+#[test]
+fn the_same_program_against_another_interface_has_another_hash() {
+    use super::tests::Setup;
+    use colibri_rt_abi::{IoBlock, RtShim, ShimTy};
+    extern "C" fn tick(_io: *mut IoBlock) -> i64 {
+        1
+    }
+    let src = "@realtime\nfn g() -> int {\n    tick()\n    return 1\n}\n";
+    let emitted = |ret: &str, ty: ShimTy| {
+        let setup = Setup {
+            host: Some(super::harness::host_env(&format!(
+                "@realtime fn tick() -> {ret}\n"
+            ))),
+            shims: vec![(
+                "tick",
+                RtShim {
+                    ptr: tick as *const (),
+                    params: &[],
+                    ret: ty,
+                },
+            )],
+            ..Setup::default()
+        };
+        let h = Harness::build(&setup, src, &["g"]).unwrap_or_else(|e| panic!("{e}"));
+        let entries = [EntrySpec {
+            key: 0,
+            role: 1,
+            root: h.fn_id("g"),
+        }];
+        emit_object(
+            &h.program,
+            &ObjectSpec::new(Target::X86_64LinuxGnu, PACK, &entries),
+            &|s| line_in(&h.sources, s),
+        )
+        .unwrap()
+    };
+    let (int, boolean) = (emitted("int", ShimTy::Int), emitted("bool", ShimTy::Bool));
+    assert_eq!(int.compiled.shims[0].ret, ShimTy::Int);
+    assert_eq!(boolean.compiled.shims[0].ret, ShimTy::Bool);
+    assert_ne!(int.program_hash, boolean.program_hash);
+    let blob = blob_of(&object::File::parse(&*int.bytes).unwrap());
+    let v = ObjectView::parse(&blob).unwrap();
+    // A runner of the same pack recomputes the int object's own hash from its record...
+    let id = crate::activate::program_id(PACK).unwrap();
+    assert_eq!(v.check_program(&id, false), Ok(()));
+    // ...and a host whose shim is the other interface's is refused by the shim check.
+    let other = |_: &str| {
+        Some(RtShim {
+            ptr: tick as *const (),
+            params: &[],
+            ret: ShimTy::Bool,
+        })
+    };
+    assert!(matches!(
+        v.check_shims(&other),
+        Err(colibri_rt_abi::object::ShimMismatch::Signature { .. })
+    ));
 }
