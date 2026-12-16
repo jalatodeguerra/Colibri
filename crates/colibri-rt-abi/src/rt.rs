@@ -1028,7 +1028,7 @@ mod tests {
             assert!(t.get(n).is_null(), "{n}");
         }
         assert_eq!(t.get(slot::HOST + 1), s.ptr);
-        // `with_tsan` fills the twelve hook slots and nothing else.
+        // `with_tsan` fills the fourteen hook slots and nothing else.
         unsafe extern "C" fn enter(_: *const u8) {}
         unsafe extern "C" fn leave() {}
         unsafe extern "C" fn acc(_: *const u8) {}
@@ -1038,6 +1038,8 @@ mod tests {
             func_exit: leave,
             read: [acc; 5],
             write: [acc; 5],
+            acquire: acc,
+            release: acc,
         });
         let hooked = b.finish();
         for n in slot::TSAN..slot::TSAN_END {

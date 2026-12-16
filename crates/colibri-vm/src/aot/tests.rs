@@ -2518,12 +2518,23 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
             "sync_handles_in_a_field",
             "row_sync_handles_in_a_field_and_a_list_are_the_interpreters",
         ),
+        // Row 10: `Ring[T]`, in `tests_ring.rs` (the rings are handles that the harness's
+        // `Prog` cannot make, so the differential tests there make their own).
+        (
+            "ring_scalars_push_pop",
+            "scalar_pushes_and_pops_agree_and_are_in_order",
+        ),
+        (
+            "ring_class_push_pop",
+            "a_class_goes_in_by_its_fields_and_comes_out_into_an_existing_object",
+        ),
     ];
     let files = [
         include_str!("tests.rs"),
         include_str!("tests_buf.rs"),
         include_str!("tests_num.rs"),
         include_str!("tests_sync.rs"),
+        include_str!("tests_ring.rs"),
         include_str!("tests_diff.rs"),
     ];
     for (row, test) in covered {

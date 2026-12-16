@@ -702,10 +702,14 @@ const WAITING: [(&str, &str, &str, &str); 8] = [
 
 /// The rows that run through `colibri-std`'s program, because their functions are `math` module
 /// functions that the compiler lowers by name, which only the runtime's program has: their
-/// differential tests are in `crates/colibri-std/tests/math_compiled.rs`.
-const ELSEWHERE: [&str; 2] = [
+/// differential tests are in `crates/colibri-std/tests/math_compiled.rs`; and the `Ring` rows,
+/// whose handles the `Prog` below cannot make: their differential tests are in `tests_ring.rs`
+/// (`tests::every_m1_row_is_covered_or_waits_for_a_named_row` names the test of each).
+const ELSEWHERE: [&str; 4] = [
     "math_module_functions",
     "math_module_functions_that_check_their_arguments",
+    "ring_scalars_push_pop",
+    "ring_class_push_pop",
 ];
 
 /// Every row of the table that the design lets compiled code run (`since` is not `never`) is run

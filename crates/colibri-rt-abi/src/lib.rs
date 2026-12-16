@@ -426,7 +426,7 @@ pub mod slot {
     pub const BUFFER_END: u32 = BUFFER + 5;
     pub const SYNC: u32 = 128;
     /// The first slot of the TSan hooks (row 14; design 7.6): the range `192..224` is reserved,
-    /// the twelve slots below are used. Compiled code reaches them only when the object was made in
+    /// the fourteen slots below are used. Compiled code reaches them only when the object was made in
     /// hook mode (`Options::tsan`); a production table has them all null and a production object
     /// has no call through them.
     pub const TSAN: u32 = 192;
@@ -689,7 +689,8 @@ mod tests {
             ],
             [64, 65, 66, 67, 68, 69]
         );
-        // The TSan range: twelve hooks from 192, in the order of the sanitizer's own names.
+        // The TSan range: fourteen hooks from 192, in the order of the sanitizer's own names (the last
+        // two are the acquire and release annotations of the ring's indices).
         assert_eq!(
             [
                 slot::TSAN_FUNC_ENTRY,
@@ -704,10 +705,10 @@ mod tests {
                 slot::TSAN_RELEASE,
                 slot::TSAN_END
             ],
-            [192, 193, 194, 197, 198, 199, 202, 203, 204]
+            [192, 193, 194, 197, 198, 199, 202, 203, 204, 205, 206]
         );
         const { assert!(slot::TSAN_END <= 224) };
-        assert_eq!(IOBLOCK_ABI, 5);
+        assert_eq!(IOBLOCK_ABI, 6);
         assert_eq!(slot::name(slot::POW), Some("pow"));
         assert_eq!(slot::name(slot::HOST), None);
     }

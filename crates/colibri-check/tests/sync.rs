@@ -2,7 +2,7 @@
 //! constructors, the methods each type has, and what they are not.
 
 use colibri_check::hir::*;
-use colibri_check::types::{ATOMIC_TYPE, FIRST_USER_TYPE, PARAM_VALUES_TYPE};
+use colibri_check::types::{ATOMIC_TYPE, FIRST_USER_TYPE, PARAM_VALUES_TYPE, RING_TYPE};
 use colibri_syntax::{FileId, parse_file};
 
 struct Found {
@@ -82,12 +82,15 @@ fn the_prelude_classes_have_their_own_ids_after_the_slices() {
     assert_eq!(p.types[ATOMIC_TYPE.0 as usize].params.len(), 1);
     assert_eq!(p.types[PARAM_VALUES_TYPE.0 as usize].name, "ParamValues");
     assert_eq!(p.types[PARAM_VALUES_TYPE.0 as usize].params.len(), 0);
-    assert_eq!(PARAM_VALUES_TYPE.0 + 1, FIRST_USER_TYPE);
+    assert_eq!(p.types[RING_TYPE.0 as usize].name, "Ring");
+    assert_eq!(p.types[RING_TYPE.0 as usize].params.len(), 1);
+    assert_eq!(PARAM_VALUES_TYPE.0 + 1, RING_TYPE.0);
+    assert_eq!(RING_TYPE.0 + 1, FIRST_USER_TYPE);
 }
 
 #[test]
 fn the_names_are_reserved() {
-    for name in ["Atomic", "ParamValues"] {
+    for name in ["Atomic", "ParamValues", "Ring"] {
         let (message, _) = error(&format!("struct {name} {{ x: int }}\nfn main() {{}}\n"));
         assert_eq!(
             message,

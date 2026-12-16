@@ -117,7 +117,7 @@ fn the_shape_word_of_the_checker_decodes() {
     // Garbage is refused: a scalar of two words, a field code of 0, a count past the limit.
     assert!(RingShape::decode(2, 0b1010).is_none());
     assert!(RingShape::decode(2 | 256, 0b10).is_none());
-    assert!(RingShape::decode(31 | 256, 0x2aaa_aaaa_aaaa_aaa).is_none());
+    assert!(RingShape::decode(31 | 256, 0x02aa_aaaa_aaaa_aaaa).is_none());
     assert!(RingShape::decode(-1, 0).is_none());
 }
 
@@ -329,7 +329,7 @@ fn the_payload_offsets_are_aligned_and_the_indices_do_not_share_a_line() {
         assert_eq!(off % 8, 0);
     }
     assert!(RingBuf::HEAD.abs_diff(RingBuf::TAIL) >= 64);
-    assert!(RingBuf::SIZE >= RingBuf::HEAD + 8);
+    const { assert!(RingBuf::SIZE >= RingBuf::HEAD + 8) };
 }
 
 #[test]
