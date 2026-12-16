@@ -263,6 +263,46 @@ fn main() -> Result<(), colibri::Error> {
 }
 ```
 
+## Hand a buffer to a plug-in
+
+A `BufferSlot[T]` (see [builtins](builtins.md#bufferslott)) swaps a whole buffer between the
+main thread and an audio thread without a lock, and the audio side never allocates or frees.
+`colibri::BufferSlot<T>` is the host's handle of one, for `T` equal to `f32`, `f64`, `i32`, `i64`
+or `u8`; pass it to a script for a `BufferSlot[T]` parameter and the script's slot is the same
+slot.
+
+- The main side calls `publish(&[T])` (a copy of the data becomes the newest buffer) and
+  `collect()` (frees the buffers the audio side gave back). `publish` answers
+  `Err(SlotError::Full)` while four given-back buffers are not collected, so call `collect()`
+  first.
+- The audio side calls `latch()` once per block: it takes the newest published buffer, if any,
+  and `swapped()` says whether it did. `current()` copies the current buffer into a `Vec`; a real
+  audio thread reads it in place with `SlotBuf::current_raw` instead (`colibri::BufferSlot::slot`
+  gives the `Arc<SlotBuf>`, in `colibri_core::sync`) and never allocates.
+- Each side is checked: a second thread entering the same side at the same moment gets
+  `Err(SlotBusy)` instead of racing.
+
+```rust
+use colibri_runtime as colibri;
+use colibri::BufferSlot;
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source(
+        "table.colibri",
+        "fn table(s: BufferSlot[float], n: int) {\n    let b = Buffer[float](n)\n    for i in 0..n {\n        b[i] = float(i) * 0.5\n    }\n    s.publish(b)\n}\n",
+    )?;
+    let table = vm.get_fn::<(BufferSlot<f64>, i64), ()>("table")?;
+    let wave = BufferSlot::<f64>::new();
+    table.call(&mut vm, (wave.clone(), 3))?;
+    // The audio thread's block: latch, then read.
+    assert_eq!(wave.latch(), Ok(true));
+    assert_eq!(wave.current(), Ok(vec![0.0, 0.5, 1.0]));
+    assert_eq!(wave.latch(), Ok(false));
+    Ok(())
+}
+```
+
 ## Lend a buffer to the script
 
 Numbers that a script processes in bulk (audio samples, for example) live in a `Buffer[T]`, and a

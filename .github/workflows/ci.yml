@@ -159,9 +159,10 @@ jobs:
           -p colibri-vm -p colibri-runtime --features colibri-vm/native-test-env,colibri-runtime/native-test-env
           -- -D warnings
 
-  # The `Ring[T]` protocol (real-time design 8.4) under loom: every interleaving of one producer
-  # and one consumer, with the orderings the code really uses (`cfg(loom)` swaps the atomics and the
-  # slot cells of `colibri-core/src/sync/ring.rs` for loom's). Seconds. The same tests' non-loom
+  # The `Ring[T]` and `BufferSlot[T]` protocols (real-time design 8.4) under loom: every interleaving
+  # of one producer and one consumer (and of a publisher that publishes twice against the latch),
+  # with the orderings the code really uses (`cfg(loom)` swaps the atomics and the slot cells of
+  # `colibri-core/src/sync/ring.rs` and `slot.rs` for loom's). Seconds. The same tests' non-loom
   # twins run under Miri in the `miri` job below, which finds a missing release in a real thread.
   loom:
     runs-on: ubuntu-latest
@@ -170,7 +171,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: "cargo test -p colibri-core --lib -- sync::ring::loom_tests"
+      - run: "cargo test -p colibri-core --lib -- sync::ring::loom_tests sync::slot::loom_tests"
         env:
           RUSTFLAGS: "--cfg loom"
 
@@ -263,13 +264,15 @@ jobs:
           # from the flags) runs the two-thread test and its four positive controls: each case
           # is a child process of the test binary, and a control that TSan does not report fails.
           # Two more cases are the `Ring[T]` (design 8.4): a clean two-way run and a control whose
-          # release annotations are left out by `Options::mutation`.
+          # release annotations are left out by `Options::mutation`. Three more are the
+          # `BufferSlot[T]`: a clean run and two controls, one without the acquire of the pending
+          # buffer and one without the release of the give-back.
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features aot --lib aot::tests_tsan 2>&1 | tee aot-tsan.log
-          # Without the cfg the seven tests of `tests_tsan_run` do not exist and the filter passes:
-          # all seven must have run and passed.
+          # Without the cfg the ten tests of `tests_tsan_run` do not exist and the filter passes:
+          # all ten must have run and passed.
           n=$(grep -c '^test aot::tests_tsan_run::.* ok$' aot-tsan.log || true)
-          echo "tests of tests_tsan_run that passed: $n of 7"
-          [ "$n" -eq 7 ]
+          echo "tests of tests_tsan_run that passed: $n of 10"
+          [ "$n" -eq 10 ]
 
   # AddressSanitizer on the native tier. The `sanitizers` job builds `colibri-vm` without the
   # `native` feature, so `cfg(native_tier)` is unset there and `tests/native.rs` compiles to nothing.

@@ -18,6 +18,7 @@ An optional result, `T?`, is `none` when there is nothing to return.
 - [`Slice[T]` and `SliceMut[T]`](#slicet-and-slicemutt)
 - [`Atomic[T]` and `ParamValues`](#atomict-and-paramvalues)
 - [`Ring[T]`](#ringt)
+- [`BufferSlot[T]`](#bufferslott)
 - [`@realtime`: code for an audio thread](#realtime-code-for-an-audio-thread)
 - [Optionals, `Result` and `Error`](#optionals-result-and-error)
 - [`Coroutine`, `CoGroup` and `Signal`](#coroutine-cogroup-and-signal)
@@ -1005,6 +1006,81 @@ In `@realtime` code `try_push_from`, `try_pop_into` and `try_pop_or` are allowed
 already exists (in a field); making one is refused, the host hands it out. See
 [embedding](embedding.md#share-numbers-with-a-script).
 
+## `BufferSlot[T]`
+
+A `BufferSlot[T]` hands a whole buffer from one side to the other without a lock and without
+the audio side ever allocating or freeing: a wavetable, an impulse response or a sample that the
+main thread builds and an audio thread reads. `T` is one of the element types of a `Buffer`
+(`f32`, `float`, `i32`, `int`, `u8`).
+
+The **main side** builds a `Buffer[T]` and `publish`es it: the buffer's memory moves into the
+slot and the `Buffer` you published is **empty** afterwards (its length is 0, and reading or
+writing it panics with `buffer was published`), so nothing can write to what the other side
+reads. The **audio side** calls `latch()` once per block: if a buffer was published it becomes
+the current one (the newest, if several were published since the last latch) and the one it
+replaces is given back. `current()` is the current buffer as a `Slice[T]`, the same one for the
+whole block, and `swapped()` says whether the last `latch()` installed a new one. The main side
+frees what was given back in `collect()`; the audio side frees nothing.
+
+```colibri
+fn main() {
+    let slot = BufferSlot[float]()
+    print(slot.current().len())
+
+    let table = Buffer[float](3)
+    table[0] = 0.25
+    table[1] = 0.5
+    table[2] = 0.75
+    slot.publish(table)
+    print(table.len())
+    print(slot.latch())
+    print(slot.swapped())
+    let wave = slot.current()
+    print("{wave.len()} {wave[1]}")
+
+    let next = Buffer[float](2)
+    next[0] = 2.0
+    slot.publish(next)
+    print(slot.latch())
+    print(slot.current()[0])
+    print(slot.collect())
+    print(slot.latch())
+}
+```
+
+```output
+0
+0
+true
+true
+3 0.5
+true
+2.0
+1
+false
+```
+
+| Form | Side | |
+| --- | --- | --- |
+| `BufferSlot[T]()` | | a new slot with nothing published; `current()` is empty until the first latch |
+| `s.publish(b)` | main | hand `b` over; `b` is empty afterwards. A panic if `b` was published already or is frozen (a `const`), or if the slot has [four buffers](embedding.md#hand-a-buffer-to-a-plug-in) that were given back and not collected (call `collect()` first) |
+| `s.collect()` | main | free the buffers the audio side gave back; how many |
+| `s.latch()` | audio | take the newest published buffer, if there is one, and say whether there was |
+| `s.current()` | audio | the latched buffer as a `Slice[T]` (empty before the first latch) |
+| `s.swapped()` | audio | whether the last `latch()` installed a buffer |
+
+Like `Atomic`, a `BufferSlot` is a handle: `=`, `clone()` and a field name the same slot, and it
+crosses to a thread task as the same slot. There is **one thread on each side**: the interpreter
+and the embedding API refuse a second thread that enters a side at the same moment (a panic, or
+`SlotBusy` to the host), and compiled `@realtime` code trusts the promise. A slice from
+`current()` is valid until the next `latch()`: do not keep one across it. In a script that runs
+on one thread (a test, a plain program) you call all five yourself; in a plug-in the host
+latches every slot of the processor before each block.
+
+In `@realtime` code `latch`, `current` and `swapped` are allowed on a slot that already exists
+(in a field); `publish`, `collect` and making one are refused, they belong to the main thread.
+See [embedding](embedding.md#hand-a-buffer-to-a-plug-in).
+
 ## `@realtime`: code for an audio thread
 
 A function or method written `@realtime` promises that it can run where nothing may wait: bounded
@@ -1060,6 +1136,7 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
 - `Atomic[T]` and `ParamValues` that already exist (in a field): `load`, `store`, `swap`,
   `fetch_add`, `compare_exchange`, `get`, `set`, `len`;
 - a `Ring[T]` that already exists (in a field): `try_push_from`, `try_pop_into`, `try_pop_or`;
+- a `BufferSlot[T]` that already exists (in a field): `latch`, `current`, `swapped`;
 - the elements of a `List` of numbers (`xs[i]`, `xs[i] = 1.0`, `xs.len()`), and the fields of a
   class: read any, write numbers and bools;
 - `let` bindings of any of these, including references that already exist (`let l = self.xs`);
@@ -1073,7 +1150,7 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
 What is refused is what allocates, grows, frees or waits: building text, lists, maps, tuples,
 objects, structs, enum values (but `none` and `some(object)`) and closures; writing a struct or
 a reference into a field or an element; `push` and the other collection methods; `for mut` and
-loops over maps, sets and strings; `Buffer[T](n)`, `Atomic[T](v)`, `ParamValues(n)`, `Ring[T](capacity: n)` and `clone()`; channels, tasks, `go` and
+loops over maps, sets and strings; `Buffer[T](n)`, `Atomic[T](v)`, `ParamValues(n)`, `Ring[T](capacity: n)`, `BufferSlot[T]()`, `publish` and `collect` of a slot, and `clone()`; channels, tasks, `go` and
 `wait`; calls of functions that are not `@realtime`, of function values and through generics;
 recursion; module-level `let mut` and module-level `let` of a list, class or struct (pass the
 processor as an argument and keep state in its fields). A class that implements a `@realtime`
