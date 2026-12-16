@@ -420,6 +420,39 @@ fn a_trip_pays_one_step_at_the_item() {
     }
 }
 
+/// The budget hint counts the loop: its back edge is a plain jump, which the estimate takes as a
+/// loop like any other, and the length of a list is not known at build time, so it runs the
+/// policy's `unknown_trip` (a hint that left it out would fault a correct call on a long list).
+#[test]
+fn the_hint_counts_a_loop_over_a_list_as_one_of_unknown_length() {
+    use super::BudgetPolicy;
+    let setup = Setup {
+        options: Options {
+            budget_policy: BudgetPolicy {
+                safety: 1,
+                unknown_trip: 10,
+                ..BudgetPolicy::default()
+            },
+            ..Options::default()
+        },
+        ..Setup::default()
+    };
+    let h = Harness::build(&setup, SRC, &ROOTS).expect("compiles");
+    let unknown = 10;
+    let hint = |n: &str| h.compiled.budget[&h.fn_id(n)];
+    for name in ["sum_ints", "sum_floats", "first_over"] {
+        let x = hint(name);
+        assert_eq!(
+            (x.base, x.per_frame, x.per_event),
+            (unknown, 0, 0),
+            "{name}"
+        );
+    }
+    // One loop inside the other: each trip of the outer one pays for a whole inner one.
+    let x = hint("nested");
+    assert_eq!(x.base, unknown * (1 + unknown));
+}
+
 /// The loop's charge follows the build option: with the budget off a trip costs nothing and the
 /// block is not touched.
 #[test]

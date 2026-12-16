@@ -5,7 +5,8 @@
 //! # What is charged, and what the estimate counts
 //!
 //! Compiled loops charge one step for every back edge of a `while`, a `loop`, a `for` that is not
-//! a counted range, and the trip count of a counted `for` once, as it is entered (the lowering,
+//! a counted range, one step for every item of a `for x in list` (at the item, its back edge being
+//! a plain jump), and the trip count of a counted `for` once, as it is entered (the lowering,
 //! [`super::lower`]). Either way a loop pays one step for each iteration it runs. The estimate is
 //! therefore the worst number of iterations a call can run, summed over every loop of the entry
 //! and everything it calls, as a linear form in two scales: the frames of the call and its
@@ -24,8 +25,9 @@
 //!   negative, and the literal part is kept (`0..frames() + 2` runs twice when there are no
 //!   frames);
 //! * anything else (a parameter, a field, a `while true` with a `break`, a value that two paths
-//!   made differently, an operation the tracer does not know) is **unknown**, and an unknown loop
-//!   runs [`BudgetPolicy::unknown_trip`] iterations in the estimate.
+//!   made differently, an operation the tracer does not know, a `for x in list`, whose length is
+//!   not known at build time) is **unknown**, and an unknown loop runs
+//!   [`BudgetPolicy::unknown_trip`] iterations in the estimate.
 //!
 //! The **start** must be known as well as the end: `for i in a..b` is charged `b - a`, which is
 //! more than `b` when `a` is negative, so a start that is not a constant (or the same multiple of

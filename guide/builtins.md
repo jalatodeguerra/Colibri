@@ -1182,8 +1182,9 @@ A Rust host marks the functions that `@realtime` code may call, with `#[colibri:
 (see [embedding](embedding.md#rust-functions-for-realtime-code)).
 
 Some forms are allowed by the design but not yet by the compiler that will lower them
-(`f32` and narrow integers, `Option` of an object, strings). Until it does, the check says "not yet supported by the compiler" with the milestone,
-and never accepts a program that it could not compile.
+(`f32` and narrow integers, `Option` of an object, strings). Until it does, the check says "not
+yet supported by the compiler" with the milestone, and never accepts a program that it could not
+compile.
 
 ## Optionals, `Result` and `Error`
 
