@@ -242,6 +242,32 @@ fn an_object_of_a_class_that_is_not_compiled_into_the_dispatch_is_a_fault_with_i
     assert_eq!(io.fault.aux, id as i64);
 }
 
+/// A class whose method calls the same interface method through a field can run itself again:
+/// the dispatch has an arm for every implementation, so the call graph has a cycle, which the
+/// stack bound refuses (7.4.8). The refusal names the line of the interface call that closes it.
+#[test]
+fn recursion_through_an_interface_call_is_refused_at_that_call() {
+    let src = "interface P { fn run(self, x: float) -> float }\n\
+               class Leaf { g: float }\n\
+               class Wrap { inner: P, g: float }\n\
+               impl P for Leaf { fn run(self, x: float) -> float => x * self.g }\n\
+               impl P for Wrap {\n\
+               \x20   fn run(self, x: float) -> float {\n\
+               \x20       let y = x + 1.0\n\
+               \x20       return self.inner.run(y) * self.g\n\
+               \x20   }\n\
+               }\n\
+               fn top(w: Wrap, x: float) -> float { return w.run(x) }\n";
+    let r = super::tests::refusal(src, "top");
+    assert!(r.reason.contains("recursion"), "{r}");
+    assert_eq!(
+        (r.function.as_str(), r.line),
+        ("Wrap.run", line_of(src, "self.inner.run")),
+        "{r}"
+    );
+    assert!(r.op.starts_with("CallDyn"), "{r}");
+}
+
 /// The 1-based line of the first line of `src` that contains `needle`.
 fn line_of(src: &str, needle: &str) -> u32 {
     src.lines()

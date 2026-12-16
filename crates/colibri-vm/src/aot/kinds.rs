@@ -768,8 +768,15 @@ impl<'a> FnInfo<'a> {
         (0..self.code.len())
             .find(|&pc| {
                 self.states[pc].is_some()
-                    && matches!(self.code[pc], Op::Call { site, .. }
-                        if self.call_site(site).ok() == Some(callee))
+                    && match self.code[pc] {
+                        Op::Call { site, .. } => self.call_site(site).ok() == Some(callee),
+                        // A call through an interface can run any implementation of the method.
+                        Op::CallDyn { site, .. } | Op::CallBound { site, .. } => self
+                            .iface_site(site)
+                            .and_then(|(i, m, _)| dyn_targets(self.prog, i, m))
+                            .is_ok_and(|ts| ts.iter().any(|&(_, f)| f == callee)),
+                        _ => false,
+                    }
             })
             .unwrap_or(0)
     }
