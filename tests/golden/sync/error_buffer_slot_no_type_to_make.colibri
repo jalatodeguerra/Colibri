@@ -1,0 +1,3 @@
+fn main() {
+    print(BufferSlot()) // error: `BufferSlot` needs its element type to be made
+}

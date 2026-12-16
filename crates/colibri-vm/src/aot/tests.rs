@@ -198,6 +198,26 @@ pub(super) fn with_entry(
     l
 }
 
+/// A buffer slot's words are read with aligned 8-byte loads: a layout whose offsets are not
+/// aligned, or whose kind number differs from the core's, is refused.
+#[test]
+fn a_layout_with_a_slot_that_compiled_code_cannot_use_is_refused() {
+    let l = super::contract_layout().unwrap();
+    assert!(super::Contract::from_layout(&l).is_ok());
+    for name in [
+        "sync.buffer_slot.cur_ptr",
+        "sync.buffer_slot.cur_len",
+        "sync.buffer_slot.swapped",
+    ] {
+        let v = l.get(name).unwrap();
+        let err = super::Contract::from_layout(&with_entry(&l, name, v + 4)).unwrap_err();
+        assert!(err.contains(name), "{name}: {err}");
+    }
+    let err =
+        super::Contract::from_layout(&with_entry(&l, "sync.kind.buffer_slot", 5)).unwrap_err();
+    assert!(err.contains("sync.kind.buffer_slot"), "{err}");
+}
+
 /// The list write reads the guard's two counters as one word, iterations in its low half: a
 /// layout that puts them otherwise is refused, not compiled against.
 #[test]
@@ -1723,7 +1743,7 @@ fn a_host_function_the_compiler_cannot_call_is_refused_with_its_name_and_the_rea
         "@host class AudioIO {}\nimpl AudioIO {\n    @realtime fn frames(self) -> int\n}\n@realtime fn get() -> AudioIO\n",
         "@realtime\nfn f() -> int {\n    let io = get()\n    return io.frames()\n}\n",
     );
-    assert!(m.contains("not yet") && m.contains("`clap` package"), "{m}");
+    assert!(m.contains("not yet") && m.contains("host package"), "{m}");
     let m = refuse(
         "@realtime fn view(a: int) -> Slice[float]\n",
         "@realtime\nfn f(a: int) -> int {\n    let v = view(a)\n    return v.len()\n}\n",
@@ -2528,6 +2548,12 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
             "ring_class_push_pop",
             "a_class_goes_in_by_its_fields_and_comes_out_into_an_existing_object",
         ),
+        // Row 10 part 2: `BufferSlot[T]`, in `tests_slot.rs` (the slots are handles that the
+        // harness's `Prog` cannot make either).
+        (
+            "buffer_slot_read",
+            "the_reads_of_the_latched_buffer_agree_in_both_tiers",
+        ),
     ];
     let files = [
         include_str!("tests.rs"),
@@ -2535,6 +2561,7 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         include_str!("tests_num.rs"),
         include_str!("tests_sync.rs"),
         include_str!("tests_ring.rs"),
+        include_str!("tests_slot.rs"),
         include_str!("tests_diff.rs"),
     ];
     for (row, test) in covered {

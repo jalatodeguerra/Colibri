@@ -34,7 +34,7 @@
 //! u32 n_consts  { u32 global, str name, str ty, expect }*
 //! u32 n_entries { u32 fn_id, u32 n_params { str ty, expect }* }*
 //! expect = u8 tag, then: List: expect | Option, Class: u32 | Dyn: u32, str | Buf: u8
-//!        | Handle: u32 | Ring: u32 count, u64 codes | Refused, GenericClass, UnsupportedHandle: str
+//!        | Handle: u32 | Ring: u32 count, u64 codes | Slot: u8 elem | Refused, GenericClass, UnsupportedHandle: str
 //! ```
 //!
 //! The decoder is a cursor: every read checks what is left, a count is checked against the bytes
@@ -459,6 +459,10 @@ fn put_expect(o: &mut Vec<u8>, e: &Expect) {
             o.push(15);
             put_u32(o, *k);
         }
+        Expect::Slot(elem) => {
+            o.push(17);
+            o.push(*elem as u8);
+        }
         Expect::Ring { count, codes } => {
             o.push(16);
             put_u32(o, *count);
@@ -564,6 +568,12 @@ impl<'a> Cursor<'a> {
                     return Err(PlanError("a damaged ring shape"));
                 }
                 Ok(Expect::Ring { count, codes })
+            }
+            17 => {
+                let n = self.u8()?;
+                // The element must be one a buffer has: no garbage reaches the walk.
+                let elem = ElemKind::from_u8(n).ok_or(PlanError("a damaged slot element"))?;
+                Ok(Expect::Slot(elem))
             }
             TAG_REFUSED => Err(Reason::Refused(self.str()?)),
             TAG_OPTION_PAYLOAD => Err(Reason::OptionPayload),

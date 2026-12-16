@@ -477,6 +477,14 @@ impl Machine {
             SyncKind::RingPopOr => handle
                 .ring_pop()
                 .map(|v| Some(v.unwrap_or_else(|| regs[a].clone()))),
+            SyncKind::SlotPublish => match &regs[a] {
+                Value::Buf(b) => handle.slot_publish(b).map(|()| None),
+                _ => Err(SyncError::IllTyped),
+            },
+            SyncKind::SlotCollect => handle.slot_collect().map(|n| Some(Value::Int(n as i64))),
+            SyncKind::SlotLatch => handle.slot_latch().map(|b| Some(Value::Bool(b))),
+            SyncKind::SlotCurrent => handle.slot_current().map(|v| Some(Value::Buf(v))),
+            SyncKind::SlotSwapped => handle.slot_swapped().map(|b| Some(Value::Bool(b))),
         };
         match done {
             Ok(Some(v)) => {

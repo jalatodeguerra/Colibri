@@ -71,12 +71,12 @@
 //!
 //! The hand-over of the object graph is [`crate::activate`] (row 12, part 1: the ownership walk,
 //! the private frozen copies, the guard words). It is outside this module and needs no Cranelift,
-//! so that the runner, which is built without the `aot` feature, can use it; its expectations are
-//! a function of the program ([`crate::activate::expectation`]) and the handle kinds come from
-//! [`crate::activate::handle_kind`], which [`sync_handle_kind`] and the kind analysis use too.
-//! `tests_activate` is its suite (it runs compiled code), and the embedding door is
-//! `colibri_runtime::Vm::activate` (and `activate_object`, from the record, for a runner that has
-//! no compiler), in every build.
+//! so that the runner, which is built with the `activate` feature but not `aot`, can use it; its
+//! expectations are a function of the program ([`crate::activate::expectation`]) and the handle
+//! kinds come from [`crate::activate::handle_kind`], which [`sync_handle_kind`] and the kind
+//! analysis use too. `tests_activate` is its suite (it runs compiled code), and the embedding door
+//! is `colibri_runtime::Vm::activate` (and `activate_object`, from the record, for a runner that
+//! has no compiler), with the `activate` feature of `colibri-runtime`.
 //!
 //! **Hook mode** (row 14, design 7.6; [`Options::tsan`]). ThreadSanitizer cannot see machine code
 //! it did not instrument, so a plain run of compiled code proves nothing about races with the Vm
@@ -187,6 +187,9 @@ mod tests_ring;
 mod tests_roots;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_slot;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_sync;
 #[cfg(test)]
 #[allow(unsafe_code)]
@@ -234,6 +237,7 @@ pub fn sync_handle_kind(program: &Program, ty: &colibri_check::types::Ty) -> Opt
     match kinds::kind_of(program, ty) {
         Ok(kinds::Kind::Sync(h)) => Some(h.code()),
         Ok(kinds::Kind::Ring(_)) => Some(colibri_core::sync::KIND_RING),
+        Ok(kinds::Kind::Slot(_)) => Some(colibri_core::sync::KIND_BUFFER_SLOT),
         _ => None,
     }
 }
@@ -446,7 +450,7 @@ pub struct Options {
     /// back edge and one charge of the trip count at the entry of a counted `for`; exhaustion is
     /// the `BUDGET` fault. On by default; off, no loop touches the block's budget, the
     /// entries record [`BudgetHint::UNLIMITED`] and the program hash differs. `colibri build-rt`
-    /// sets it (`--no-budget`); the `[realtime] budget` key of `colibri.toml` is the `clap`
+    /// sets it (`--no-budget`); the `[realtime] budget` key of `colibri.toml` is the host
     /// package's.
     pub budget: bool,
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have

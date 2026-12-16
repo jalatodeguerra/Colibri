@@ -479,6 +479,7 @@ fn child() {
     match case.as_str() {
         RING_CLEAN => ring_scenario(Mutation::None),
         RING_NO_RELEASE => ring_scenario(Mutation::RingNoRelease),
+        SLOT_CLEAN => slot_scenario(),
         _ => scenario(Case::parse(&case)),
     }
 }
@@ -845,4 +846,142 @@ fn control_e_a_ring_whose_release_edge_is_left_out_is_reported() {
         RING_N as u64,
         "{why}"
     );
+}
+
+// ---- BufferSlot[T]: the host's latch and compiled reads ----
+
+const SLOT_CLEAN: &str = "slot";
+
+/// On the audio thread the host latches (the embedding API's checked latch, whose atomics TSan
+/// sees) and, when a buffer was installed, compiled code reads it (four equal words, the elements
+/// are hooked reads); the Vm's thread publishes `[k, k, k, k]` for `k = 1..=N` and collects what
+/// the audio side gave back. Compiled code makes no edge of its own: the main side's writes of a
+/// buffer are ordered before the compiled reads by the latch's acquire exchange, and the compiled
+/// reads before the main side's free by the latch's release of the give-back (both in Rust, on
+/// the audio thread, around the compiled call).
+const SLOT_PROG: &str = r#"
+fn whole(s: BufferSlot[int]) -> int {
+    let c = s.current()
+    let k = c[0]
+    if c[1] != k || c[2] != k || c[3] != k { return -1 }
+    return k
+}
+"#;
+
+const SLOT_N: i64 = 3_000;
+
+type SlotCall = extern "C" fn(*mut IoBlock, *const colibri_core::sync::SyncHandle) -> i64;
+
+/// One run of the slot case, in this process (the child's work).
+fn slot_scenario() {
+    use colibri_core::buf::ElemKind;
+    use colibri_core::sync::{Published, SlotBuf, SlotError, SyncHandle};
+    let setup = Setup {
+        options: Options {
+            tsan: true,
+            ..Options::default()
+        },
+        tsan_hooks: Some(SANITIZER),
+        ..Setup::default()
+    };
+    let h = Harness::build(&setup, SLOT_PROG, &["whole"]).expect("the hook-mode build");
+    let slot = SlotBuf::new(ElemKind::I64);
+    let whole = h.code_of("whole") as usize;
+    struct SendIo(IoBlock);
+    // SAFETY: the block is copied to the audio thread and used there only; its pointers are to
+    // the harness's table and code, which outlive the thread.
+    unsafe impl Send for SendIo {}
+    let io0 = SendIo(h.new_io());
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    let audio = {
+        let slot = Arc::clone(&slot);
+        std::thread::Builder::new()
+            .name("audio".into())
+            .spawn(move || {
+                let io0 = io0;
+                let mut io = io0.0;
+                io.budget = i64::MAX;
+                // The handle is made on this thread: it is an `Rc`.
+                let hs = SyncHandle::slot(Arc::clone(&slot));
+                // SAFETY: `whole` is `(io, BufferSlot[int]) -> int`, called with the arguments of
+                // that signature; the harness that owns the code outlives this thread (the parent
+                // joins it).
+                let call = unsafe { std::mem::transmute::<usize, SlotCall>(whole) };
+                let (mut seen, mut bad) = (0i64, 0u64);
+                while seen < SLOT_N && std::time::Instant::now() < until {
+                    if slot.latch() == Ok(true) {
+                        let k = call(&mut io, Rc::as_ptr(&hs));
+                        if k <= seen {
+                            bad += 1;
+                        }
+                        seen = seen.max(k);
+                    }
+                }
+                (bad, seen, io.fault.code)
+            })
+            .unwrap()
+    };
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    let (mut k, mut spins, mut collected) = (1i64, 0u64, 0usize);
+    while k <= SLOT_N && std::time::Instant::now() < until {
+        collected += slot.collect().unwrap();
+        let bytes: Vec<u8> = (0..4).flat_map(|_| k.to_ne_bytes()).collect();
+        let p = Published::from_bytes(ElemKind::I64, &bytes).unwrap();
+        let at = p.as_ptr() as usize;
+        match slot.publish(p) {
+            Ok(_) => {
+                (lo, hi) = (lo.min(at), hi.max(at + 32));
+                k += 1;
+            }
+            Err(SlotError::Full) => {
+                spins += 1;
+                std::hint::spin_loop();
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    // The audio side has until the deadline to see the last buffer, and may need room for it.
+    while !audio.is_finished() && std::time::Instant::now() < until {
+        collected += slot.collect().unwrap();
+        std::hint::spin_loop();
+    }
+    let (bad, seen, fault) = audio.join().expect("the audio thread ran");
+    collected += slot.collect().unwrap();
+    assert_eq!(fault, 0, "no fault");
+    assert!(k > SLOT_N, "the publishes did not finish (stuck at {k})");
+    assert_eq!(seen, SLOT_N, "the last buffer never arrived");
+    // The buffers are heap blocks that came and went: the range spans them (the elements of
+    // every buffer are inside it).
+    println!("TARGET {SLOT_CLEAN} {lo:#x} {hi:#x}");
+    println!(
+        "STATS slot published={} collected={collected} bad={bad} spins={spins} rounds={ROUNDS}",
+        k - 1
+    );
+    assert_eq!(bad, 0, "a buffer arrived torn or out of order");
+}
+
+fn slot_report(r: &Ran) -> String {
+    format!(
+        "exit {:?}\n--- stdout\n{}\n--- stderr (first 6000 bytes)\n{}",
+        r.status,
+        r.stdout,
+        r.stderr.chars().take(6000).collect::<String>()
+    )
+}
+
+#[test]
+fn a_slot_between_the_hosts_latch_compiled_reads_and_the_vm_is_clean_under_threadsanitizer() {
+    let r = run_child_named(SLOT_CLEAN);
+    let why = slot_report(&r);
+    assert!(
+        !r.stderr.contains("ThreadSanitizer"),
+        "TSan reported:\n{why}"
+    );
+    assert_eq!(r.status, Some(0), "{why}");
+    assert_eq!(
+        stat(&r.stdout, "STATS slot", "published="),
+        SLOT_N as u64,
+        "{why}"
+    );
+    assert_eq!(stat(&r.stdout, "STATS slot", "bad="), 0, "{why}");
 }

@@ -820,13 +820,14 @@ fn the_prelude_iterator_adapter_classes_fill_the_ids_up_to_iter_last_type() {
     assert_eq!(name(ITER_TAKE_TYPE.0), "__IterTake");
     assert_eq!(name(ITER_TAKE_TYPE.0 + 1), "__IterZip");
     assert_eq!(name(ITER_LAST_TYPE.0), "__IterSkipWhile");
-    assert_eq!(ITER_LAST_TYPE.0 + 7, FIRST_USER_TYPE);
+    assert_eq!(ITER_LAST_TYPE.0 + 8, FIRST_USER_TYPE);
     assert_eq!(name(ITER_LAST_TYPE.0 + 1), "Buffer");
     assert_eq!(name(ITER_LAST_TYPE.0 + 2), "Slice");
     assert_eq!(name(ITER_LAST_TYPE.0 + 3), "SliceMut");
     assert_eq!(name(ITER_LAST_TYPE.0 + 4), "Atomic");
     assert_eq!(name(ITER_LAST_TYPE.0 + 5), "ParamValues");
     assert_eq!(name(ITER_LAST_TYPE.0 + 6), "Ring");
+    assert_eq!(name(ITER_LAST_TYPE.0 + 7), "BufferSlot");
     // every class between them is an adapter
     for id in ITER_MAP_TYPE.0..=ITER_LAST_TYPE.0 {
         assert!(name(id).starts_with("__Iter"), "{id}: {}", name(id));

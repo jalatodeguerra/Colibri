@@ -59,7 +59,7 @@
 //! its parameter `n` is an unknown loop wherever it is called from (an unknown loop is
 //! `unknown_trip`, a million iterations by default). The embedder that wants a tighter number for
 //! such a plugin passes the three overrides ([`BudgetPolicy::overrides`], `[realtime]` of
-//! `colibri.toml` in the `clap` package), which replace the derived numbers.
+//! `colibri.toml` in the host package), which replace the derived numbers.
 //!
 //! The guarantee of 7.4.4 does not change: the charge does not depend on the hints, and a finite
 //! budget is spent by a runaway loop, which then faults. What the hints add is that the limit

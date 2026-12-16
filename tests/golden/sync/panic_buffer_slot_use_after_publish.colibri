@@ -1,0 +1,8 @@
+fn main() {
+    let slot = BufferSlot[float]()
+    let a = Buffer[float](2)
+    slot.publish(a)
+    print(a[0])
+}
+
+// panic: buffer was published

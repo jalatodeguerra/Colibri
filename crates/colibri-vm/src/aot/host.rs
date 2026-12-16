@@ -22,7 +22,7 @@
 //!   compiled code calls through a slot of the table the compiler numbers from `slot::HOST` (the
 //!   order of `HostFnId`, recorded in [`super::Compiled::shims`]). Its parameters and result are
 //!   `int`, `float` and `bool`; the `(ptr, len)` pairs of the views come with the bindings that
-//!   need them (the `clap` package).
+//!   need them (the host package).
 //!   A receiver or parameter that needs a `Value::Host` is refused (design 8.3: no `Value::Host`
 //!   is ever an argument or a graph node), and so are the `AudioIO`, `Events` and `Transport`
 //!   classes, whose accessors lower to `IoBlock` loads (design 3.6) in the row that builds them.
@@ -228,7 +228,7 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
                     "`{name}` takes or returns a kind a shim cannot: a shim has `int`, `float` \
                      and `bool` parameters and an `int`, `float`, `bool` or `()` result (a buffer \
                      or a view is three machine values, whose C signature comes with the \
-                     bindings of the `clap` package, not yet built)"
+                     bindings of a plug-in host package, not yet built)"
                 ));
             }
             Lowering::Shim

@@ -263,6 +263,48 @@ fn main() -> Result<(), colibri::Error> {
 }
 ```
 
+## Hand a buffer to a plug-in
+
+A `BufferSlot[T]` (see [builtins](builtins.md#bufferslott)) swaps a whole buffer between the
+main thread and an audio thread without a lock, and the audio side never allocates or frees.
+`colibri::BufferSlot<T>` is the host's handle of one, for `T` equal to `f32`, `f64`, `i32`, `i64`
+or `u8`; pass it to a script for a `BufferSlot[T]` parameter and the script's slot is the same
+slot.
+
+- The main side calls `publish(&[T])` (a copy of the data becomes the newest buffer) and
+  `collect()` (frees the buffers the audio side gave back). The slot keeps up to four
+  given-back buffers; when they are all waiting, `publish` collects them itself before it
+  hands the new one over. Call `collect()` from a timer as well, so memory comes back even
+  when nothing is published.
+- The audio side calls `latch()` once per block, before it runs the block's code (a script's
+  `@realtime` code only reads the slot): it takes the newest published buffer, if any, and
+  `swapped()` says whether it did. `current()` copies the current buffer into a `Vec`; a real
+  audio thread reads it in place with `SlotBuf::current_raw` instead (`colibri::BufferSlot::slot`
+  gives the `Arc<SlotBuf>`, in `colibri_core::sync`) and never allocates.
+- Each side is checked: a second thread entering the same side at the same moment gets
+  `Err(colibri::SlotBusy)` instead of racing.
+
+```rust
+use colibri_runtime as colibri;
+use colibri::BufferSlot;
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source(
+        "table.colibri",
+        "fn table(s: BufferSlot[float], n: int) {\n    let b = Buffer[float](n)\n    for i in 0..n {\n        b[i] = float(i) * 0.5\n    }\n    s.publish(b)\n}\n",
+    )?;
+    let table = vm.get_fn::<(BufferSlot<f64>, i64), ()>("table")?;
+    let wave = BufferSlot::<f64>::new();
+    table.call(&mut vm, (wave.clone(), 3))?;
+    // The audio thread's block: latch, then read.
+    assert_eq!(wave.latch(), Ok(true));
+    assert_eq!(wave.current(), Ok(vec![0.0, 0.5, 1.0]));
+    assert_eq!(wave.latch(), Ok(false));
+    Ok(())
+}
+```
+
 ## Lend a buffer to the script
 
 Numbers that a script processes in bulk (audio samples, for example) live in a `Buffer[T]`, and a
@@ -1045,8 +1087,12 @@ does not accept (`root.voices[3].cb`) and an `ActivateReason` that you can match
 another kind than the field's type, a closure or a map in the graph, a reference from outside,
 a layout that is not the running binary's, and so on; the enum is `#[non_exhaustive]`).
 
-`activate`, `activate_object`, `deactivate` and `ActivateReason` are in every build: they need no
-compiler, so a plugin's runner built without the `aot` feature can hand a graph over. Such a
+`quiesce`, the `activate` and `activate_object` methods, `deactivate`, `program_id`, `plan_of`
+and their types (`Activation`, `ActivateError`, `ActivateReason`, ...) are behind the `activate`
+feature of `colibri-runtime`, which is off by default: a plain program has no compiled code to hand
+a graph to, and the walk and the record reader would be dead weight in every binary.
+A plugin's runner turns it on (`colibri-runtime = { version = "0.1", features = ["activate"] }`).
+It needs no compiler, so a runner built without the `aot` feature can hand a graph over. Such a
 runner has the **object record** that the build linked into the plugin (the bytes of the symbol
 `colibri_object`) and no compiled program; `Vm::activate_object(root, record)` takes what to
 expect from the record's activation plan (each field's declared type, the implementations, the
@@ -1722,7 +1768,8 @@ command line, and none of the engine's default features either (no libffi, no C 
 ```toml
 [dependencies]
 colibri-pack = "0.1"
-colibri-runtime = { version = "0.1", default-features = false }
+# `activate` only if the plugin hands object graphs to compiled `@realtime` code (see above)
+colibri-runtime = { version = "0.1", default-features = false, features = ["activate"] }
 
 [lib]
 crate-type = ["cdylib"]

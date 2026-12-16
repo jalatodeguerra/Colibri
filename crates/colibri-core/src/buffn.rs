@@ -28,6 +28,7 @@ fn message(e: BufError, elem: ElemKind, len: usize) -> String {
         ),
         BufError::TooLarge(n) => too_large(elem, n),
         BufError::Frozen => crate::heap::FROZEN_MESSAGE.to_string(),
+        BufError::Published => "buffer was published".to_string(),
         BufError::IllTyped => format!("an ill-typed operation on a {this} of length {len}"),
     }
 }

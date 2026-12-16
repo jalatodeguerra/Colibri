@@ -1082,6 +1082,18 @@ pub enum SyncKind {
     RingPopInto,
     /// `x = h.try_pop_or(a)` of a `Ring` of scalars: the oldest element, or `a`.
     RingPopOr,
+    /// `h.publish(a)` of a `BufferSlot`: hands the buffer `a` over (the main side). It gives no
+    /// value: `x` is the handle's own register.
+    SlotPublish,
+    /// `x = h.collect()` of a `BufferSlot`: frees the buffers given back; how many (main side).
+    SlotCollect,
+    /// `x = h.latch()` of a `BufferSlot`: takes the newest published buffer; whether there was
+    /// one (audio side).
+    SlotLatch,
+    /// `x = h.current()` of a `BufferSlot`: the latched buffer as a `Slice` (audio side).
+    SlotCurrent,
+    /// `x = h.swapped()` of a `BufferSlot`: whether the last latch installed a buffer.
+    SlotSwapped,
 }
 
 /// What a [`Op::Pause`] waits for.

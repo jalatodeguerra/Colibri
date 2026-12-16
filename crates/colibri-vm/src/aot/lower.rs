@@ -48,7 +48,12 @@ use crate::bytecode::{BufKind, Op, SyncKind};
 pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
     match k {
         Kind::Unit | Kind::Lit(_) => vec![],
-        Kind::Int | Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) => vec![I64],
+        Kind::Int
+        | Kind::Obj(_)
+        | Kind::List(_)
+        | Kind::Sync(_)
+        | Kind::Ring(_)
+        | Kind::Slot(_) => vec![I64],
         Kind::Float => vec![F64],
         Kind::F32 => vec![F32],
         Kind::Bool => vec![I8],
@@ -220,6 +225,11 @@ pub enum Mutation {
     RingNoPublish,
     /// A `Ring` push ignores a full ring and overwrites the oldest slot.
     RingIgnoreFull,
+    /// A `BufferSlot`'s `current()` is a view of the first half of the buffer (the length
+    /// halved: wrong, and still in bounds).
+    SlotShortView,
+    /// A `BufferSlot`'s `swapped()` answers the opposite.
+    SlotSwappedInverted,
 }
 
 impl<'a, 'b> Em<'a, 'b> {
@@ -986,7 +996,7 @@ impl<'a, 'b> Em<'a, 'b> {
             Kind::Float => self.ld(F64, flags(), base, off + ct.value_word),
             Kind::Int => self.ld(I64, flags(), base, off + ct.value_word),
             Kind::Bool => self.ld(I8, flags(), base, off + ct.value_byte),
-            Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) => {
+            Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) | Kind::Slot(_) => {
                 let w = self.ld(I64, flags(), base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
             }
@@ -1230,6 +1240,13 @@ impl<'a, 'b> Em<'a, 'b> {
             SyncKind::RingPush | SyncKind::RingPopInto | SyncKind::RingPopOr => {
                 unreachable!("a ring operation is lowered by `ring_op`")
             }
+            SyncKind::SlotPublish
+            | SyncKind::SlotCollect
+            | SyncKind::SlotLatch
+            | SyncKind::SlotCurrent
+            | SyncKind::SlotSwapped => {
+                unreachable!("a buffer slot operation is lowered by `slot_op`")
+            }
             SyncKind::ParamLen => {
                 let len = self.ld(
                     I64,
@@ -1423,6 +1440,60 @@ impl<'a, 'b> Em<'a, 'b> {
         self.b.switch_to_block(done);
         let r = self.b.block_params(done)[0];
         self.set(x, &result_kind, r);
+        Ok(())
+    }
+
+    // ---- BufferSlot[T] ----
+
+    /// `Op::Sync` of a `BufferSlot`, the audio side's reads: `swapped()` and `current()` are
+    /// plain loads of the words that the host's latch wrote on this thread before the call
+    /// (`colibri_core::sync::SlotBuf::latch`; design 8.4: the latch is the Rust layer's, once per
+    /// block, never inside compiled code). No allocation, no atomic access and nothing for TSan:
+    /// the edges are the latch's own atomics, in Rust. `latch`, `publish` and `collect` have no
+    /// compiled form (the analysis refuses them).
+    fn slot_op(&mut self, st: &[Slot], sk: SyncKind, x: Reg, h: Reg) -> Result<(), String> {
+        let Kind::Slot(elem) = *kind(st, h) else {
+            unreachable!("the analysis made r{h} a buffer slot")
+        };
+        let ct = self.ct;
+        let hv = self.get(st, h);
+        let payload = self.sync_payload(hv);
+        match sk {
+            SyncKind::SlotSwapped => {
+                let w = self.ld(I64, flags(), payload, ct.slot_swapped);
+                #[cfg(test)]
+                let cc = if self.mutation == Mutation::SlotSwappedInverted {
+                    IntCC::Equal
+                } else {
+                    IntCC::NotEqual
+                };
+                #[cfg(not(test))]
+                let cc = IntCC::NotEqual;
+                let b = self.b.ins().icmp_imm_u(cc, w, 0);
+                self.set(x, &Kind::Bool, b);
+            }
+            SyncKind::SlotCurrent => {
+                // The pair the latch left: the same view for the whole call (the buffer is not
+                // given back before the next latch, which is after the call). The frozen byte is
+                // 1: it is a `Slice`.
+                let ptr = self.ld(I64, flags(), payload, ct.slot_cur_ptr);
+                let len = self.ld(I64, flags(), payload, ct.slot_cur_len);
+                #[cfg(test)]
+                let len = if self.mutation == Mutation::SlotShortView {
+                    self.b.ins().ushr_imm_u(len, 1)
+                } else {
+                    len
+                };
+                let frozen = self.b.ins().iconst(I8, 1);
+                self.set_parts(x, &Kind::Buf(elem), &[ptr, len, frozen]);
+            }
+            _ => {
+                return Err(
+                    "the latch and the main thread's half of a buffer slot have no compiled form"
+                        .into(),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2203,6 +2274,17 @@ impl<'a, 'b> Em<'a, 'b> {
                 h,
                 a,
             } => self.ring_op(pc, st, sk, [x, h, a])?,
+            Op::Sync {
+                kind:
+                    sk @ (SyncKind::SlotPublish
+                    | SyncKind::SlotCollect
+                    | SyncKind::SlotLatch
+                    | SyncKind::SlotCurrent
+                    | SyncKind::SlotSwapped),
+                x,
+                h,
+                ..
+            } => self.slot_op(st, sk, x, h)?,
             Op::Sync { kind: sk, x, h, a } => self.sync_op(pc, st, sk, [x, h, a])?,
             Op::Builtin { base, site, .. } => {
                 let (which, _) = host::builtin_site(&self.an.chunk, site)?;

@@ -198,8 +198,13 @@ impl Chunk {
                 BufKind::BufLen => format!("BufLen r{x} r{b}"),
             },
             Op::Sync { kind, x, h, a } => match kind {
-                SyncKind::Load | SyncKind::ParamLen => format!("{kind:?} r{x} r{h}"),
-                SyncKind::Store => format!("Store r{h} r{a}"),
+                SyncKind::Load
+                | SyncKind::ParamLen
+                | SyncKind::SlotCollect
+                | SyncKind::SlotLatch
+                | SyncKind::SlotCurrent
+                | SyncKind::SlotSwapped => format!("{kind:?} r{x} r{h}"),
+                SyncKind::Store | SyncKind::SlotPublish => format!("{kind:?} r{h} r{a}"),
                 SyncKind::ParamSet => format!("ParamSet r{h} r{a} r{}", a + 1),
                 SyncKind::CompareExchange => format!("CompareExchange r{x} r{h} r{a} r{}", a + 1),
                 SyncKind::Swap

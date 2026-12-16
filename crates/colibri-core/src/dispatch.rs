@@ -164,6 +164,9 @@ pub fn runtime_key(v: &Value) -> Option<TypeKey> {
         Value::Sync(h) if h.kind() == crate::sync::KIND_RING => {
             TypeKey::Adt(colibri_check::types::RING_TYPE)
         }
+        Value::Sync(h) if h.kind() == crate::sync::KIND_BUFFER_SLOT => {
+            TypeKey::Adt(colibri_check::types::BUFFER_SLOT_TYPE)
+        }
         Value::Sync(_) => TypeKey::Adt(colibri_check::types::ATOMIC_TYPE),
         Value::Weak(_)
         | Value::Dyn(_)

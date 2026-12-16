@@ -173,7 +173,7 @@ mod activation {
     }
 
     /// The record of a build for the loaded program: the running layout, the activation plan
-    /// (`consts` are module values by name), no code. What `colibri build --clap` links into a
+    /// (`consts` are module values by name), no code. What a plug-in host's build links into a
     /// plugin, minus the functions.
     fn record(vm: &colibri::Vm, consts: &[&str]) -> Vec<u8> {
         record_with_shims(vm, consts, &[0; 4])

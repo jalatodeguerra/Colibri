@@ -49,6 +49,7 @@ pub(super) enum LoadMode {
     Session,
 }
 
+#[cfg(feature = "activate")]
 mod activate;
 mod builder;
 mod event_loop;
@@ -60,10 +61,12 @@ mod session;
 mod testing;
 mod worker;
 
+#[cfg(feature = "activate")]
 pub use activate::{
     ActivateError, ActivateReason, Activation, ActivationPlan, ActivationStats, HashMismatch,
     ParamPlan, PlanError, ProgramId, RtShim, ShimTy, check_handle_param, plan_of, program_id,
 };
+#[cfg(feature = "activate")]
 pub use activate::{QuiesceError, QuiesceReport};
 pub use builder::VmBuilder;
 pub use main_loop::{Failed, LoopWaker, MainLoop, MainLoopError, RemoteLoop, Step};

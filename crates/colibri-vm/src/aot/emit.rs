@@ -123,9 +123,9 @@ pub enum Exports {
     Dynamic,
 }
 
-/// An entry of the program that the embedder calls: `key` and `role` are the embedder's (for
-/// `clap.Processor`: the class's `TypeId` and the role `process` or `reset`), `root` is the
-/// function the entry stands for, and is compiled with everything it calls.
+/// An entry of the program that the embedder calls: `key` and `role` are the embedder's (for a
+/// processor interface the host package declares: the class's `TypeId` and the role `process` or
+/// `reset`), `root` is the function the entry stands for, and is compiled with everything it calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntrySpec {
     pub key: u64,

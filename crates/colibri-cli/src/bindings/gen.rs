@@ -373,8 +373,8 @@ pub(super) const ENGINE_CRATES: &[&str] = &[
 /// at all: their API is not the embedding API (`colibri-core` and `colibri-vm` are not
 /// published; `colibri-ffi` is reached through the runtime's `ffi` feature). They are in the
 /// runner's tree through `colibri-runtime`, so a second copy is still refused in the lock.
-/// `colibri-rt-abi` is the ABI of compiled `@realtime` code, reached through `colibri-vm`'s
-/// `aot` feature.
+/// `colibri-rt-abi` is the ABI of compiled `@realtime` code, reached through `colibri-runtime`'s
+/// `activate` feature (a plain runner does not have it).
 pub(super) const INTERNAL_ENGINE_CRATES: &[&str] = &[
     "colibri-core",
     "colibri-vm",

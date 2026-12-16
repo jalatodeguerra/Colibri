@@ -89,6 +89,7 @@ mod render;
 mod repl;
 mod repl_input;
 mod ringval;
+mod slotval;
 mod syncval;
 #[doc(hidden)]
 pub mod tasks;
@@ -378,6 +379,8 @@ pub use colibri_core::external::Completer;
 pub use colibri_core::leaks::Leak;
 pub use colibri_core::mem::CountingAlloc;
 pub use colibri_core::ordered::{prime_table_seed, set_table_seed};
+/// The refusals of [`BufferSlot`]'s calls.
+pub use colibri_core::sync::{SlotBusy, SlotError};
 pub use colibri_syntax::{Diagnostic, Severity, SourceMap, Span};
 #[doc(hidden)]
 pub use colibri_vm::{
@@ -395,6 +398,7 @@ pub use ctx::Incomplete;
 pub use ctx::{Caller, Ctx, Cx, raised_message};
 pub use numbuf::{BufferError, NumBuffer, Sample, Slice, SliceMut};
 pub use ringval::Ring;
+pub use slotval::BufferSlot;
 pub use syncval::{Atomic, AtomicScalar, ParamValues};
 /// The default of [`VmBuilder::native_stack_budget`]: 1 MiB.
 pub const DEFAULT_NATIVE_STACK_BUDGET: usize = colibri_vm::DEFAULT_NATIVE_STACK_BUDGET;
@@ -408,6 +412,7 @@ pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplErrorKind, ReplOutput, ReplValue};
 pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
+#[cfg(feature = "activate")]
 pub use vm::{
     ActivateError, ActivateReason, Activation, ActivationPlan, ActivationStats, HashMismatch,
     ParamPlan, PlanError, ProgramId, RtShim, ShimTy, check_handle_param, plan_of, program_id,
@@ -417,6 +422,7 @@ pub use vm::{
     MainLoop, MainLoopError, Module, Quiescence, RemoteLoop, SessionCheck, SessionError, Step,
     TestInfo, Vm, VmBuilder,
 };
+#[cfg(feature = "activate")]
 pub use vm::{QuiesceError, QuiesceReport};
 
 /// Initialises, now and on this thread, the process-wide state that the engine otherwise builds

@@ -1,0 +1,43 @@
+// Every element type, through a hot loop of publishes and latches: the same answer in every tier.
+fn sum_f32(s: Slice[f32]) -> float {
+    let mut t = 0.0
+    for i in 0..s.len() { t += float(s[i]) }
+    return t
+}
+
+fn main() {
+    let f32s = BufferSlot[f32]()
+    let f64s = BufferSlot[float]()
+    let i32s = BufferSlot[i32]()
+    let ints = BufferSlot[int]()
+    let u8s = BufferSlot[u8]()
+    let mut total = 0.0
+    for round in 0..50 {
+        let a = Buffer[f32](4)
+        let b = Buffer[float](3)
+        let c = Buffer[i32](2)
+        let d = Buffer[int](2)
+        let e = Buffer[u8](5)
+        a.fill(f32(round))
+        b.fill(float(round) * 0.5)
+        c.fill(i32(round))
+        d.fill(round * 3)
+        e.fill(u8(round))
+        f32s.publish(a)
+        f64s.publish(b)
+        i32s.publish(c)
+        ints.publish(d)
+        u8s.publish(e)
+        if f32s.latch() { total += sum_f32(f32s.current()) }
+        if f64s.latch() { total += f64s.current()[2] }
+        if i32s.latch() { total += float(i32s.current()[1]) }
+        if ints.latch() { total += float(ints.current()[0]) }
+        if u8s.latch() { total += float(u8s.current()[4]) }
+        if round % 3 == 0 {
+            total += float(f32s.collect() + f64s.collect() + i32s.collect() + ints.collect() + u8s.collect())
+        }
+    }
+    print(total)
+}
+
+// expect: 11877.5

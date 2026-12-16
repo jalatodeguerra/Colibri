@@ -2,7 +2,9 @@
 //! constructors, the methods each type has, and what they are not.
 
 use colibri_check::hir::*;
-use colibri_check::types::{ATOMIC_TYPE, FIRST_USER_TYPE, PARAM_VALUES_TYPE, RING_TYPE};
+use colibri_check::types::{
+    ATOMIC_TYPE, BUFFER_SLOT_TYPE, FIRST_USER_TYPE, PARAM_VALUES_TYPE, RING_TYPE,
+};
 use colibri_syntax::{FileId, parse_file};
 
 struct Found {
@@ -46,7 +48,7 @@ fn error(src: &str) -> (String, String) {
 fn builtins(p: &Program, f: &str) -> Vec<Builtin> {
     let id = p.fn_by_name(f).expect("function exists");
     let text = format!("{:?}", p.fns[id.0 as usize].body);
-    const ALL: [Builtin; 10] = [
+    const ALL: [Builtin; 16] = [
         Builtin::AtomicNew,
         Builtin::AtomicLoad,
         Builtin::AtomicStore,
@@ -57,6 +59,12 @@ fn builtins(p: &Program, f: &str) -> Vec<Builtin> {
         Builtin::ParamsGet,
         Builtin::ParamsSet,
         Builtin::ParamsLen,
+        Builtin::SlotNew,
+        Builtin::SlotPublish,
+        Builtin::SlotCollect,
+        Builtin::SlotLatch,
+        Builtin::SlotCurrent,
+        Builtin::SlotSwapped,
     ];
     let mut found: Vec<(usize, Builtin)> = Vec::new();
     for b in ALL {
@@ -85,12 +93,15 @@ fn the_prelude_classes_have_their_own_ids_after_the_slices() {
     assert_eq!(p.types[RING_TYPE.0 as usize].name, "Ring");
     assert_eq!(p.types[RING_TYPE.0 as usize].params.len(), 1);
     assert_eq!(PARAM_VALUES_TYPE.0 + 1, RING_TYPE.0);
-    assert_eq!(RING_TYPE.0 + 1, FIRST_USER_TYPE);
+    assert_eq!(p.types[BUFFER_SLOT_TYPE.0 as usize].name, "BufferSlot");
+    assert_eq!(p.types[BUFFER_SLOT_TYPE.0 as usize].params.len(), 1);
+    assert_eq!(RING_TYPE.0 + 1, BUFFER_SLOT_TYPE.0);
+    assert_eq!(BUFFER_SLOT_TYPE.0 + 1, FIRST_USER_TYPE);
 }
 
 #[test]
 fn the_names_are_reserved() {
-    for name in ["Atomic", "ParamValues", "Ring"] {
+    for name in ["Atomic", "ParamValues", "Ring", "BufferSlot"] {
         let (message, _) = error(&format!("struct {name} {{ x: int }}\nfn main() {{}}\n"));
         assert_eq!(
             message,
@@ -248,4 +259,71 @@ fn a_handle_crosses_to_a_thread_task() {
     program(
         "fn main() {\n let a = Atomic[int](0)\n let t = task.run(fn() => a.fetch_add(1))\n print(t.join())\n}\n",
     );
+}
+
+// ---- BufferSlot[T] (row 10 part 2) ----
+
+#[test]
+fn the_slot_methods_become_their_builtins() {
+    let p = program(
+        "fn main() {\n let s = BufferSlot[float]()\n let b = Buffer[float](2)\n s.publish(b)\n print(s.latch())\n print(s.swapped())\n let c = s.current()\n print(c.len())\n print(s.collect())\n}\n",
+    );
+    assert_eq!(
+        builtins(&p, "main"),
+        [
+            Builtin::SlotNew,
+            Builtin::SlotPublish,
+            Builtin::SlotLatch,
+            Builtin::SlotSwapped,
+            Builtin::SlotCurrent,
+            Builtin::SlotCollect,
+        ]
+    );
+}
+
+#[test]
+fn the_slot_methods_have_the_types_of_the_design() {
+    // `current()` is a `Slice` of the slot's element, `latch` and `swapped` are bools and
+    // `collect` is an int.
+    program(
+        "fn f(s: BufferSlot[f32]) -> bool {\n let c: Slice[f32] = s.current()\n let n: int = s.collect()\n return s.latch() && s.swapped() && n >= 0 && c.len() >= 0\n}\n",
+    );
+    for elem in ["f32", "float", "i32", "int", "u8"] {
+        program(&format!(
+            "fn f(s: BufferSlot[{elem}], b: Buffer[{elem}]) {{\n s.publish(b)\n}}\n"
+        ));
+    }
+    // A buffer of another element is not published.
+    let (m, _) = error("fn f(s: BufferSlot[float], b: Buffer[int]) {\n s.publish(b)\n}\n");
+    assert!(m.contains("Buffer[float]"), "{m}");
+    // A view cannot be published: it is not a buffer.
+    let (m, _) = error("fn f(s: BufferSlot[float], v: Slice[float]) {\n s.publish(v)\n}\n");
+    assert!(m.contains("Buffer[float]"), "{m}");
+    // The audio side's methods take nothing.
+    let (m, _) = error("fn f(s: BufferSlot[float]) {\n s.latch(1)\n}\n");
+    assert!(m.contains("argument"), "{m}");
+    // And there is no other method.
+    let (m, _) = error("fn f(s: BufferSlot[float]) {\n s.push(1)\n}\n");
+    assert!(m.contains("push"), "{m}");
+}
+
+#[test]
+fn the_slot_constructor_refuses_what_it_cannot_make() {
+    let (m, h) = error("fn main() {\n let s = BufferSlot()\n}\n");
+    assert_eq!(m, "`BufferSlot` needs its element type to be made");
+    assert!(h.contains("BufferSlot[float]()"), "{h}");
+    let (m, _) = error("fn main() {\n let s = BufferSlot[float](4)\n}\n");
+    assert!(m.contains("takes no arguments"), "{m}");
+    for elem in ["str", "bool", "List[int]"] {
+        let (m, _) = error(&format!(
+            "fn main() {{\n let s = BufferSlot[{elem}]()\n}}\n"
+        ));
+        assert!(m.contains("cannot hold"), "{elem}: {m}");
+    }
+    // The five element types of a `Buffer` are made.
+    for elem in ["f32", "float", "i32", "int", "u8"] {
+        program(&format!(
+            "fn main() {{\n let s = BufferSlot[{elem}]()\n}}\n"
+        ));
+    }
 }

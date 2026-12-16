@@ -25,8 +25,9 @@ use colibri_syntax::{Diagnostic, SourceMap, Span};
 
 use crate::hir::*;
 use crate::types::{
-    ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE, RING_TYPE,
-    SLICE_MUT_TYPE, SLICE_TYPE, Ty, TypeId, is_buffer_family, is_slice_type,
+    ATOMIC_TYPE, BUFFER_SLOT_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE,
+    PARAM_VALUES_TYPE, RING_TYPE, SLICE_MUT_TYPE, SLICE_TYPE, Ty, TypeId, is_buffer_family,
+    is_slice_type,
 };
 
 /// A milestone of the design (section 11): the compiler that lowers a form exists from that
@@ -82,6 +83,9 @@ pub enum Form {
     /// `Ring[T]` (`try_push_from`, `try_pop_into`, `try_pop_or`): the queue of design 8.4, never
     /// its construction.
     Ring,
+    /// `BufferSlot[T]` (`current`, `swapped`): the audio side's reads of the buffer swap of
+    /// design 8.4, never its construction, `publish`, `collect` or `latch`.
+    BufferSlot,
     /// `let` bindings and reassignment of locals of a reference type.
     RefLocals,
     /// `f32` and the narrow integer types as values, locals and arithmetic.
@@ -114,7 +118,7 @@ pub enum Form {
 
 impl Form {
     /// Every form, in the order of the enum.
-    pub const ALL: [Form; 21] = [
+    pub const ALL: [Form; 22] = [
         Form::Scalars,
         Form::ForRange,
         Form::ForList,
@@ -122,6 +126,7 @@ impl Form {
         Form::Buffers,
         Form::Sync,
         Form::Ring,
+        Form::BufferSlot,
         Form::RefLocals,
         Form::NarrowNum,
         Form::Coercions,
@@ -147,6 +152,7 @@ impl Form {
             | Form::Buffers
             | Form::Sync
             | Form::Ring
+            | Form::BufferSlot
             | Form::RefLocals
             | Form::Coercions
             | Form::ClassFields
@@ -173,6 +179,7 @@ impl Form {
             Form::Buffers => "Buffer, Slice, SliceMut",
             Form::Sync => "Atomic, ParamValues",
             Form::Ring => "Ring",
+            Form::BufferSlot => "BufferSlot",
             Form::RefLocals => "locals of a reference type",
             Form::NarrowNum => "f32 and narrow integers",
             Form::Coercions => "f32 to float, buffer to view",
@@ -237,6 +244,11 @@ pub enum Kind {
     BufferNew,
     /// `Atomic[T](v)`, `ParamValues(n)` and `Ring[T](capacity: n)`: they allocate the shared state.
     SyncNew,
+    /// `BufferSlot.publish`, `collect` and `latch`: what moves a buffer from one side to the
+    /// other. The main thread publishes and collects (a buffer moves into a shared block, the
+    /// ones given back are freed), and the host latches every slot before each block: a latch
+    /// inside the block would give back the buffer that a slice from `current()` still reads.
+    SlotSwap,
     /// `Channel`, `Mutex`, `Shared`, `task.run`, `go`, `wait*`, `join`, `recv`, `send`.
     Blocking,
     /// A write of a reference to a class field or a container element.
@@ -294,6 +306,7 @@ impl Kind {
             Kind::Clone => "clone",
             Kind::BufferNew => "buffer_new",
             Kind::SyncNew => "sync_new",
+            Kind::SlotSwap => "slot_swap",
             Kind::Blocking => "blocking",
             Kind::RefWrite => "ref_write",
             Kind::Pattern => "pattern",
@@ -316,7 +329,7 @@ impl Kind {
     }
 
     /// Every kind, in the order of the enum.
-    pub const ALL: [Kind; 33] = [
+    pub const ALL: [Kind; 34] = [
         Kind::NotYet,
         Kind::StringBuilding,
         Kind::ObjectNew,
@@ -337,6 +350,7 @@ impl Kind {
         Kind::Clone,
         Kind::BufferNew,
         Kind::SyncNew,
+        Kind::SlotSwap,
         Kind::Blocking,
         Kind::RefWrite,
         Kind::Pattern,
@@ -402,6 +416,9 @@ impl Kind {
             Kind::BufferNew => "allocate buffers at `activate` and pass them in",
             Kind::SyncNew => {
                 "make the `Atomic`, the `ParamValues` or the `Ring` at `activate` (the host's `Link` hands them out) and keep it in a field"
+            }
+            Kind::SlotSwap => {
+                "`publish` and `collect` run on the main thread (in `on_main` or at `activate`) and the host latches every `BufferSlot` before each block; `@realtime` code reads the latched buffer with `current()` and `swapped()`"
             }
             Kind::Blocking => {
                 "use `Atomic`, `Ring` and the buffer swap to talk to the main thread; never wait"
@@ -1063,9 +1080,13 @@ fn is_user_type(program: &Program, id: TypeId) -> bool {
         || is_sync_type(id)
 }
 
-/// Whether `id` is `Atomic`, `ParamValues` or `Ring`: the core `Value::Sync` handles.
+/// Whether `id` is `Atomic`, `ParamValues`, `Ring` or `BufferSlot`: the core `Value::Sync`
+/// handles.
 fn is_sync_type(id: TypeId) -> bool {
-    matches!(id, ATOMIC_TYPE | PARAM_VALUES_TYPE | RING_TYPE)
+    matches!(
+        id,
+        ATOMIC_TYPE | PARAM_VALUES_TYPE | RING_TYPE | BUFFER_SLOT_TYPE
+    )
 }
 
 /// Whether a value of `id` is a class object of Colibri code (`Value::Obj`): the only payload
@@ -2434,6 +2455,22 @@ impl<'a> Walker<'a> {
                 Kind::SyncNew,
                 span,
                 "creating a `Ring` allocates its slots and is refused".to_string(),
+            ),
+            SlotCurrent | SlotSwapped => self.allow(Form::BufferSlot, span),
+            SlotPublish | SlotCollect => self.refuse(
+                Kind::SlotSwap,
+                span,
+                "`publish` and `collect` of a `BufferSlot` are the main thread's".to_string(),
+            ),
+            SlotLatch => self.refuse(
+                Kind::SlotSwap,
+                span,
+                "`latch` of a `BufferSlot` is the host's, before the block: inside it, it would give back the buffer that a slice from `current()` still reads".to_string(),
+            ),
+            SlotNew => self.refuse(
+                Kind::SyncNew,
+                span,
+                "creating a `BufferSlot` allocates and is refused".to_string(),
             ),
             AtomicNew | ParamsNew => self.refuse(
                 Kind::SyncNew,

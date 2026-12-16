@@ -140,13 +140,13 @@ pub unsafe extern "C" fn rt_gcd(io: *mut IoBlock, a: i64, b: i64) -> i64 {
 
 // ---- the buffer kernels ----
 //
-// Raw pointers throughout: the host may hand the same memory as input and output (CLAP's
-// in-place processing), and a reference to it would claim it exclusive. Every access is an
-// unaligned read or write, so a host that hands a view whose pointer is aligned only to the
-// element is still sound (the loads compile to the same instructions on the targets). The
-// element arithmetic is the interpreter's (`colibri_core::buf`): an `f32` element is widened to
-// `f64`, combined there and rounded back, an `f64` one is combined as it is, and the product
-// `src[i] * k` is formed before it is added.
+// Raw pointers throughout: the host may hand the same memory as input and output (a plug-in
+// format's in-place processing), and a reference to it would claim it exclusive. Every access is an
+// unaligned read or write, so a host that hands a view whose pointer is aligned only to the element
+// is still sound (the loads compile to the same instructions on the targets). The element
+// arithmetic is the interpreter's (`colibri_core::buf`): an `f32` element is widened to `f64`,
+// combined there and rounded back, an `f64` one is combined as it is, and the product `src[i] * k`
+// is formed before it is added.
 
 /// The bytes of one element of `elem`, `None` for a number that is no element kind.
 const fn elem_size(elem: u32) -> Option<usize> {

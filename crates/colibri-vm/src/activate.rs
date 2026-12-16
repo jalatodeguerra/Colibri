@@ -1,16 +1,16 @@
 //! `activate`: the hand-over of a processor graph to compiled code (real-time design 8.3; plan
 //! row 12, parts 1 and 2).
 //!
-//! It is built in every configuration: the walk needs no compiler. A runner (a plugin's host
-//! without the `aot` feature) has no `Program`, and activates from **the object record** the
-//! build linked into the plugin ([`activate_record`]): the record carries an activation plan
-//! ([`Plan`]: the class names and field names, each field's [`Expect`] or the reason its declared
-//! type is refused, the implementation table, the const table) and the layout numbers the
-//! compiled code was built against, which the runner compares with its own binary's before
-//! anything is walked ([`check_layout`]: the `IoBlock` abi and size, then every number and the
-//! hash; a mismatch is [`Reason::Layout`]). [`activate`] is the same walk over the plan of a
-//! loaded program (embedders and tests); in a test build it encodes and decodes that plan and
-//! asserts the round trip, so the two paths cannot drift apart.
+//! It is built with the `activate` feature (which `aot` includes): the walk needs no compiler. A
+//! runner (a plugin's host with `activate` and without the `aot` feature) has no `Program`, and
+//! activates from **the object record** the build linked into the plugin ([`activate_record`]): the
+//! record carries an activation plan ([`Plan`]: the class names and field names, each field's
+//! [`Expect`] or the reason its declared type is refused, the implementation table, the const
+//! table) and the layout numbers the compiled code was built against, which the runner compares
+//! with its own binary's before anything is walked ([`check_layout`]: the `IoBlock` abi and size,
+//! then every number and the hash; a mismatch is [`Reason::Layout`]). [`activate`] is the same walk
+//! over the plan of a loaded program (embedders and tests); in a test build it encodes and decodes
+//! that plan and asserts the round trip, so the two paths cannot drift apart.
 //!
 //! **A field is refused by its declared type, up front.** The plan decides each field's promise
 //! from the declared type alone, so a class that declares a field of a refused type (a `Map`, a
@@ -86,8 +86,8 @@ use std::rc::Rc;
 
 use colibri_check::hir::{FieldDef, Program, TypeDefKind};
 use colibri_check::types::{
-    ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE, RING_TYPE,
-    Ty, TypeId, VARIANT_NONE, VARIANT_SOME, is_slice_type,
+    ATOMIC_TYPE, BUFFER_SLOT_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE,
+    PARAM_VALUES_TYPE, RING_TYPE, Ty, TypeId, VARIANT_NONE, VARIANT_SOME, is_slice_type,
 };
 use colibri_core::buf::ElemKind;
 use colibri_core::dispatch::Tables;
@@ -246,6 +246,8 @@ pub enum Reason {
     /// A `Ring` whose slots are not those of the declared element type (another number of words
     /// or another kind of word, or a scalar where a class is declared).
     WrongRingShape { expected: String, found: String },
+    /// A `BufferSlot` of another element type than the declared one.
+    WrongSlotElem { expected: String, found: String },
     /// A handle of a type with no compiled form (an `Atomic` of something but `bool`, `int`,
     /// `float`).
     UnsupportedHandle(String),
@@ -340,6 +342,10 @@ impl fmt::Display for Reason {
             Reason::WrongRingShape { expected, found } => write!(
                 f,
                 "holds a `Ring` of {found}, the declared type needs {expected}"
+            ),
+            Reason::WrongSlotElem { expected, found } => write!(
+                f,
+                "holds a `BufferSlot` of `{found}` buffers, the declared type needs `{expected}`"
             ),
             Reason::UnsupportedHandle(ty) => {
                 write!(f, "`{ty}` has no compiled form")
@@ -448,6 +454,22 @@ pub enum Expect {
     /// A `Ring` handle whose slots are `count` words (plus 256 for a class element), the kind of
     /// each as two bits of `codes` (`colibri_core::sync::RingShape::decode`).
     Ring { count: u32, codes: u64 },
+    /// A `BufferSlot` handle whose buffers have this element type (the number of
+    /// `colibri_core::buf::ElemKind`).
+    Slot(ElemKind),
+}
+
+/// The element type a `BufferSlot[T]` of type `ty` must have (design 8.4: the five buffer
+/// element types), or why the type has no compiled form.
+fn slot_expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
+    let Ty::Adt(_, args) = ty else {
+        return Err(Reason::UnsupportedHandle(ty.render(&program.types)));
+    };
+    args.first()
+        .and_then(colibri_check::types::buffer_elem_code)
+        .and_then(ElemKind::from_u8)
+        .map(Expect::Slot)
+        .ok_or_else(|| Reason::UnsupportedHandle(ty.render(&program.types)))
 }
 
 /// The slot shape a `Ring[T]` of type `ty` must have, as the two numbers of [`Expect::Ring`], or
@@ -513,6 +535,7 @@ pub fn handle_kind(ty: &Ty) -> Option<u32> {
         },
         Ty::Adt(PARAM_VALUES_TYPE, _) => Some(KIND_PARAMS),
         Ty::Adt(RING_TYPE, _) => Some(colibri_core::sync::KIND_RING),
+        Ty::Adt(BUFFER_SLOT_TYPE, _) => Some(colibri_core::sync::KIND_BUFFER_SLOT),
         _ => None,
     }
 }
@@ -559,6 +582,7 @@ pub fn expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
         }
         Ty::Adt(id, _) if is_slice_type(*id) => return refused("a lent slice"),
         Ty::Adt(id, _) if *id == RING_TYPE => ring_expectation(program, ty)?,
+        Ty::Adt(id, _) if *id == BUFFER_SLOT_TYPE => slot_expectation(program, ty)?,
         Ty::Adt(id, _) if *id == ATOMIC_TYPE || *id == PARAM_VALUES_TYPE => match handle_kind(ty) {
             Some(k) => Expect::Handle(k),
             None => return Err(Reason::UnsupportedHandle(ty.render(&program.types))),
@@ -679,6 +703,8 @@ struct Walk<'a> {
     index: HashMap<usize, usize>,
     todo: Vec<usize>,
     patches: Vec<Patch>,
+    /// The `BufferSlot`s the walk met, once each: what the audio side latches at every block.
+    slots: Vec<std::sync::Arc<colibri_core::sync::SlotBuf>>,
     /// See [`ActivateOptions::share_frozen_lists`].
     #[cfg(test)]
     share_lists: bool,
@@ -988,6 +1014,31 @@ impl<'a> Walk<'a> {
                     at,
                     Reason::WrongHandleKind {
                         expected: *want,
+                        found: h.kind(),
+                    },
+                )),
+                _ => Err(self.mismatch(at, &v, ty)),
+            },
+            Expect::Slot(elem) => match &v {
+                Value::Sync(h) if h.kind() == colibri_core::sync::KIND_BUFFER_SLOT => {
+                    match slot_elem_problem(h, *elem) {
+                        None => {
+                            if let Some(s) = h.slot_arc()
+                                && !self.slots.iter().any(|t| std::sync::Arc::ptr_eq(t, &s))
+                            {
+                                self.slots.push(s);
+                            }
+                            Ok(v.clone())
+                        }
+                        Some((expected, found)) => {
+                            Err(self.err(at, Reason::WrongSlotElem { expected, found }))
+                        }
+                    }
+                }
+                Value::Sync(h) => Err(self.err(
+                    at,
+                    Reason::WrongHandleKind {
+                        expected: colibri_core::sync::KIND_BUFFER_SLOT,
                         found: h.kind(),
                     },
                 )),
@@ -1442,6 +1493,8 @@ struct Live {
     /// The block points into this vector, whose buffer does not move while the token lives.
     const_entries: Vec<ConstEntry>,
     guards: Vec<GuardRecord>,
+    /// The graph's buffer slots (see [`Activation::slots`]).
+    slots: Vec<std::sync::Arc<colibri_core::sync::SlotBuf>>,
     /// What the replacements took out of the graph (the frozen sources, the boxed `Option`s):
     /// released at `deactivate`, so that no `Drop` hook runs between `quiesce` and the hand-over.
     displaced: Vec<Value>,
@@ -1509,6 +1562,12 @@ impl Activation {
         self.live.as_ref().map_or(&[], |l| &l.const_entries)
     }
 
+    /// The `BufferSlot`s the walk met, once each (design 8.3: "the walk records every
+    /// `BufferSlot`"): the list the audio side latches before every block.
+    pub fn slots(&self) -> &[std::sync::Arc<colibri_core::sync::SlotBuf>] {
+        self.live.as_ref().map_or(&[], |l| &l.slots)
+    }
+
     /// Every private frozen copy, in the order they were made.
     pub fn copies(&self) -> &[Value] {
         self.live.as_ref().map_or(&[], |l| &l.copies)
@@ -1563,10 +1622,12 @@ impl Activation {
             const_table,
             const_entries,
             guards,
+            slots,
             displaced,
         } = live;
         // The extra references first, so that the root's release is the last one of the graph.
         drop(guards);
+        drop(slots);
         drop(const_table);
         drop(const_entries);
         if machine.refused {
@@ -1856,6 +1917,7 @@ struct Parts {
     const_table: Vec<Value>,
     const_entries: Vec<ConstEntry>,
     guards: Vec<GuardRecord>,
+    slots: Vec<std::sync::Arc<colibri_core::sync::SlotBuf>>,
     displaced: Vec<Value>,
     root_type: TypeId,
     root_addr: usize,
@@ -1871,6 +1933,7 @@ impl Parts {
                 const_table: self.const_table,
                 const_entries: self.const_entries,
                 guards: self.guards,
+                slots: self.slots,
                 displaced: self.displaced,
             }),
             root_type: self.root_type,
@@ -1951,6 +2014,7 @@ fn try_activate(
         index: HashMap::new(),
         todo: Vec::new(),
         patches: Vec::new(),
+        slots: Vec::new(),
         #[cfg(test)]
         share_lists: opts.share_frozen_lists,
     };
@@ -2037,6 +2101,7 @@ fn finish(
         copier,
         nodes,
         patches,
+        slots,
         ..
     } = walk;
     let mut displaced = Vec::new();
@@ -2079,6 +2144,7 @@ fn finish(
         const_table,
         const_entries,
         guards,
+        slots,
         displaced,
         root_type: class,
         root_addr,
@@ -2104,6 +2170,20 @@ fn keep_displaced(displaced: &mut Vec<Value>, old: Value, new_at: Option<usize>)
     let same_payload = new_at.is_some() && is_boxed_some(&old).and_then(addr_of) == new_at;
     if !same_payload {
         displaced.push(old);
+    }
+}
+
+/// `None` when the buffers of the slot in `h` have the element type `want`; else the two types.
+fn slot_elem_problem(
+    h: &colibri_core::sync::SyncHandle,
+    want: ElemKind,
+) -> Option<(String, String)> {
+    match h.slot_arc().map(|s| s.elem()) {
+        Some(have) if have == want => None,
+        have => Some((
+            want.name().to_string(),
+            have.map_or_else(|| "no slot".to_string(), |e| e.name().to_string()),
+        )),
     }
 }
 
@@ -2169,6 +2249,26 @@ pub fn check_handle_param(
     };
     let want = match &param.expect {
         Ok(Expect::Handle(k)) => *k,
+        Ok(Expect::Slot(elem)) => {
+            return match v {
+                Value::Sync(h) if h.kind() == colibri_core::sync::KIND_BUFFER_SLOT => {
+                    match slot_elem_problem(h, *elem) {
+                        None => Ok(()),
+                        Some((expected, found)) => {
+                            Err(fail(Reason::WrongSlotElem { expected, found }))
+                        }
+                    }
+                }
+                Value::Sync(h) => Err(fail(Reason::WrongHandleKind {
+                    expected: colibri_core::sync::KIND_BUFFER_SLOT,
+                    found: h.kind(),
+                })),
+                other => Err(fail(Reason::WrongTag {
+                    expected: param.ty.clone(),
+                    found: tag_name(other),
+                })),
+            };
+        }
         Ok(Expect::Ring { count, codes }) => {
             return match v {
                 Value::Sync(h) if h.kind() == colibri_core::sync::KIND_RING => {

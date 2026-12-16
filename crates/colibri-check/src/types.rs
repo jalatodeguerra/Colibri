@@ -109,6 +109,7 @@ pub fn prelude_class_maker(id: TypeId) -> Option<&'static str> {
         ATOMIC_TYPE => Some("`Atomic[T](value)`"),
         PARAM_VALUES_TYPE => Some("`ParamValues(n)`"),
         RING_TYPE => Some("`Ring[T](capacity: n)`"),
+        BUFFER_SLOT_TYPE => Some("`BufferSlot[T]()`"),
         _ => None,
     }
 }
@@ -163,6 +164,11 @@ pub const PARAM_VALUES_TYPE: TypeId = TypeId(39);
 /// fields are those. A reference type, declared in the prelude like `Atomic`.
 pub const RING_TYPE: TypeId = TypeId(40);
 
+/// The built-in `BufferSlot[T]` (real-time design 8.4): a handle on a buffer swap, the main side
+/// publishes a whole `Buffer[T]` and the audio side latches the newest one and reads it as a
+/// `Slice[T]`. `T` is a buffer element type. A reference type, declared in the prelude like `Ring`.
+pub const BUFFER_SLOT_TYPE: TypeId = TypeId(41);
+
 /// The most fields a class has to be the element of a `Ring` (two bits of the shape word each).
 pub const RING_MAX_FIELDS: usize = 30;
 
@@ -178,7 +184,7 @@ pub fn atomic_kind_code(elem: &Ty) -> Option<u8> {
 }
 
 /// The first id a user-defined type can have.
-pub const FIRST_USER_TYPE: u32 = 41;
+pub const FIRST_USER_TYPE: u32 = 42;
 /// The index of `ok` in the prelude `Result`.
 pub const VARIANT_OK: u32 = 0;
 /// The index of `err` in the prelude `Result`.

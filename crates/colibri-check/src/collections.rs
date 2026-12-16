@@ -113,7 +113,14 @@ impl FnCtx<'_, '_> {
                 };
                 if !matches!(
                     id.name.as_str(),
-                    "List" | "Map" | "Set" | "Channel" | "Buffer" | "Atomic" | "Ring"
+                    "List"
+                        | "Map"
+                        | "Set"
+                        | "Channel"
+                        | "Buffer"
+                        | "Atomic"
+                        | "Ring"
+                        | "BufferSlot"
                 ) || self.lookup_local(&id.name).is_some()
                     || self.ck.values.contains_key(&id.name)
                 {
@@ -130,6 +137,9 @@ impl FnCtx<'_, '_> {
                 }
                 if id.name == "Ring" {
                     return Some(self.check_ring_new(callee, args, span));
+                }
+                if id.name == "BufferSlot" {
+                    return Some(self.check_buffer_slot_new(callee, args, span));
                 }
                 Some(self.check_empty_constructor(callee, &id.name, args, span))
             }
@@ -172,6 +182,17 @@ impl FnCtx<'_, '_> {
                         self.ck.report(
                             Diagnostic::error("`Ring` needs its type to be made", callee.span)
                                 .with_hint("write the type: `Ring[float](capacity: 256)`"),
+                        );
+                        Some(self.error_expr(span))
+                    }
+                    "BufferSlot" => {
+                        self.check_args_loosely(args);
+                        self.ck.report(
+                            Diagnostic::error(
+                                "`BufferSlot` needs its element type to be made",
+                                callee.span,
+                            )
+                            .with_hint("write the type: `BufferSlot[float]()`"),
                         );
                         Some(self.error_expr(span))
                     }
@@ -554,6 +575,50 @@ impl FnCtx<'_, '_> {
             |this: &mut Self, v: i64| this.mk(hir::ExprKind::Lit(hir::Lit::Int(v)), Ty::INT, span);
         let (count, codes) = (lit(self, shape.0), lit(self, shape.1));
         self.builtin_call(Builtin::RingNew, vec![cap, count, codes], ty, span)
+    }
+
+    /// `BufferSlot[T]()` (real-time design 8.4): a buffer swap with nothing published. `T` is a
+    /// buffer element type. A plug-in's slots come from the host (`Link`); this makes one for
+    /// tests and plain programs.
+    fn check_buffer_slot_new(&mut self, callee: &ast::Expr, args: &[ast::Arg], span: Span) -> Expr {
+        let Some(texpr) = expr_as_type(callee) else {
+            self.check_args_loosely(args);
+            self.ck
+                .report(Diagnostic::error("expected a type here", callee.span));
+            return self.error_expr(span);
+        };
+        let ty = self.ck.resolve_type(&texpr);
+        let Ty::Adt(crate::types::BUFFER_SLOT_TYPE, a) = &ty else {
+            self.check_args_loosely(args);
+            if !ty.is_error() {
+                self.ck.report(Diagnostic::error(
+                    "`BufferSlot` takes one type: the type of the elements of its buffers",
+                    callee.span,
+                ));
+            }
+            return self.error_expr(span);
+        };
+        let Some(code) = a.first().and_then(crate::types::buffer_elem_code) else {
+            self.check_args_loosely(args);
+            return self.error_expr(span);
+        };
+        if !args.is_empty() {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error(
+                    format!("`BufferSlot` takes no arguments, found {}", args.len()),
+                    span,
+                )
+                .with_hint("write `BufferSlot[float]()`"),
+            );
+            return self.error_expr(span);
+        }
+        let elem = self.mk(
+            hir::ExprKind::Lit(hir::Lit::Int(i64::from(code))),
+            Ty::INT,
+            span,
+        );
+        self.builtin_call(Builtin::SlotNew, vec![elem], ty, span)
     }
 
     /// The shape of the elements of a `Ring[elem]` as the two numbers `RingNew` takes: the count

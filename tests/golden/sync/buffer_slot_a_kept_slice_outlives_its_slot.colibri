@@ -1,0 +1,20 @@
+// A slice kept from `current()` outlives the slot it came from: it is empty then, and reads
+// nothing that was freed.
+fn main() {
+    let mut s = BufferSlot[float]()
+    let b = Buffer[float](1000)
+    b.fill(1.5)
+    s.publish(b)
+    s.latch()
+    let v = s.current()
+    print(v[999])
+    s = BufferSlot[float]()
+    let c = Buffer[float](1000)
+    c.fill(9.0)
+    print(v.len())
+    print(v[0])
+}
+
+// expect: 1.5
+// expect: 0
+// panic: index 0 out of bounds for Buffer[float] of length 0

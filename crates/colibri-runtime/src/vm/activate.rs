@@ -1,7 +1,8 @@
 //! Handing an object graph to compiled code, and taking it back (the realtime design's 8.3).
 //!
-//! [`Vm::quiesce`], [`Vm::activate`], [`Vm::activate_object`] and [`Vm::deactivate`] are in every
-//! build: the walk, the private frozen copies and the guard restore are `colibri_vm::activate`'s,
+//! [`Vm::quiesce`], [`Vm::activate`], [`Vm::activate_object`] and [`Vm::deactivate`] are behind
+//! the `activate` feature (a plugin's runner turns it on; a plain program has no use for them):
+//! the walk, the private frozen copies and the guard restore are `colibri_vm::activate`'s,
 //! and they need no compiler. Only *compiling* the `@realtime` call graph needs the `aot` feature
 //! of `colibri-vm`. A plugin's runner, built without it, activates from the object record that
 //! the build linked into it ([`Vm::activate_object`]); [`Vm::activate`] takes the expectations

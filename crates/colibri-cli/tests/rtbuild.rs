@@ -252,7 +252,7 @@ fn grab_make() {
     fn a_form_that_cannot_be_compiled_is_an_error_that_names_where_and_writes_nothing() {
         // The checker admits what the compiler lowers (a root is `@realtime`), with one gap this
         // test uses: a realtime host function may take a handle, and a shim has no C signature
-        // for one yet (the bindings of the `clap` package will give it).
+        // for one yet (the bindings of a plug-in host package will give it).
         let dir = Dir::new(
             "refused",
             &[(

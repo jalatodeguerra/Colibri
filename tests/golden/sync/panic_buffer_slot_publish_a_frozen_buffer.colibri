@@ -1,0 +1,8 @@
+const TABLE = Buffer[float](4)
+
+fn main() {
+    let slot = BufferSlot[float]()
+    slot.publish(TABLE)
+}
+
+// panic: cannot modify a frozen value (it is a `const`, or it came from `Shared`)

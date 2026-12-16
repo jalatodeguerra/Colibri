@@ -49,6 +49,9 @@ pub enum TypeDesc {
     Atomic(Box<TypeDesc>),
     /// `Ring[T]`, `T` being `bool`, `int` or `float`: [`crate::Ring`] on the Rust side.
     Ring(Box<TypeDesc>),
+    /// `BufferSlot[T]`, `T` one of the element types of a buffer: [`crate::BufferSlot`] on the
+    /// Rust side.
+    BufferSlot(Box<TypeDesc>),
     /// `ParamValues`: [`crate::ParamValues`] on the Rust side.
     ParamValues,
     /// `Channel[T]`: a queue between tasks and coroutines (a return type only: the host makes it
@@ -107,6 +110,7 @@ impl fmt::Display for TypeDesc {
             TypeDesc::SliceMut(t) => write!(f, "SliceMut[{t}]"),
             TypeDesc::Atomic(t) => write!(f, "Atomic[{t}]"),
             TypeDesc::Ring(t) => write!(f, "Ring[{t}]"),
+            TypeDesc::BufferSlot(t) => write!(f, "BufferSlot[{t}]"),
             TypeDesc::ParamValues => f.write_str("ParamValues"),
             TypeDesc::Channel(t) => write!(f, "Channel[{t}]"),
             TypeDesc::Result(t) => write!(f, "Result[{t}]"),
@@ -240,6 +244,12 @@ impl TypeDesc {
                 }
                 _ => return None,
             },
+            Ty::Adt(colibri_check::types::BUFFER_SLOT_TYPE, args) => match args.as_slice() {
+                [t @ (Ty::F32 | Ty::Float | Ty::Int(IntTy::I32 | IntTy::I64 | IntTy::U8))] => {
+                    TypeDesc::BufferSlot(Box::new(of(t)?))
+                }
+                _ => return None,
+            },
             Ty::Adt(colibri_check::types::PARAM_VALUES_TYPE, args) if args.is_empty() => {
                 TypeDesc::ParamValues
             }
@@ -317,6 +327,7 @@ impl SigDesc {
                         | T::Host(_)
                         | T::Atomic(_)
                         | T::Ring(_)
+                        | T::BufferSlot(_)
                         | T::ParamValues
                 ))
             {

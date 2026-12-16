@@ -374,6 +374,61 @@ mod audited {
         }
     }
 
+    #[test]
+    fn calls_that_read_a_buffer_slot_are_audited_and_allocate_and_free_nothing() {
+        // The slot is made, and its buffers published, latched and collected, by the test (the
+        // main side and the host, outside the audited calls); the audited calls read. The old
+        // buffer of a latch is freed by the test's `collect`, never by the next audited read.
+        // The comparison with compiled code needs the handles of an activation, so under `aot`
+        // the functions are interpreter only.
+        let source = "
+    @realtime
+    fn step(s: BufferSlot[float], i: int) -> float {
+        let c = s.current()
+        if c.len() == 0 { return -1.0 }
+        return c[i % c.len()]
+    }
+
+    @realtime
+    fn fresh(s: BufferSlot[float]) -> bool => s.swapped()
+
+    test \"slots\" {
+        let s = BufferSlot[float]()
+        assert_eq(step(s, 0), -1.0)
+        assert(!fresh(s))
+        let b = Buffer[float](2)
+        b[0] = 0.5
+        b[1] = 1.5
+        s.publish(b)
+        s.latch()
+        assert_eq(step(s, 1), 1.5)
+        assert(fresh(s))
+        s.latch()
+        assert(!fresh(s))
+        assert_eq(step(s, 2), 0.5)
+        let c = Buffer[float](1)
+        c[0] = 9.0
+        s.publish(c)
+        s.latch()
+        assert_eq(s.collect(), 1)
+        assert_eq(step(s, 5), 9.0)
+        assert(fresh(s))
+    }
+    ";
+        let o = run("slot", source, &["--realtime"]);
+        assert_eq!(o.status.code(), Some(0), "{}\n{}", out(&o), err(&o));
+        assert!(out(&o).contains("1 passed, 0 failed"), "{}", out(&o));
+        if cfg!(feature = "aot") {
+            for f in ["step", "fresh"] {
+                assert!(
+                    err(&o).contains(&format!("`{f}` interpreter only: ")),
+                    "{}",
+                    err(&o)
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "aot")]
     #[test]
     fn a_function_that_reads_a_module_value_is_interpreter_only() {

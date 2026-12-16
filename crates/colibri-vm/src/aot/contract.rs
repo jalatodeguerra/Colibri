@@ -67,6 +67,12 @@ pub struct Contract {
     pub ring_slots: i32,
     pub ring_tail: i32,
     pub ring_head: i32,
+    /// `sync.buffer_slot.*` (row 10): the `BufferSlot` words compiled code reads (`current()`
+    /// and `swapped()`): the current buffer's address, its length and the `swapped` flag, which
+    /// the host's latch wrote.
+    pub slot_cur_ptr: i32,
+    pub slot_cur_len: i32,
+    pub slot_swapped: i32,
     /// `io.budget`: the loop budget of the call (an `i64`).
     pub io_budget: i32,
     pub io_fault: i32,
@@ -191,6 +197,9 @@ impl Contract {
             "sync.ring.slots",
             "sync.ring.tail",
             "sync.ring.head",
+            "sync.buffer_slot.cur_ptr",
+            "sync.buffer_slot.cur_len",
+            "sync.buffer_slot.swapped",
         ] {
             let at = get(name)?;
             if at % 8 != 0 {
@@ -207,6 +216,10 @@ impl Contract {
             ("sync.kind.float", colibri_core::sync::KIND_FLOAT),
             ("sync.kind.params", colibri_core::sync::KIND_PARAMS),
             ("sync.kind.ring", colibri_core::sync::KIND_RING),
+            (
+                "sync.kind.buffer_slot",
+                colibri_core::sync::KIND_BUFFER_SLOT,
+            ),
         ] {
             let got = get(name)?;
             if got != u64::from(kind) {
@@ -286,6 +299,9 @@ impl Contract {
             ring_slots: off("sync.ring.slots")?,
             ring_tail: off("sync.ring.tail")?,
             ring_head: off("sync.ring.head")?,
+            slot_cur_ptr: off("sync.buffer_slot.cur_ptr")?,
+            slot_cur_len: off("sync.buffer_slot.cur_len")?,
+            slot_swapped: off("sync.buffer_slot.swapped")?,
             io_budget: off("io.budget")?,
             io_fault: off("io.fault")?,
             io_fault_code: off("io.fault.code")?,

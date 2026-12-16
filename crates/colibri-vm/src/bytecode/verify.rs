@@ -72,7 +72,13 @@ impl Op {
             } => end!(x, b),
             Op::Buf { x, b, i, .. } => end!(x, b, i),
             Op::Sync {
-                kind: SyncKind::Load | SyncKind::ParamLen,
+                kind:
+                    SyncKind::Load
+                    | SyncKind::ParamLen
+                    | SyncKind::SlotCollect
+                    | SyncKind::SlotLatch
+                    | SyncKind::SlotCurrent
+                    | SyncKind::SlotSwapped,
                 x,
                 h,
                 ..

@@ -1006,3 +1006,68 @@ fn the_release_mutation_leaves_the_annotation_out_and_nothing_else() {
         Some("Int(5)".into())
     );
 }
+
+// ---- BufferSlot (row 10 part 2) ----
+
+/// Compiled code only reads a slot (the latch is the host's, in Rust, whose atomics TSan sees):
+/// the element reads are hooked like every heap access, and there is no annotation to make.
+const SLOT_SRC: &str = r#"
+fn at_i(s: BufferSlot[int], i: int) -> int { return s.current()[i] }
+fn flag_i(s: BufferSlot[int]) -> bool { return s.swapped() }
+"#;
+const SLOT_ROOTS: [&str; 2] = ["at_i", "flag_i"];
+
+/// A slot whose current buffer, latched by the host, is the one element `cur`.
+fn slot_of(cur: i64) -> Rc<colibri_core::sync::SyncHandle> {
+    use colibri_core::buf::ElemKind;
+    use colibri_core::sync::{Published, SlotBuf};
+    let s = SlotBuf::new(ElemKind::I64);
+    let one = Published::from_bytes(ElemKind::I64, &cur.to_ne_bytes()).unwrap();
+    assert_eq!(s.publish(one), Ok(false));
+    assert_eq!(s.latch(), Ok(true));
+    colibri_core::sync::SyncHandle::slot(s)
+}
+
+fn args_of(h: &Rc<colibri_core::sync::SyncHandle>) -> [Arg; 1] {
+    [Arg::Ref(CoValue::Sync(Rc::clone(h)))]
+}
+
+#[test]
+fn a_slot_read_hooks_the_element_and_no_annotation() {
+    let h = hooked(SLOT_SRC, &SLOT_ROOTS);
+    let s = slot_of(41);
+    let (out, log, _) = record(&h, "at_i", &[args_of(&s)[0].clone(), Arg::Int(0)]);
+    assert_eq!(out, Outcome::Int(41));
+    assert!(
+        !log.iter()
+            .any(|e| matches!(e, Ev::Acquire(_) | Ev::Release(_))),
+        "a read takes no edge (the latch did): {log:?}"
+    );
+    let published = s.slot_arc().unwrap().current_shared().unwrap().unwrap();
+    let elem = published.as_ptr() as usize;
+    assert!(
+        log.contains(&Ev::Read(8, elem)),
+        "the element is read through a hook: {log:?}"
+    );
+    // `swapped` is a plain word of the audio side's own (the setup's latch installed a buffer).
+    let (out, log, _) = record(&h, "flag_i", &args_of(&s));
+    assert_eq!(out, Outcome::Bool(true));
+    assert!(
+        !log.iter()
+            .any(|e| matches!(e, Ev::Acquire(_) | Ev::Release(_))),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_slot_without_hook_mode_never_calls_a_hook() {
+    let setup = Setup {
+        tsan_hooks: Some(RECORDER),
+        ..Setup::default()
+    };
+    let h = Harness::build(&setup, SLOT_SRC, &SLOT_ROOTS).expect("the build");
+    let s = slot_of(3);
+    let (out, log, _) = record(&h, "at_i", &[args_of(&s)[0].clone(), Arg::Int(0)]);
+    assert_eq!(out, Outcome::Int(3));
+    assert!(log.is_empty(), "production code calls no hook: {log:?}");
+}

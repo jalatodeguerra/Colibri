@@ -1,0 +1,4 @@
+fn main() {
+    let slot = BufferSlot[float]()
+    slot.publish(Buffer[int](2)) // error: expected `Buffer[float]`
+}

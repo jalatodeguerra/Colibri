@@ -1,0 +1,49 @@
+// A buffer is built, published, latched and read; the old one comes back at `collect`.
+fn main() {
+    let slot = BufferSlot[float]()
+    // Before the first latch the slice is empty and nothing was swapped.
+    print(slot.current().len())
+    print(slot.swapped())
+    let a = Buffer[float](3)
+    a[0] = 1.5
+    a[1] = 2.5
+    a[2] = 3.5
+    slot.publish(a)
+    // Published, not latched: the audio side still sees nothing, and `a` is empty now.
+    print(a.len())
+    print(slot.current().len())
+    print(slot.latch())
+    print(slot.swapped())
+    let cur = slot.current()
+    print(cur.len())
+    print(cur[2])
+    // No new buffer: the same one, and no swap.
+    print(slot.latch())
+    print(slot.swapped())
+    print(slot.current()[0])
+    let b = Buffer[float](2)
+    b[0] = 9.0
+    slot.publish(b)
+    print(slot.latch())
+    print(slot.current().len())
+    print(slot.current()[0])
+    print(slot.collect())
+    print(slot.collect())
+}
+
+// expect: 0
+// expect: false
+// expect: 0
+// expect: 0
+// expect: true
+// expect: true
+// expect: 3
+// expect: 3.5
+// expect: false
+// expect: false
+// expect: 1.5
+// expect: true
+// expect: 2
+// expect: 9.0
+// expect: 1
+// expect: 0
