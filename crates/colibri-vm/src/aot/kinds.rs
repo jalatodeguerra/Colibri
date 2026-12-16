@@ -854,9 +854,10 @@ impl<'a> FnInfo<'a> {
         Ok(())
     }
 
-    /// The kinds of the `BufferSlot` operations the audio side runs (`latch`, `current`,
-    /// `swapped`): the slot in `h` says the element type of the view. `publish` and `collect` are
-    /// the main thread's: no compiled form.
+    /// The kinds of the `BufferSlot` reads that compiled code runs (`current`, `swapped`): the
+    /// slot in `h` says the element type of the view. `publish` and `collect` are the main
+    /// thread's and `latch` is the host's (design 8.4: once per block, before the compiled call,
+    /// so that no slice from `current()` outlives the buffer it names): no compiled form.
     fn slot_effect(
         &self,
         st: &[Slot],
@@ -869,8 +870,14 @@ impl<'a> FnInfo<'a> {
             return Err(format!("{kind:?} of {}", rd(st, h)?));
         };
         match kind {
-            SyncKind::SlotLatch | SyncKind::SlotSwapped => defs.push((x, Kind::Bool)),
+            SyncKind::SlotSwapped => defs.push((x, Kind::Bool)),
             SyncKind::SlotCurrent => defs.push((x, Kind::Buf(elem))),
+            SyncKind::SlotLatch => {
+                return Err(format!(
+                    "{kind:?} of {}: the host latches before the block",
+                    Kind::Slot(elem)
+                ));
+            }
             _ => {
                 return Err(format!(
                     "{kind:?} of {}: it is the main thread's half of the swap",

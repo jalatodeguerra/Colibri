@@ -83,8 +83,8 @@ pub enum Form {
     /// `Ring[T]` (`try_push_from`, `try_pop_into`, `try_pop_or`): the queue of design 8.4, never
     /// its construction.
     Ring,
-    /// `BufferSlot[T]` (`latch`, `current`, `swapped`): the audio side of the buffer swap of
-    /// design 8.4, never its construction, `publish` or `collect`.
+    /// `BufferSlot[T]` (`current`, `swapped`): the audio side's reads of the buffer swap of
+    /// design 8.4, never its construction, `publish`, `collect` or `latch`.
     BufferSlot,
     /// `let` bindings and reassignment of locals of a reference type.
     RefLocals,
@@ -244,9 +244,11 @@ pub enum Kind {
     BufferNew,
     /// `Atomic[T](v)`, `ParamValues(n)` and `Ring[T](capacity: n)`: they allocate the shared state.
     SyncNew,
-    /// `BufferSlot.publish` and `BufferSlot.collect`: the main thread's half of the buffer swap,
-    /// which moves a buffer into a shared block and frees the ones the audio side gave back.
-    MainSide,
+    /// `BufferSlot.publish`, `collect` and `latch`: what moves a buffer from one side to the
+    /// other. The main thread publishes and collects (a buffer moves into a shared block, the
+    /// ones given back are freed), and the host latches every slot before each block: a latch
+    /// inside the block would give back the buffer that a slice from `current()` still reads.
+    SlotSwap,
     /// `Channel`, `Mutex`, `Shared`, `task.run`, `go`, `wait*`, `join`, `recv`, `send`.
     Blocking,
     /// A write of a reference to a class field or a container element.
@@ -304,7 +306,7 @@ impl Kind {
             Kind::Clone => "clone",
             Kind::BufferNew => "buffer_new",
             Kind::SyncNew => "sync_new",
-            Kind::MainSide => "main_side",
+            Kind::SlotSwap => "slot_swap",
             Kind::Blocking => "blocking",
             Kind::RefWrite => "ref_write",
             Kind::Pattern => "pattern",
@@ -348,7 +350,7 @@ impl Kind {
         Kind::Clone,
         Kind::BufferNew,
         Kind::SyncNew,
-        Kind::MainSide,
+        Kind::SlotSwap,
         Kind::Blocking,
         Kind::RefWrite,
         Kind::Pattern,
@@ -415,8 +417,8 @@ impl Kind {
             Kind::SyncNew => {
                 "make the `Atomic`, the `ParamValues` or the `Ring` at `activate` (the host's `Link` hands them out) and keep it in a field"
             }
-            Kind::MainSide => {
-                "`publish` and `collect` run on the main thread (in `on_main` or at `activate`); the audio side uses `latch`, `current` and `swapped`"
+            Kind::SlotSwap => {
+                "`publish` and `collect` run on the main thread (in `on_main` or at `activate`) and the host latches every `BufferSlot` before each block; `@realtime` code reads the latched buffer with `current()` and `swapped()`"
             }
             Kind::Blocking => {
                 "use `Atomic`, `Ring` and the buffer swap to talk to the main thread; never wait"
@@ -2454,11 +2456,16 @@ impl<'a> Walker<'a> {
                 span,
                 "creating a `Ring` allocates its slots and is refused".to_string(),
             ),
-            SlotLatch | SlotCurrent | SlotSwapped => self.allow(Form::BufferSlot, span),
+            SlotCurrent | SlotSwapped => self.allow(Form::BufferSlot, span),
             SlotPublish | SlotCollect => self.refuse(
-                Kind::MainSide,
+                Kind::SlotSwap,
                 span,
                 "`publish` and `collect` of a `BufferSlot` are the main thread's".to_string(),
+            ),
+            SlotLatch => self.refuse(
+                Kind::SlotSwap,
+                span,
+                "`latch` of a `BufferSlot` is the host's, before the block: inside it, it would give back the buffer that a slice from `current()` still reads".to_string(),
             ),
             SlotNew => self.refuse(
                 Kind::SyncNew,

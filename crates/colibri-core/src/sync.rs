@@ -318,7 +318,10 @@ impl SlotView {
                 unsafe { self.buf.rebind(p.as_ptr(), p.len()) }
             }
             // SAFETY: a length of 0 reads no memory; the address is aligned.
-            _ => unsafe { self.buf.rebind(NonNull::<u64>::dangling().as_ptr().cast(), 0) },
+            _ => unsafe {
+                self.buf
+                    .rebind(NonNull::<u64>::dangling().as_ptr().cast(), 0)
+            },
         }
         // The previous buffer's owner goes after the view stopped naming it.
         *self.held.borrow_mut() = cur;
@@ -331,7 +334,10 @@ impl Drop for SlotView {
         // A slice of this view may outlive the handle (a script keeps `s.current()` in a local
         // and reassigns `s`): it must not keep naming the buffer that `held` lets go of now.
         // SAFETY: a length of 0 reads no memory; the address is aligned.
-        unsafe { self.buf.rebind(NonNull::<u64>::dangling().as_ptr().cast(), 0) }
+        unsafe {
+            self.buf
+                .rebind(NonNull::<u64>::dangling().as_ptr().cast(), 0)
+        }
     }
 }
 
@@ -475,9 +481,7 @@ impl SyncHandle {
     /// `s.latch()` (audio side): takes the newest published buffer; whether there was one.
     pub fn slot_latch(&self) -> Result<bool, SyncError> {
         let s = self.slot_buf()?;
-        let r = s
-            .latch()
-            .map_err(|b| SyncError::Slot(SlotError::Busy(b)))?;
+        let r = s.latch().map_err(|b| SyncError::Slot(SlotError::Busy(b)))?;
         // The old buffer is in the return queue now, which owns it: the view lets go of it here,
         // so that its free is the main side's (see [`SlotView`]).
         if let Some(view) = &self.view {

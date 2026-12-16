@@ -67,21 +67,12 @@ pub struct Contract {
     pub ring_slots: i32,
     pub ring_tail: i32,
     pub ring_head: i32,
-    /// `sync.buffer_slot.*` (row 10): the `BufferSlot` words compiled code reads, writes and
-    /// exchanges: the pending pointer, the current buffer's address, length and `swapped` flag,
-    /// the current buffer's own pointer, the two indices and the places of the queue that gives
-    /// buffers back (with its size), and the address and length words of a published buffer.
-    pub slot_pending: i32,
+    /// `sync.buffer_slot.*` (row 10): the `BufferSlot` words compiled code reads (`current()`
+    /// and `swapped()`): the current buffer's address, its length and the `swapped` flag, which
+    /// the host's latch wrote.
     pub slot_cur_ptr: i32,
     pub slot_cur_len: i32,
     pub slot_swapped: i32,
-    pub slot_cur: i32,
-    pub slot_ret_tail: i32,
-    pub slot_ret_head: i32,
-    pub slot_ret: i32,
-    pub slot_ret_cap: u64,
-    pub slot_pub_ptr: i32,
-    pub slot_pub_len: i32,
     /// `io.budget`: the loop budget of the call (an `i64`).
     pub io_budget: i32,
     pub io_fault: i32,
@@ -206,16 +197,9 @@ impl Contract {
             "sync.ring.slots",
             "sync.ring.tail",
             "sync.ring.head",
-            "sync.buffer_slot.pending",
             "sync.buffer_slot.cur_ptr",
             "sync.buffer_slot.cur_len",
             "sync.buffer_slot.swapped",
-            "sync.buffer_slot.cur",
-            "sync.buffer_slot.ret_tail",
-            "sync.buffer_slot.ret_head",
-            "sync.buffer_slot.ret",
-            "sync.buffer_slot.pub_ptr",
-            "sync.buffer_slot.pub_len",
         ] {
             let at = get(name)?;
             if at % 8 != 0 {
@@ -223,17 +207,6 @@ impl Contract {
                     "`{name}` is {at}: compiled code reads an aligned word"
                 ));
             }
-        }
-        // The queue that gives buffers back is indexed with `index & (cap - 1)`, so its size is a
-        // power of two, and its places lie inside the payload.
-        let ret_cap = get("sync.buffer_slot.ret_cap")?;
-        let ret_end = get("sync.buffer_slot.ret")?.saturating_add(ret_cap.saturating_mul(8));
-        if !ret_cap.is_power_of_two() || ret_end > get("sync.buffer_slot.size")? {
-            return Err(format!(
-                "the buffer slot's queue has {ret_cap} places ending at byte {ret_end} of a \
-                 payload of {} bytes: compiled code masks an index with `cap - 1`",
-                get("sync.buffer_slot.size")?
-            ));
         }
         // The handle kinds are the numbers of the core: the activate-time walk compares them
         // with the kind that the type of a field needs (`Handle::code`).
@@ -326,17 +299,9 @@ impl Contract {
             ring_slots: off("sync.ring.slots")?,
             ring_tail: off("sync.ring.tail")?,
             ring_head: off("sync.ring.head")?,
-            slot_pending: off("sync.buffer_slot.pending")?,
             slot_cur_ptr: off("sync.buffer_slot.cur_ptr")?,
             slot_cur_len: off("sync.buffer_slot.cur_len")?,
             slot_swapped: off("sync.buffer_slot.swapped")?,
-            slot_cur: off("sync.buffer_slot.cur")?,
-            slot_ret_tail: off("sync.buffer_slot.ret_tail")?,
-            slot_ret_head: off("sync.buffer_slot.ret_head")?,
-            slot_ret: off("sync.buffer_slot.ret")?,
-            slot_ret_cap: ret_cap,
-            slot_pub_ptr: off("sync.buffer_slot.pub_ptr")?,
-            slot_pub_len: off("sync.buffer_slot.pub_len")?,
             io_budget: off("io.budget")?,
             io_fault: off("io.fault")?,
             io_fault_code: off("io.fault.code")?,

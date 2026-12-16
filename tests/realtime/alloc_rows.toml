@@ -44,9 +44,9 @@
 #   source  Colibri code appended to `prelude` below. It defines `fn row()`, which takes and
 #           returns nothing and loops 100 times where a loop makes the form repeat.
 #
-# Not here, because the construct does not exist yet: realtime host functions that return a `Slice` or an existing handle (their C-ABI
-# shims, M1). Each gets its rows with its PR. (`Slice` and `SliceMut` in the interpreter have
-# theirs below.)
+# Not here, because the construct does not exist yet: realtime host functions that return a
+# `Slice` or an existing handle (their C-ABI shims, M1). Each gets its rows with its PR. (`Slice`
+# and `SliceMut` in the interpreter have theirs below.)
 #
 # Not here either: refused forms that are refused for another reason than an allocation, which a
 # "refused" row (it must allocate) cannot state: a closure call or a non-`@realtime` method call
@@ -142,6 +142,7 @@ let sl = BufferSlot[float]()
 let sl_first = Buffer[float](8)
 sl_first.fill(0.5)
 sl.publish(sl_first)
+sl.latch()
 let sl2 = BufferSlot[float]()
 let sh = SyncHolder { level: Atomic[float](0.25), hits: Atomic[int](0), params: ParamValues(4) }
 let buf2 = Buffer[float](64)
@@ -1648,8 +1649,8 @@ fn row() {
 '''
 
 [[row]]
-id = "buffer_slot_latch_and_read"
-form = "BufferSlot[T]: latch, current() and swapped() on the audio side (the buffer was published by the main side)"
+id = "buffer_slot_read"
+form = "BufferSlot[T]: current() and swapped() on the audio side (the main side published the buffer and the host latched it before the block)"
 status = "ok"
 since = "M1"
 native = "declined"
@@ -1657,7 +1658,6 @@ source = '''
 fn row() {
     let mut s = 0.0
     for i in 0..100 {
-        if sl.latch() { s += 1000.0 }
         let c = sl.current()
         if c.len() > 0 { s += c[i % c.len()] }
         if sl.swapped() { s += 1.0 }
@@ -1671,14 +1671,28 @@ id = "buffer_slot_publish_and_collect"
 form = "BufferSlot[T]: publish and collect, the main thread's half (they move a buffer into a shared block and free the ones given back)"
 status = "refused"
 since = "never"
-refusal = "main_side"
+refusal = "slot_swap"
 native = "declined"
 source = '''
 fn row() {
     for i in 0..100 {
         sl2.publish(Buffer[float](4))
-        sl2.latch()
         G = sl2.collect()
+    }
+}
+'''
+
+[[row]]
+id = "buffer_slot_latch"
+form = "BufferSlot[T]: latch, the host's before each block (inside the block it would give back the buffer that a slice from current() still reads)"
+status = "refused"
+since = "never"
+refusal = "slot_swap"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        if sl2.latch() { G = 1 }
     }
 }
 '''

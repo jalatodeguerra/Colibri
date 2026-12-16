@@ -711,7 +711,7 @@ const ELSEWHERE: [&str; 5] = [
     "math_module_functions_that_check_their_arguments",
     "ring_scalars_push_pop",
     "ring_class_push_pop",
-    "buffer_slot_latch_and_read",
+    "buffer_slot_read",
 ];
 
 /// Every row of the table that the design lets compiled code run (`since` is not `never`) is run
@@ -945,10 +945,11 @@ fn a_push_that_ignores_a_full_ring_is_seen_in_the_state_of_the_graph() {
 // ---- BufferSlot[T] in an activated graph ----
 
 /// A processor that keeps two slots in its fields (row 10 part 2): `make_proc` publishes a buffer
-/// to each, latches it (in the interpreter, at activation) and publishes a second that waits. A
-/// compiled `tick` latches and reads, so the first call swaps (the first buffer is given back,
-/// the second becomes current) and the others find nothing new. `total` and `n` are what the
-/// reads gave, and what each slot holds is the rest of the state the runner compares.
+/// to each and latches it (the host's latch, at activation), and publishes a second one to
+/// `wave` that waits for the next latch. A compiled `tick` reads both, as an audio block does:
+/// `total` and `n` are what the reads gave, and what each slot holds (the current buffer's
+/// bytes, `swapped`, what waits, what was given back) is the rest of the state the runner
+/// compares.
 const SLOT_GRAPH: &str = r#"
 class Proc { wave: BufferSlot[float], ids: BufferSlot[int], total: float, n: int }
 fn make_proc() -> Proc {
@@ -967,69 +968,50 @@ fn make_proc() -> Proc {
     i[0] = 7
     i[1] = 9
     p.ids.publish(i)
+    p.ids.latch()
     return p
 }
 fn tick(p: Proc, x: int) {
-    p.wave.latch()
     let w = p.wave.current()
     if w.len() > 0 { p.total += w[(x % w.len() + w.len()) % w.len()] }
-    if p.ids.latch() { p.n += 100 }
+    if p.ids.swapped() { p.n += 100 }
     let k = p.ids.current()
     if k.len() > 0 { p.n += k[(x % k.len() + k.len()) % k.len()] }
     if p.wave.swapped() { p.n += 1 }
 }
 "#;
 
-/// The slots of an activated graph hold the same buffers compiled and interpreted: after every
+fn slot_spec(mutation: Mutation) -> Spec<'static> {
+    let mut spec = Spec::new(&["tick"], &["make_proc"]);
+    spec.activate = Some("make_proc");
+    spec.repeat = 3;
+    spec.cap = 40;
+    spec.options.mutation = mutation;
+    spec
+}
+
+/// The slots of an activated graph read the same buffers compiled and interpreted: after every
 /// call the runner compares each slot's pending flag, what was given back, `swapped` and the
 /// current buffer's bytes, and again after `deactivate`.
 #[test]
 fn slots_in_an_activated_graph_hold_the_same_buffers_in_both_tiers() {
-    let roots = ["tick"];
-    let mut spec = Spec::new(&roots, &["make_proc"]);
-    spec.activate = Some("make_proc");
-    spec.repeat = 3;
-    spec.cap = 40;
+    let spec = slot_spec(Mutation::None);
     let r = run_program(SLOT_GRAPH, &spec, Setup::default());
     r.assert_clean("slots in a graph");
     assert_eq!(r.faults, 0, "{r:?}");
     assert!(r.calls >= 20, "{r:?}");
 }
 
-/// The positive control: a compiled latch that never installs the buffer it took leaves the
-/// slots' bytes as they should be but the reads (`total`, `n`) wrong, which the state of the graph
+/// The positive controls: a compiled `current()` of the wrong length and a compiled `swapped()`
+/// that answers the opposite leave the reads (`total`, `n`) wrong, which the state of the graph
 /// shows.
 #[test]
-fn a_latch_that_never_installs_is_seen_in_the_state_of_the_graph() {
-    let roots = ["tick"];
-    let mut spec = Spec::new(&roots, &["make_proc"]);
-    spec.activate = Some("make_proc");
-    spec.repeat = 3;
-    spec.cap = 40;
-    spec.options.mutation = Mutation::SlotNoInstall;
-    let r = run_program(SLOT_GRAPH, &spec, Setup::default());
-    assert!(r.mismatch_count >= 1, "{r:?}");
-}
-
-/// The positive control of the state of the slot itself: a compiled latch that installs the new
-/// buffer but never gives the old one back reads everything right (`total` and `n` are the
-/// interpreter's), so only what the runner snapshots of the slot (how many buffers wait in the
-/// return queue) shows it.
-#[test]
-fn a_latch_that_never_gives_the_buffer_back_is_seen_in_the_slot_and_not_in_the_reads() {
-    let roots = ["tick"];
-    let mut spec = Spec::new(&roots, &["make_proc"]);
-    spec.activate = Some("make_proc");
-    spec.repeat = 3;
-    spec.cap = 40;
-    spec.options.mutation = Mutation::SlotNoGiveBack;
-    let r = run_program(SLOT_GRAPH, &spec, Setup::default());
-    assert!(r.count(Miss::State) >= 1, "{r:?}");
-    assert_eq!(
-        r.count(Miss::Result),
-        0,
-        "the reads are right; only the slot differs: {r:?}"
-    );
+fn wrong_reads_of_a_slot_are_seen_in_the_state_of_the_graph() {
+    for m in [Mutation::SlotShortView, Mutation::SlotSwappedInverted] {
+        let spec = slot_spec(m);
+        let r = run_program(SLOT_GRAPH, &spec, Setup::default());
+        assert!(r.mismatch_count >= 1, "{m:?}: {r:?}");
+    }
 }
 
 // ---- the examples ----

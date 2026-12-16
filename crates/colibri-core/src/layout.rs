@@ -374,19 +374,12 @@ impl Layout {
         e("sync.ring.head", RingBuf::HEAD as u64);
         e("sync.ring.size", RingBuf::SIZE as u64);
         e("sync.kind.ring", u64::from(sync::KIND_RING));
-        // The `BufferSlot` payload (row 10, design 8.4): what the latch and `current()` read and
-        // write, the queue that gives buffers back, and the two words of a published buffer.
-        e("sync.buffer_slot.pending", SlotBuf::PENDING as u64);
+        // The `BufferSlot` payload (row 10, design 8.4): the audio cells that `current()` and
+        // `swapped()` read, which the host's latch writes. The rest of the slot (the pending
+        // buffer, the return queue) is the Rust layer's and is not part of the contract.
         e("sync.buffer_slot.cur_ptr", SlotBuf::CUR_PTR as u64);
         e("sync.buffer_slot.cur_len", SlotBuf::CUR_LEN as u64);
         e("sync.buffer_slot.swapped", SlotBuf::SWAPPED as u64);
-        e("sync.buffer_slot.cur", SlotBuf::CUR as u64);
-        e("sync.buffer_slot.ret_tail", SlotBuf::RET_TAIL as u64);
-        e("sync.buffer_slot.ret_head", SlotBuf::RET_HEAD as u64);
-        e("sync.buffer_slot.ret", SlotBuf::RET as u64);
-        e("sync.buffer_slot.ret_cap", sync::RETURN_CAP as u64);
-        e("sync.buffer_slot.pub_ptr", Published::PTR as u64);
-        e("sync.buffer_slot.pub_len", Published::LEN as u64);
         e("sync.buffer_slot.size", SlotBuf::SIZE as u64);
         e("sync.kind.buffer_slot", u64::from(sync::KIND_BUFFER_SLOT));
         Ok(l)
@@ -923,8 +916,8 @@ fn check_sync(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
             read_at::<u64>(slots.cast::<u8>(), 8),
         )
     };
-    // The buffer slot: a buffer of three `f64` published and latched, then a second one, so that
-    // the first goes into the queue; every word read back at the layout's offsets.
+    // The buffer slot: a buffer of three `f64` published and latched, then a second one; the
+    // words compiled code reads, read back at the layout's offsets after each latch.
     let slot = SlotBuf::new(ElemKind::F64);
     let first = Published::from_bytes(ElemKind::F64, &[0u8; 24]).ok_or_else(unsupported)?;
     let first_at = first.as_ptr() as u64;
@@ -932,41 +925,24 @@ fn check_sync(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
     let second_at = second.as_ptr() as u64;
     let sh = SyncHandle::slot(Arc::clone(&slot));
     let vs = Value::Sync(Rc::clone(&sh));
-    let read_slot = || -> Result<[u64; 11], LayoutError> {
+    let read_slot = || -> Result<[u64; 4], LayoutError> {
         // SAFETY: as for the ring above, for a live `SlotBuf` that the handle keeps alive: every
-        // word read is an initialised word at the offset that `offset_of!` gives, and `cur` and
-        // `ret[0]` are the pointers of live `Published` buffers that the slot owns (when not
-        // null), whose `ptr` and `len` are read.
+        // word read is an initialised word at the offset that `offset_of!` gives.
         unsafe {
             let o = ptr_at(&vs, contract::WORD).wrapping_offset(heap.rc_data as isize);
             if !std::ptr::eq(o, Rc::as_ptr(&sh).cast::<u8>()) {
                 return Err(unsupported());
             }
             let sp = read_at::<*const u8>(o, SyncHandle::PAYLOAD as i32);
-            let cur = read_at::<*const u8>(sp, SlotBuf::CUR as i32);
-            let ret0 = read_at::<*const u8>(sp, SlotBuf::RET as i32);
-            let of = |p: *const u8, off: usize| {
-                if p.is_null() {
-                    0
-                } else {
-                    read_at::<u64>(p, off as i32)
-                }
-            };
             Ok([
                 u64::from(read_at::<u32>(o, SyncHandle::KIND as i32)),
-                read_at::<u64>(sp, SlotBuf::PENDING as i32),
                 read_at::<u64>(sp, SlotBuf::CUR_PTR as i32),
                 read_at::<u64>(sp, SlotBuf::CUR_LEN as i32),
                 read_at::<u64>(sp, SlotBuf::SWAPPED as i32),
-                of(cur, Published::PTR),
-                of(cur, Published::LEN),
-                read_at::<u64>(sp, SlotBuf::RET_TAIL as i32),
-                read_at::<u64>(sp, SlotBuf::RET_HEAD as i32),
-                of(ret0, Published::PTR),
-                of(ret0, Published::LEN),
             ])
         }
     };
+    let zero = read_slot()?;
     if slot.publish(first) != Ok(false) || slot.latch() != Ok(true) {
         return Err(unsupported());
     }
@@ -975,25 +951,24 @@ fn check_sync(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
         return Err(unsupported());
     }
     let two = read_slot()?;
-    let checks: [(&'static str, u64, u64); 27] = [
+    if slot.latch() != Ok(false) {
+        return Err(unsupported());
+    }
+    let three = read_slot()?;
+    let checks: [(&'static str, u64, u64); 22] = [
         (
             "sync.handle.kind (buffer slot)",
             one[0],
             u64::from(sync::KIND_BUFFER_SLOT),
         ),
-        ("sync.buffer_slot.pending (after a latch)", one[1], 0),
-        ("sync.buffer_slot.cur_ptr", one[2], first_at),
-        ("sync.buffer_slot.cur_len", one[3], 3),
-        ("sync.buffer_slot.swapped", one[4], 1),
-        ("sync.buffer_slot.cur, pub_ptr", one[5], first_at),
-        ("sync.buffer_slot.cur, pub_len", one[6], 3),
-        ("sync.buffer_slot.ret_tail (before a give-back)", one[7], 0),
-        ("sync.buffer_slot.ret_head", one[8], 0),
-        ("sync.buffer_slot.cur_ptr (second)", two[2], second_at),
-        ("sync.buffer_slot.cur_len (second)", two[3], 1),
-        ("sync.buffer_slot.ret_tail (after a give-back)", two[7], 1),
-        ("sync.buffer_slot.ret, pub_ptr (place 0)", two[9], first_at),
-        ("sync.buffer_slot.ret, pub_len (place 0)", two[10], 3),
+        ("sync.buffer_slot.cur_len (before a latch)", zero[2], 0),
+        ("sync.buffer_slot.swapped (before a latch)", zero[3], 0),
+        ("sync.buffer_slot.cur_ptr", one[1], first_at),
+        ("sync.buffer_slot.cur_len", one[2], 3),
+        ("sync.buffer_slot.swapped", one[3], 1),
+        ("sync.buffer_slot.cur_ptr (second)", two[1], second_at),
+        ("sync.buffer_slot.cur_len (second)", two[2], 1),
+        ("sync.buffer_slot.swapped (no new buffer)", three[3], 0),
         (
             "sync.handle.kind (ring)",
             u64::from(rkind),
@@ -1254,8 +1229,8 @@ mod tests {
     /// and say why in its message. It does not depend on the platform or the compiler version: a
     /// change of this number between two machines is a layout that differs. (The value below was
     /// also computed from the failure message's list by an FNV-1a written apart from this code.)
-    const GOLDEN: u64 = 0xc87d_1981_d3b6_182d;
-    const GOLDEN_ENTRIES: usize = 90;
+    const GOLDEN: u64 = 0x82de_601c_18f4_d99c;
+    const GOLDEN_ENTRIES: usize = 82;
 
     #[test]
     fn the_hash_of_the_running_layout_is_the_pinned_one() {

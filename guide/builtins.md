@@ -1016,11 +1016,13 @@ main thread builds and an audio thread reads. `T` is one of the element types of
 The **main side** builds a `Buffer[T]` and `publish`es it: the buffer's memory moves into the
 slot and the `Buffer` you published is **empty** afterwards (its length is 0, and reading or
 writing it panics with `buffer was published`), so nothing can write to what the other side
-reads. The **audio side** calls `latch()` once per block: if a buffer was published it becomes
-the current one (the newest, if several were published since the last latch) and the one it
-replaces is given back. `current()` is the current buffer as a `Slice[T]`, the same one for the
-whole block, and `swapped()` says whether the last `latch()` installed a new one. The main side
-frees what was given back in `collect()`; the audio side frees nothing.
+reads. The **audio side** is latched once per block, before the block's code runs: if a buffer
+was published it becomes the current one (the newest, if several were published since the last
+latch) and the one it replaces is given back. In a plug-in the host latches every slot of the
+processor; in a test or a plain program you call `latch()` yourself. `current()` is the current
+buffer as a `Slice[T]`, the same one for the whole block, and `swapped()` says whether the last
+latch installed a new one. The main side frees what was given back in `collect()`; the audio side
+frees nothing.
 
 ```colibri
 fn main() {
@@ -1065,20 +1067,22 @@ false
 | `BufferSlot[T]()` | | a new slot with nothing published; `current()` is empty until the first latch |
 | `s.publish(b)` | main | hand `b` over; `b` is empty afterwards. A panic if `b` was published already or is frozen (a `const`), or if the slot has [four buffers](embedding.md#hand-a-buffer-to-a-plug-in) that were given back and not collected (call `collect()` first) |
 | `s.collect()` | main | free the buffers the audio side gave back; how many |
-| `s.latch()` | audio | take the newest published buffer, if there is one, and say whether there was |
+| `s.latch()` | audio (the host's) | take the newest published buffer, if there is one, and say whether there was |
 | `s.current()` | audio | the latched buffer as a `Slice[T]` (empty before the first latch) |
 | `s.swapped()` | audio | whether the last `latch()` installed a buffer |
 
 Like `Atomic`, a `BufferSlot` is a handle: `=`, `clone()` and a field name the same slot, and it
 crosses to a thread task as the same slot. There is **one thread on each side**: the interpreter
 and the embedding API refuse a second thread that enters a side at the same moment (a panic, or
-`SlotBusy` to the host), and compiled `@realtime` code trusts the promise. A slice from
-`current()` is valid until the next `latch()`: do not keep one across it. In a script that runs
-on one thread (a test, a plain program) you call all five yourself; in a plug-in the host
-latches every slot of the processor before each block.
+`SlotBusy` to the host), and compiled `@realtime` code trusts the promise. Every `current()` of a
+slot is the same slice, which shows the buffer of the latest `latch()` or `current()`; a slice
+never reads a buffer that was freed (once its slot is gone it is empty). In a script that runs on
+one thread (a test, a plain program) you call all five yourself; in a plug-in the host latches
+every slot of the processor before each block.
 
-In `@realtime` code `latch`, `current` and `swapped` are allowed on a slot that already exists
-(in a field); `publish`, `collect` and making one are refused, they belong to the main thread.
+In `@realtime` code `current` and `swapped` are allowed on a slot that already exists (in a
+field). `publish` and `collect` (the main thread's), `latch` (the host's: inside the block it
+would give back the buffer that a slice from `current()` still reads) and making one are refused.
 See [embedding](embedding.md#hand-a-buffer-to-a-plug-in).
 
 ## `@realtime`: code for an audio thread
@@ -1136,7 +1140,8 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
 - `Atomic[T]` and `ParamValues` that already exist (in a field): `load`, `store`, `swap`,
   `fetch_add`, `compare_exchange`, `get`, `set`, `len`;
 - a `Ring[T]` that already exists (in a field): `try_push_from`, `try_pop_into`, `try_pop_or`;
-- a `BufferSlot[T]` that already exists (in a field): `latch`, `current`, `swapped`;
+- a `BufferSlot[T]` that already exists (in a field): `current`, `swapped` (the host latches it
+  before the block);
 - the elements of a `List` of numbers (`xs[i]`, `xs[i] = 1.0`, `xs.len()`), and the fields of a
   class: read any, write numbers and bools;
 - `let` bindings of any of these, including references that already exist (`let l = self.xs`);
@@ -1150,7 +1155,7 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
 What is refused is what allocates, grows, frees or waits: building text, lists, maps, tuples,
 objects, structs, enum values (but `none` and `some(object)`) and closures; writing a struct or
 a reference into a field or an element; `push` and the other collection methods; `for mut` and
-loops over maps, sets and strings; `Buffer[T](n)`, `Atomic[T](v)`, `ParamValues(n)`, `Ring[T](capacity: n)`, `BufferSlot[T]()`, `publish` and `collect` of a slot, and `clone()`; channels, tasks, `go` and
+loops over maps, sets and strings; `Buffer[T](n)`, `Atomic[T](v)`, `ParamValues(n)`, `Ring[T](capacity: n)`, `BufferSlot[T]()`, `publish`, `collect` and `latch` of a slot, and `clone()`; channels, tasks, `go` and
 `wait`; calls of functions that are not `@realtime`, of function values and through generics;
 recursion; module-level `let mut` and module-level `let` of a list, class or struct (pass the
 processor as an argument and keep state in its fields). A class that implements a `@realtime`

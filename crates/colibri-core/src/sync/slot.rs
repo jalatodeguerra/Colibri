@@ -6,15 +6,16 @@
 //! The payload behind a [`KIND_BUFFER_SLOT`](super::KIND_BUFFER_SLOT) handle is a [`SlotBuf`], a
 //! `repr(C)` struct. A published buffer is a [`Published`] behind an `Arc`; the slot holds it as
 //! the raw pointer of `Arc::into_raw` (the address of the `Published`, never of the std-private
-//! `ArcInner`), so that compiled code can move it around with plain word accesses and no count.
+//! `ArcInner`), so that the audio side moves it around with no count, and so no allocation or
+//! free.
 //!
 //! # The protocol
 //!
 //! ```text
 //! pending: AtomicPtr   the buffer published and not yet latched (main stores, audio takes)
 //! cur:     audio only  the buffer in use, with cur_ptr, cur_len and swapped (what `current()` and
-//!                      `swapped()` read: written by the latch, read by the compiled code of the
-//!                      same thread)
+//!                      `swapped()` read: written by the latch, read by the compiled code that
+//!                      the same thread runs after it)
 //! ret:     4 slots, ret_tail (audio writes) and ret_head (main writes): the SPSC queue that
 //!                      gives buffers back
 //!
@@ -47,10 +48,16 @@
 //!
 //! One thread at a time on each side. The Rust API checks it as the ring's does: `publish` and
 //! `collect` take the main flag for their duration, `latch` and the reading of the current
-//! buffer take the audio flag, and a second concurrent caller gets [`SlotBusy`]. Compiled code
-//! takes no flag (it is the audio side by contract) and runs the protocol inline;
-//! [`SlotBuf::latch_raw`] is the same protocol for Rust, `unsafe` because it trusts the caller
-//! to be the only audio side.
+//! buffer take the audio flag, and a second concurrent caller gets [`SlotBusy`].
+//! [`SlotBuf::latch_raw`] is the same latch without the flag, `unsafe` because it trusts the
+//! caller to be the only audio side.
+//!
+//! **The latch is the host's, never compiled code's** (design 8.4): the Rust layer latches every
+//! slot of the processor once per block, before the compiled call. Compiled code only reads
+//! `cur_ptr`, `cur_len` and `swapped` (plain loads, no flag: it is the audio side by contract),
+//! so a slice it took from `current()` names a buffer that stays current, and so alive, until
+//! the call returns. A latch inside the call would give that buffer back while the slice still
+//! reads it, and the main side's `collect` could free it under the read.
 
 use std::fmt;
 use std::mem::{offset_of, size_of};
@@ -98,11 +105,6 @@ impl fmt::Debug for Published {
 }
 
 impl Published {
-    /// Offset of `ptr`.
-    pub const PTR: usize = offset_of!(Published, ptr);
-    /// Offset of `len` (in elements).
-    pub const LEN: usize = offset_of!(Published, len);
-
     /// The memory of a buffer, taken by [`crate::buf::BufObj::take_block`].
     ///
     /// # Safety
@@ -235,13 +237,12 @@ impl fmt::Display for SlotError {
 
 /// The payload of a `BufferSlot[T]` (see the module documentation).
 ///
-/// `repr(C)`: compiled code reads and writes `cur_ptr`, `cur_len`, `swapped`, `cur`, `ret` and
-/// `ret_tail`, exchanges `pending` and reads `ret_head` by offset (the layout's
-/// `sync.buffer_slot.*`), and only on the audio thread.
+/// `repr(C)`: compiled code reads `cur_ptr`, `cur_len` and `swapped` by offset (the layout's
+/// `sync.buffer_slot.*`), on the audio thread, after the host's latch on that thread wrote them.
 #[repr(C)]
 pub struct SlotBuf {
-    /// The buffer published and not yet latched: an `Arc::into_raw` pointer, or null. Rust and
-    /// compiled code both exchange it (`AcqRel`).
+    /// The buffer published and not yet latched: an `Arc::into_raw` pointer, or null. Exchanged
+    /// (`AcqRel`) by `publish` and the latch.
     pending: AtomicPtr<Published>,
     /// The address of the first element of the current buffer (0 before the first latch).
     /// Written by the latch, read by `current()`: the audio thread's.
@@ -279,22 +280,12 @@ unsafe impl Send for SlotBuf {}
 unsafe impl Sync for SlotBuf {}
 
 impl SlotBuf {
-    /// Offset of `pending` (an `AtomicPtr`).
-    pub const PENDING: usize = offset_of!(SlotBuf, pending);
-    /// Offset of `cur_ptr` (a `u64`).
+    /// Offset of `cur_ptr` (a `u64`), which compiled code reads.
     pub const CUR_PTR: usize = offset_of!(SlotBuf, cur_ptr);
     /// Offset of `cur_len` (a `u64`).
     pub const CUR_LEN: usize = offset_of!(SlotBuf, cur_len);
     /// Offset of `swapped` (a `u64`, 0 or 1).
     pub const SWAPPED: usize = offset_of!(SlotBuf, swapped);
-    /// Offset of `cur` (a pointer).
-    pub const CUR: usize = offset_of!(SlotBuf, cur);
-    /// Offset of the audio side's index into `ret`.
-    pub const RET_TAIL: usize = offset_of!(SlotBuf, ret_tail);
-    /// Offset of the main side's index into `ret`.
-    pub const RET_HEAD: usize = offset_of!(SlotBuf, ret_head);
-    /// Offset of the first place of `ret`.
-    pub const RET: usize = offset_of!(SlotBuf, ret);
     /// Size of the payload.
     pub const SIZE: usize = size_of::<SlotBuf>();
 

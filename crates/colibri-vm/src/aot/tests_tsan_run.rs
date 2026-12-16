@@ -479,9 +479,7 @@ fn child() {
     match case.as_str() {
         RING_CLEAN => ring_scenario(Mutation::None),
         RING_NO_RELEASE => ring_scenario(Mutation::RingNoRelease),
-        SLOT_CLEAN => slot_scenario(Mutation::None),
-        SLOT_NO_ACQUIRE => slot_scenario(Mutation::SlotNoAcquire),
-        SLOT_NO_RELEASE => slot_scenario(Mutation::SlotNoRelease),
+        SLOT_CLEAN => slot_scenario(),
         _ => scenario(Case::parse(&case)),
     }
 }
@@ -850,96 +848,84 @@ fn control_e_a_ring_whose_release_edge_is_left_out_is_reported() {
     );
 }
 
-// ---- BufferSlot[T]: the acquire of the pending buffer and the release of the give-back ----
+// ---- BufferSlot[T]: the host's latch and compiled reads ----
 
 const SLOT_CLEAN: &str = "slot";
-const SLOT_NO_ACQUIRE: &str = "slot_no_acquire";
-const SLOT_NO_RELEASE: &str = "slot_no_release";
 
-/// Compiled code on the audio thread latches and reads every buffer it gets (four equal words,
-/// the elements are hooked reads); the Vm's thread publishes `[k, k, k, k]` for `k = 1..=N` and
-/// collects what the audio side gave back, through the embedding API's checked side of the same
-/// slot. Two things have to be ordered, and compiled code's atomics are invisible to TSan, so
-/// each has an annotation: the main side's writes of a buffer before the audio side's reads (the
-/// acquire after the exchange of `pending`), and the audio side's reads of a buffer before the
-/// main side's free of it (the release before the store of `ret_tail`).
+/// On the audio thread the host latches (the embedding API's checked latch, whose atomics TSan
+/// sees) and, when a buffer was installed, compiled code reads it (four equal words, the elements
+/// are hooked reads); the Vm's thread publishes `[k, k, k, k]` for `k = 1..=N` and collects what
+/// the audio side gave back. Compiled code makes no edge of its own: the main side's writes of a
+/// buffer are ordered before the compiled reads by the latch's acquire exchange, and the compiled
+/// reads before the main side's free by the latch's release of the give-back (both in Rust, on
+/// the audio thread, around the compiled call).
 const SLOT_PROG: &str = r#"
-fn watch(s: BufferSlot[int], last: int, stop: Atomic[bool]) -> int {
-    let mut seen = 0
-    let mut bad = 0
-    while seen < last && !stop.load() {
-        if s.latch() {
-            let c = s.current()
-            let k = c[0]
-            if c[1] != k || c[2] != k || c[3] != k { bad += 1 }
-            seen = k
-        }
-    }
-    return bad
+fn whole(s: BufferSlot[int]) -> int {
+    let c = s.current()
+    let k = c[0]
+    if c[1] != k || c[2] != k || c[3] != k { return -1 }
+    return k
 }
 "#;
 
 const SLOT_N: i64 = 3_000;
 
-type SlotCall = extern "C" fn(
-    *mut IoBlock,
-    *const colibri_core::sync::SyncHandle,
-    i64,
-    *const colibri_core::sync::SyncHandle,
-) -> i64;
+type SlotCall = extern "C" fn(*mut IoBlock, *const colibri_core::sync::SyncHandle) -> i64;
 
-/// One run of the slot case, in this process (the child's work). `mutation` is `None` for the
-/// clean run, `SlotNoAcquire` and `SlotNoRelease` for the two controls: the same run with one of
-/// the annotations left out of the compiled code.
-fn slot_scenario(mutation: Mutation) {
+/// One run of the slot case, in this process (the child's work).
+fn slot_scenario() {
     use colibri_core::buf::ElemKind;
-    use colibri_core::sync::{AtomicCell, KIND_BOOL, Published, SlotBuf, SlotError, SyncHandle};
+    use colibri_core::sync::{Published, SlotBuf, SlotError, SyncHandle};
     let setup = Setup {
         options: Options {
             tsan: true,
-            mutation,
             ..Options::default()
         },
         tsan_hooks: Some(SANITIZER),
         ..Setup::default()
     };
-    let h = Harness::build(&setup, SLOT_PROG, &["watch"]).expect("the hook-mode build");
+    let h = Harness::build(&setup, SLOT_PROG, &["whole"]).expect("the hook-mode build");
     let slot = SlotBuf::new(ElemKind::I64);
-    let stop_cell = AtomicCell::new(0);
-    let watch = h.code_of("watch") as usize;
+    let whole = h.code_of("whole") as usize;
     struct SendIo(IoBlock);
     // SAFETY: the block is copied to the audio thread and used there only; its pointers are to
     // the harness's table and code, which outlive the thread.
     unsafe impl Send for SendIo {}
     let io0 = SendIo(h.new_io());
+    let until = std::time::Instant::now() + Duration::from_secs(120);
     let audio = {
-        let (slot, stop_cell) = (Arc::clone(&slot), Arc::clone(&stop_cell));
+        let slot = Arc::clone(&slot);
         std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
                 let io0 = io0;
                 let mut io = io0.0;
                 io.budget = i64::MAX;
-                // The handles are made on this thread: they are `Rc`s.
-                let (hs, hstop) = (
-                    SyncHandle::slot(slot),
-                    SyncHandle::atomic(KIND_BOOL, stop_cell).unwrap(),
-                );
-                // SAFETY: `watch` is `(io, BufferSlot[int], int, Atomic[bool]) -> int`, called
-                // with the arguments of that signature; the harness that owns the code outlives
-                // this thread (the parent joins it).
-                let call = unsafe { std::mem::transmute::<usize, SlotCall>(watch) };
-                let bad = call(&mut io, Rc::as_ptr(&hs), SLOT_N, Rc::as_ptr(&hstop));
-                (bad, io.fault.code)
+                // The handle is made on this thread: it is an `Rc`.
+                let hs = SyncHandle::slot(Arc::clone(&slot));
+                // SAFETY: `whole` is `(io, BufferSlot[int]) -> int`, called with the arguments of
+                // that signature; the harness that owns the code outlives this thread (the parent
+                // joins it).
+                let call = unsafe { std::mem::transmute::<usize, SlotCall>(whole) };
+                let (mut seen, mut bad) = (0i64, 0u64);
+                while seen < SLOT_N && std::time::Instant::now() < until {
+                    if slot.latch() == Ok(true) {
+                        let k = call(&mut io, Rc::as_ptr(&hs));
+                        if k <= seen {
+                            bad += 1;
+                        }
+                        seen = seen.max(k);
+                    }
+                }
+                (bad, seen, io.fault.code)
             })
             .unwrap()
     };
-    let until = std::time::Instant::now() + Duration::from_secs(120);
     let (mut lo, mut hi) = (usize::MAX, 0usize);
     let (mut k, mut spins, mut collected) = (1i64, 0u64, 0usize);
-    while k <= SLOT_N {
+    while k <= SLOT_N && std::time::Instant::now() < until {
         collected += slot.collect().unwrap();
-        let bytes: Vec<u8> = (0..4).flat_map(|_| k.to_le_bytes()).collect();
+        let bytes: Vec<u8> = (0..4).flat_map(|_| k.to_ne_bytes()).collect();
         let p = Published::from_bytes(ElemKind::I64, &bytes).unwrap();
         let at = p.as_ptr() as usize;
         match slot.publish(p) {
@@ -949,33 +935,29 @@ fn slot_scenario(mutation: Mutation) {
             }
             Err(SlotError::Full) => {
                 spins += 1;
-                if std::time::Instant::now() > until {
-                    break;
-                }
                 std::hint::spin_loop();
             }
             Err(e) => panic!("{e:?}"),
         }
     }
-    // The audio side has until the deadline to see the last buffer.
+    // The audio side has until the deadline to see the last buffer, and may need room for it.
     while !audio.is_finished() && std::time::Instant::now() < until {
+        collected += slot.collect().unwrap();
         std::hint::spin_loop();
     }
-    stop_cell.bits.store(1, Ordering::Release);
-    let (bad, fault) = audio.join().expect("the audio thread ran");
+    let (bad, seen, fault) = audio.join().expect("the audio thread ran");
     collected += slot.collect().unwrap();
     assert_eq!(fault, 0, "no fault");
     assert!(k > SLOT_N, "the publishes did not finish (stuck at {k})");
+    assert_eq!(seen, SLOT_N, "the last buffer never arrived");
     // The buffers are heap blocks that came and went: the range spans them (the elements of
     // every buffer are inside it).
     println!("TARGET {SLOT_CLEAN} {lo:#x} {hi:#x}");
-    // A race on memory that is not a buffer would be in the clean run's report too: the clean run
-    // has none, so any report in a control is the one annotation that was left out.
     println!(
         "STATS slot published={} collected={collected} bad={bad} spins={spins} rounds={ROUNDS}",
         k - 1
     );
-    assert_eq!(bad, 0, "a buffer arrived torn");
+    assert_eq!(bad, 0, "a buffer arrived torn or out of order");
 }
 
 fn slot_report(r: &Ran) -> String {
@@ -988,7 +970,7 @@ fn slot_report(r: &Ran) -> String {
 }
 
 #[test]
-fn a_slot_between_compiled_code_and_the_vm_is_clean_under_threadsanitizer() {
+fn a_slot_between_the_hosts_latch_compiled_reads_and_the_vm_is_clean_under_threadsanitizer() {
     let r = run_child_named(SLOT_CLEAN);
     let why = slot_report(&r);
     assert!(
@@ -1002,39 +984,4 @@ fn a_slot_between_compiled_code_and_the_vm_is_clean_under_threadsanitizer() {
         "{why}"
     );
     assert_eq!(stat(&r.stdout, "STATS slot", "bad="), 0, "{why}");
-}
-
-fn slot_control(case: &str, what: &str) {
-    let r = run_child_named(case);
-    let why = slot_report(&r);
-    let range = target(&r.stdout);
-    let (n, hit) = reports(&r.stderr, range);
-    assert!(
-        n > 0,
-        "TSan did not report the race of the slot control ({what}): the annotations are blind to it\n{why}"
-    );
-    assert!(
-        hit,
-        "TSan reported races, but none on the buffers of the slot ({:#x}..{:#x})\n{why}",
-        range.0, range.1
-    );
-    assert_eq!(r.status, Some(66), "TSan's exit code\n{why}");
-    assert_eq!(
-        stat(&r.stdout, "STATS slot", "published="),
-        SLOT_N as u64,
-        "{why}"
-    );
-}
-
-#[test]
-fn control_f_a_slot_whose_acquire_of_the_pending_buffer_is_left_out_is_reported() {
-    slot_control(
-        SLOT_NO_ACQUIRE,
-        "no acquire after the exchange of `pending`",
-    );
-}
-
-#[test]
-fn control_g_a_slot_whose_release_of_the_give_back_is_left_out_is_reported() {
-    slot_control(SLOT_NO_RELEASE, "no release before the store of `ret_tail`");
 }

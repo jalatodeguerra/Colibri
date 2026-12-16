@@ -225,22 +225,11 @@ pub enum Mutation {
     RingNoPublish,
     /// A `Ring` push ignores a full ring and overwrites the oldest slot.
     RingIgnoreFull,
-    /// A `BufferSlot` latch does not acquire the buffer it took in hook mode: the
-    /// `__tsan_acquire` after the exchange of `pending` is left out, so TSan sees the main side's
-    /// writes of the elements and the audio side's reads with no edge. A positive control.
-    SlotNoAcquire,
-    /// A `BufferSlot` latch does not release the give-back in hook mode: the `__tsan_release`
-    /// before the store of the queue's tail is left out, so TSan sees the audio side's reads of
-    /// the old buffer and the main side's free of it with no edge. A positive control.
-    SlotNoRelease,
-    /// A `BufferSlot` latch takes the new buffer and gives the old one back, but the view that
-    /// `current()` reads (pointer and length) stays the old buffer's.
-    SlotNoInstall,
-    /// A `BufferSlot` latch ignores a full queue and takes the buffer anyway.
-    SlotIgnoreFull,
-    /// A `BufferSlot` latch installs the new buffer but does not give the old one back (it
-    /// leaks): the view is right, so only the state of the slot shows it.
-    SlotNoGiveBack,
+    /// A `BufferSlot`'s `current()` is a view of the first half of the buffer (the length
+    /// halved: wrong, and still in bounds).
+    SlotShortView,
+    /// A `BufferSlot`'s `swapped()` answers the opposite.
+    SlotSwappedInverted,
 }
 
 impl<'a, 'b> Em<'a, 'b> {
@@ -1286,14 +1275,6 @@ impl<'a, 'b> Em<'a, 'b> {
         if !acquire && self.mutation == Mutation::RingNoRelease {
             return;
         }
-        self.tsan_call(acquire, addr);
-    }
-
-    /// The call of `__tsan_acquire` or `__tsan_release` on `addr` (hook mode only).
-    fn tsan_call(&mut self, acquire: bool, addr: Value) {
-        if !self.tsan {
-            return;
-        }
         let slot = if acquire {
             self.ct.slots.tsan_acquire
         } else {
@@ -1464,23 +1445,12 @@ impl<'a, 'b> Em<'a, 'b> {
 
     // ---- BufferSlot[T] ----
 
-    /// `Op::Sync` of a `BufferSlot`, the audio side: `swapped()` and `current()` are loads of the
-    /// words the latch wrote, and `latch()` is the protocol of
-    /// `colibri_core::sync::SlotBuf::latch_raw`, inline:
-    ///
-    /// ```text
-    /// t = ret_tail; h = ret_head (acquire); t - h >= cap  -> swapped = 0, false
-    /// p = xchg(pending, 0) (acquire);       p == 0        -> swapped = 0, false
-    /// old = cur; old != 0: ret[t & (cap - 1)] = old; ret_tail = t + 1 (release)
-    /// cur = p; cur_ptr = p.ptr; cur_len = p.len; swapped = 1; true
-    /// ```
-    /// It allocates nothing and frees nothing (the old buffer goes into the queue as a bare
-    /// pointer; the main side frees it), and `p`'s two words are read after the exchange that
-    /// acquired them. In hook mode the exchange and the queue's two index accesses are atomic
-    /// instructions TSan cannot see, so the edges are told to it by hand: an acquire on
-    /// `pending` after the exchange and on `ret_head` after its load, a release on `ret_tail`
-    /// before its store (the main side's real atomics on those addresses pair with them).
-    /// `publish` and `collect` are refused by the analysis (the main thread's).
+    /// `Op::Sync` of a `BufferSlot`, the audio side's reads: `swapped()` and `current()` are
+    /// plain loads of the words that the host's latch wrote on this thread before the call
+    /// (`colibri_core::sync::SlotBuf::latch`; design 8.4: the latch is the Rust layer's, once per
+    /// block, never inside compiled code). No allocation, no atomic access and nothing for TSan:
+    /// the edges are the latch's own atomics, in Rust. `latch`, `publish` and `collect` have no
+    /// compiled form (the analysis refuses them).
     fn slot_op(&mut self, st: &[Slot], sk: SyncKind, x: Reg, h: Reg) -> Result<(), String> {
         let Kind::Slot(elem) = *kind(st, h) else {
             unreachable!("the analysis made r{h} a buffer slot")
@@ -1490,139 +1460,41 @@ impl<'a, 'b> Em<'a, 'b> {
         let payload = self.sync_payload(hv);
         match sk {
             SyncKind::SlotSwapped => {
-                // Written by the latch of this thread: a plain word, not the atomic accesses of
-                // the indices.
                 let w = self.ld(I64, flags(), payload, ct.slot_swapped);
-                let b = self.b.ins().icmp_imm_u(IntCC::NotEqual, w, 0);
+                #[cfg(test)]
+                let cc = if self.mutation == Mutation::SlotSwappedInverted {
+                    IntCC::Equal
+                } else {
+                    IntCC::NotEqual
+                };
+                #[cfg(not(test))]
+                let cc = IntCC::NotEqual;
+                let b = self.b.ins().icmp_imm_u(cc, w, 0);
                 self.set(x, &Kind::Bool, b);
             }
             SyncKind::SlotCurrent => {
                 // The pair the latch left: the same view for the whole call (the buffer is not
-                // given back before the next latch). The frozen byte is 1: it is a `Slice`.
+                // given back before the next latch, which is after the call). The frozen byte is
+                // 1: it is a `Slice`.
                 let ptr = self.ld(I64, flags(), payload, ct.slot_cur_ptr);
                 let len = self.ld(I64, flags(), payload, ct.slot_cur_len);
+                #[cfg(test)]
+                let len = if self.mutation == Mutation::SlotShortView {
+                    self.b.ins().ushr_imm_u(len, 1)
+                } else {
+                    len
+                };
                 let frozen = self.b.ins().iconst(I8, 1);
                 self.set_parts(x, &Kind::Buf(elem), &[ptr, len, frozen]);
             }
-            SyncKind::SlotLatch => self.slot_latch(x, payload),
-            SyncKind::SlotPublish | SyncKind::SlotCollect => {
-                return Err("the main thread's half of a buffer slot has no compiled form".into());
+            _ => {
+                return Err(
+                    "the latch and the main thread's half of a buffer slot have no compiled form"
+                        .into(),
+                );
             }
-            _ => unreachable!("a buffer slot operation"),
         }
         Ok(())
-    }
-
-    fn slot_latch(&mut self, x: Reg, payload: Value) {
-        let ct = self.ct;
-        let tail_at = self
-            .b
-            .ins()
-            .iadd_imm_s(payload, i64::from(ct.slot_ret_tail));
-        let head_at = self
-            .b
-            .ins()
-            .iadd_imm_s(payload, i64::from(ct.slot_ret_head));
-        let pending_at = self.b.ins().iadd_imm_s(payload, i64::from(ct.slot_pending));
-        let cap = ct.slot_ret_cap;
-        let done = self.b.create_block();
-        self.b.append_block_param(done, I8);
-        let none = self.b.create_block();
-        let take = self.b.create_block();
-        let got = self.b.create_block();
-        let give = self.b.create_block();
-        let install = self.b.create_block();
-        // Room to give the old buffer back? (`ret_tail` is this side's own.)
-        let t = self.b.ins().atomic_load(I64, flags(), tail_at);
-        let h = self.b.ins().atomic_load(I64, flags(), head_at);
-        self.tsan_edge(true, head_at);
-        let used = self.b.ins().isub(t, h);
-        let full = self
-            .b
-            .ins()
-            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, used, cap as i64);
-        #[cfg(test)]
-        let full = if self.mutation == Mutation::SlotIgnoreFull {
-            self.b.ins().iconst(I8, 0)
-        } else {
-            full
-        };
-        self.b.ins().brif(full, none, &[], take, &[]);
-        // Take the pending buffer, if there is one.
-        self.b.switch_to_block(take);
-        let zero = self.b.ins().iconst(I64, 0);
-        let p = self
-            .b
-            .ins()
-            .atomic_rmw(I64, flags(), AtomicRmwOp::Xchg, pending_at, zero);
-        #[cfg(test)]
-        let acquire = self.mutation != Mutation::SlotNoAcquire;
-        #[cfg(not(test))]
-        let acquire = true;
-        if acquire {
-            self.tsan_call(true, pending_at);
-        }
-        self.b.ins().brif(p, got, &[], none, &[]);
-        // Nothing new: `swapped` is false.
-        self.b.switch_to_block(none);
-        let no = self.b.ins().iconst(I64, 0);
-        self.st(flags(), no, payload, ct.slot_swapped);
-        let f = self.b.ins().iconst(I8, 0);
-        self.b.ins().jump(done, &[f.into()]);
-        // Give the old buffer back (if there was one) and install the new one.
-        self.b.switch_to_block(got);
-        let old = self.ld(I64, flags(), payload, ct.slot_cur);
-        self.b.ins().brif(old, give, &[], install, &[]);
-        self.b.switch_to_block(give);
-        let mask = self.b.ins().iconst(I64, cap as i64 - 1);
-        let at = self.b.ins().band(t, mask);
-        let off = self.b.ins().imul_imm_s(at, 8);
-        let ring = self.b.ins().iadd_imm_s(payload, i64::from(ct.slot_ret));
-        let place = self.b.ins().iadd(ring, off);
-        #[cfg(test)]
-        let give_back = self.mutation != Mutation::SlotNoGiveBack;
-        #[cfg(not(test))]
-        let give_back = true;
-        if give_back {
-            self.st(flags(), old, place, 0);
-        }
-        #[cfg(test)]
-        let release = self.mutation != Mutation::SlotNoRelease;
-        #[cfg(not(test))]
-        let release = true;
-        if release {
-            self.tsan_call(false, tail_at);
-        }
-        if give_back {
-            let next = self.b.ins().iadd_imm_s(t, 1);
-            self.b.ins().atomic_store(flags(), next, tail_at);
-        }
-        self.b.ins().jump(install, &[]);
-        self.b.switch_to_block(install);
-        self.st(flags(), p, payload, ct.slot_cur);
-        let ptr = self.ld(I64, flags(), p, ct.slot_pub_ptr);
-        let len = self.ld(I64, flags(), p, ct.slot_pub_len);
-        // The mutated latch keeps the old view whole (pointer and length of the buffer it gave
-        // back, which stays alive in the return queue until the host collects), so that it is
-        // wrong without being unsafe.
-        #[cfg(test)]
-        let (ptr, len) = if self.mutation == Mutation::SlotNoInstall {
-            (
-                self.ld(I64, flags(), payload, ct.slot_cur_ptr),
-                self.ld(I64, flags(), payload, ct.slot_cur_len),
-            )
-        } else {
-            (ptr, len)
-        };
-        self.st(flags(), ptr, payload, ct.slot_cur_ptr);
-        self.st(flags(), len, payload, ct.slot_cur_len);
-        let yes = self.b.ins().iconst(I64, 1);
-        self.st(flags(), yes, payload, ct.slot_swapped);
-        let t = self.b.ins().iconst(I8, 1);
-        self.b.ins().jump(done, &[t.into()]);
-        self.b.switch_to_block(done);
-        let r = self.b.block_params(done)[0];
-        self.set(x, &Kind::Bool, r);
     }
 
     // ---- buffers ----

@@ -88,7 +88,7 @@ fn make_slots() -> Slots {
     let s = BufferSlot[float]()
     return Slots { w: s, i: BufferSlot[int](), again: s }
 }
-fn latch_for(s: BufferSlot[float], i: BufferSlot[int]) -> bool { return s.latch() }
+fn read_for(s: BufferSlot[float], i: BufferSlot[int]) -> bool { return s.swapped() }
 class BufHold { b: Buffer[float], f: Buffer[f32] }
 fn make_buf() -> BufHold { return BufHold { b: Buffer[float](4), f: Buffer[f32](4) } }
 class CfgB { buf: Buffer[float], n: int }
@@ -1653,16 +1653,15 @@ fn the_slot_check_for_a_parameter_reads_the_plan_and_a_damaged_element_is_refuse
     use crate::activate::Plan;
     use colibri_core::buf::ElemKind;
     let h = proc_harness();
-    let latch = h.fn_id("latch_for").0;
-    let plan =
-        Plan::from_program(&h.program, &[]).with_entries(&h.program, &[h.fn_id("latch_for")]);
+    let read = h.fn_id("read_for").0;
+    let plan = Plan::from_program(&h.program, &[]).with_entries(&h.program, &[h.fn_id("read_for")]);
     let encoded = plan.encode();
     let plan = Plan::decode(&encoded).expect("the plan decodes");
-    check_handle_param(&plan, latch, 0, &slot_value(ElemKind::F64)).expect("a BufferSlot[float]");
-    check_handle_param(&plan, latch, 1, &slot_value(ElemKind::I64)).expect("a BufferSlot[int]");
+    check_handle_param(&plan, read, 0, &slot_value(ElemKind::F64)).expect("a BufferSlot[float]");
+    check_handle_param(&plan, read, 1, &slot_value(ElemKind::I64)).expect("a BufferSlot[int]");
     for (i, elem) in [(0, ElemKind::I64), (1, ElemKind::F64), (0, ElemKind::U8)] {
         let e =
-            check_handle_param(&plan, latch, i, &slot_value(elem)).expect_err("the other element");
+            check_handle_param(&plan, read, i, &slot_value(elem)).expect_err("the other element");
         assert!(matches!(e.reason, Reason::WrongSlotElem { .. }), "{e}");
     }
     // A cut record is refused, not read.

@@ -285,7 +285,10 @@ fn host_functions_pass_slots_both_ways() {
         s.publish(&[3.0]).unwrap();
     })
     .unwrap();
-    vm.register_fn_named("take", ["s"], |s: BufferSlot<f64>| s.latch().unwrap())
+    // The host's latch, and a real-time read of the audio side.
+    vm.register_fn_named("flip", ["s"], |s: BufferSlot<f64>| s.latch().unwrap())
+        .unwrap();
+    vm.register_fn_named("take", ["s"], |s: BufferSlot<f64>| s.swapped().unwrap())
         .unwrap()
         .realtime();
     let c = s.clone();
@@ -300,7 +303,7 @@ fn host_functions_pass_slots_both_ways() {
     assert_eq!(parsed.canonical_text(), text);
     vm.load_source(
         "main.colibri",
-        "fn run() -> float {\n    let s = slot()\n    put(s)\n    take(s)\n    return s.current()[0]\n}\n",
+        "fn run() -> float {\n    let s = slot()\n    put(s)\n    flip(s)\n    assert(take(s))\n    return s.current()[0]\n}\n",
     )
     .unwrap_or_else(|e| panic!("{}", e.render(false)));
     let run = vm.get_fn::<(), f64>("run").unwrap();

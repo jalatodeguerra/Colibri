@@ -264,15 +264,15 @@ jobs:
           # from the flags) runs the two-thread test and its four positive controls: each case
           # is a child process of the test binary, and a control that TSan does not report fails.
           # Two more cases are the `Ring[T]` (design 8.4): a clean two-way run and a control whose
-          # release annotations are left out by `Options::mutation`. Three more are the
-          # `BufferSlot[T]`: a clean run and two controls, one without the acquire of the pending
-          # buffer and one without the release of the give-back.
+          # release annotations are left out by `Options::mutation`. One more is the
+          # `BufferSlot[T]`: a clean run of the host's latch, compiled reads and the Vm's publish
+          # and collect (compiled code only reads a slot: its edges are the latch's, in Rust).
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features aot --lib aot::tests_tsan 2>&1 | tee aot-tsan.log
-          # Without the cfg the ten tests of `tests_tsan_run` do not exist and the filter passes:
-          # all ten must have run and passed.
+          # Without the cfg the eight tests of `tests_tsan_run` do not exist and the filter passes:
+          # all eight must have run and passed.
           n=$(grep -c '^test aot::tests_tsan_run::.* ok$' aot-tsan.log || true)
-          echo "tests of tests_tsan_run that passed: $n of 10"
-          [ "$n" -eq 10 ]
+          echo "tests of tests_tsan_run that passed: $n of 8"
+          [ "$n" -eq 8 ]
 
   # AddressSanitizer on the native tier. The `sanitizers` job builds `colibri-vm` without the
   # `native` feature, so `cfg(native_tier)` is unset there and `tests/native.rs` compiles to nothing.

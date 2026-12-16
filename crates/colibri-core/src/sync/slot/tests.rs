@@ -252,32 +252,12 @@ fn a_shared_current_outlives_the_give_back_and_the_collect() {
 }
 
 #[test]
-fn the_payload_offsets_are_aligned_and_in_one_piece() {
-    for off in [
-        SlotBuf::PENDING,
-        SlotBuf::CUR_PTR,
-        SlotBuf::CUR_LEN,
-        SlotBuf::SWAPPED,
-        SlotBuf::CUR,
-        SlotBuf::RET_TAIL,
-        SlotBuf::RET_HEAD,
-        SlotBuf::RET,
-        Published::PTR,
-        Published::LEN,
-    ] {
+fn the_words_compiled_code_reads_are_aligned_and_in_the_payload() {
+    for off in [SlotBuf::CUR_PTR, SlotBuf::CUR_LEN, SlotBuf::SWAPPED] {
         assert_eq!(off % 8, 0);
+        assert!(off + 8 <= SlotBuf::SIZE);
     }
-    const { assert!(SlotBuf::RET + 8 * RETURN_CAP <= SlotBuf::SIZE) };
     const { assert!(RETURN_CAP.is_power_of_two()) };
-    // The `Arc` pointer is the address of the `Published`, whose `ptr` is the first word.
-    let (p, _) = ints(1, 1);
-    let first = p.as_ptr() as usize;
-    let raw = Arc::into_raw(p);
-    // SAFETY: `raw` is the live pointer just made; `ptr` is a word at `Published::PTR`.
-    let at = unsafe { raw.cast::<u8>().add(Published::PTR).cast::<usize>().read() };
-    assert_eq!(at, first);
-    // SAFETY: the pointer came from `into_raw` and is freed once.
-    drop(unsafe { Arc::from_raw(raw) });
 }
 
 /// The main side publishes buffers whose elements all hold one number while the audio side
@@ -415,7 +395,10 @@ fn a_view_that_outlives_its_handle_is_empty() {
     let buffer = Arc::downgrade(&h.slot_arc().unwrap().current_shared().unwrap().unwrap());
     assert_eq!(view.get(2).unwrap(), Value::Int(7));
     drop(h);
-    assert!(buffer.upgrade().is_none(), "the slot and its buffer are gone");
+    assert!(
+        buffer.upgrade().is_none(),
+        "the slot and its buffer are gone"
+    );
     assert_eq!(view.len(), 0, "the view still names the freed buffer");
     assert!(view.get(0).is_err());
 }
@@ -434,7 +417,10 @@ fn a_view_holds_its_buffer_while_another_latch_and_the_collect_go_by() {
     s.publish(b).unwrap();
     assert_eq!(s.latch(), Ok(true), "the host's latch");
     assert_eq!(s.collect(), Ok(1));
-    assert!(wa.upgrade().is_some(), "the view still holds the first buffer");
+    assert!(
+        wa.upgrade().is_some(),
+        "the view still holds the first buffer"
+    );
     assert_eq!((view.len(), view.get(1).unwrap()), (2, Value::Int(3)));
     let now = h.slot_current().unwrap();
     assert_eq!((now.len(), now.get(0).unwrap()), (1, Value::Int(4)));

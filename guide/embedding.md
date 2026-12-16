@@ -273,14 +273,15 @@ slot.
 
 - The main side calls `publish(&[T])` (a copy of the data becomes the newest buffer) and
   `collect()` (frees the buffers the audio side gave back). `publish` answers
-  `Err(SlotError::Full)` while four given-back buffers are not collected, so call `collect()`
-  first.
-- The audio side calls `latch()` once per block: it takes the newest published buffer, if any,
-  and `swapped()` says whether it did. `current()` copies the current buffer into a `Vec`; a real
+  `Err(colibri::SlotError::Full)` while four given-back buffers are not collected, so call
+  `collect()` first.
+- The audio side calls `latch()` once per block, before it runs the block's code (a script's
+  `@realtime` code only reads the slot): it takes the newest published buffer, if any, and
+  `swapped()` says whether it did. `current()` copies the current buffer into a `Vec`; a real
   audio thread reads it in place with `SlotBuf::current_raw` instead (`colibri::BufferSlot::slot`
   gives the `Arc<SlotBuf>`, in `colibri_core::sync`) and never allocates.
 - Each side is checked: a second thread entering the same side at the same moment gets
-  `Err(SlotBusy)` instead of racing.
+  `Err(colibri::SlotBusy)` instead of racing.
 
 ```rust
 use colibri_runtime as colibri;

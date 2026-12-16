@@ -375,15 +375,15 @@ mod audited {
     }
 
     #[test]
-    fn calls_that_latch_and_read_a_buffer_slot_are_audited_and_allocate_nothing() {
-        // The slot is made, and its buffers published and collected, by the test (the main
-        // side, outside the audited calls); the audited calls latch and read. The comparison with
-        // compiled code needs the handles of an activation, so under `aot` the functions are
-        // interpreter only.
+    fn calls_that_read_a_buffer_slot_are_audited_and_allocate_and_free_nothing() {
+        // The slot is made, and its buffers published, latched and collected, by the test (the
+        // main side and the host, outside the audited calls); the audited calls read. The old
+        // buffer of a latch is freed by the test's `collect`, never by the next audited read.
+        // The comparison with compiled code needs the handles of an activation, so under `aot`
+        // the functions are interpreter only.
         let source = "
     @realtime
     fn step(s: BufferSlot[float], i: int) -> float {
-        s.latch()
         let c = s.current()
         if c.len() == 0 { return -1.0 }
         return c[i % c.len()]
@@ -400,15 +400,19 @@ mod audited {
         b[0] = 0.5
         b[1] = 1.5
         s.publish(b)
+        s.latch()
         assert_eq(step(s, 1), 1.5)
         assert(fresh(s))
+        s.latch()
+        assert(!fresh(s))
         assert_eq(step(s, 2), 0.5)
-        assert_eq(s.collect(), 0)
         let c = Buffer[float](1)
         c[0] = 9.0
         s.publish(c)
-        assert_eq(step(s, 5), 9.0)
+        s.latch()
         assert_eq(s.collect(), 1)
+        assert_eq(step(s, 5), 9.0)
+        assert(fresh(s))
     }
     ";
         let o = run("slot", source, &["--realtime"]);
