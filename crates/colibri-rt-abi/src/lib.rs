@@ -37,7 +37,11 @@ use core::mem::{offset_of, size_of};
 /// 4: compiled code reads `consts` (the [`ConstEntry`] table of module values, row 12 part 2),
 /// and its offset and the entry's size and offsets (`io.consts`, `io.const.*`) joined the layout
 /// numbers.
-pub const IOBLOCK_ABI: u32 = 4;
+///
+/// 5: the TSan hook slots of the table (`slot::TSAN_*`, 192..204, row 14) are named in the layout
+/// numbers (`io.rt.slot.tsan_*`); a hook-mode object reaches the sanitizer's functions through
+/// them, a production table has them null.
+pub const IOBLOCK_ABI: u32 = 5;
 
 /// `Fault::code` of a call that did not fault.
 pub const FAULT_NONE: u32 = 0;
@@ -299,7 +303,7 @@ impl IoBlock {
 /// | `0..64` | math and rounding wrappers, below | 7b |
 /// | `64..128` | the buffer kernels (`fill`, `copy_from`, `scale`, `add_from`, `scale_from`), `64..69` | 8 |
 /// | `128..192` | the `Sync` helpers (atomics, `ParamValues`, `Ring`, `BufferSlot`) | 7c, 10 |
-/// | `192..224` | the TSan hooks (`__tsan_func_entry/exit`, `read1..8`, `write1..8`), null in production | 14 |
+/// | `192..224` | the TSan hooks (`__tsan_func_entry/exit`, `read1..8`, `unaligned_read16`, and the writes: `192..204`), null in production | 14 |
 /// | `224..256` | spare | |
 /// | `256..` | the realtime host shims of one program, numbered from [`HOST`] in the order the compiler first meets them | 7b |
 ///
@@ -372,13 +376,44 @@ pub mod slot {
     /// One past the last slot the buffer range uses.
     pub const BUFFER_END: u32 = BUFFER + 5;
     pub const SYNC: u32 = 128;
+    /// The first slot of the TSan hooks (row 14; design 7.6): the range `192..224` is reserved,
+    /// the twelve slots below are used. Compiled code reaches them only when the object was made in
+    /// hook mode (`Options::tsan`); a production table has them all null and a production object
+    /// has no call through them.
     pub const TSAN: u32 = 192;
+    /// `__tsan_func_entry(return_address: *const u8)`.
+    pub const TSAN_FUNC_ENTRY: u32 = TSAN;
+    /// `__tsan_func_exit()`.
+    pub const TSAN_FUNC_EXIT: u32 = TSAN + 1;
+    /// `__tsan_read1(addr: *const u8)`, a read of 1 byte, and likewise the next three. These
+    /// four (and `write1..8`) are the sanitizer's *aligned* entry points: compiled code calls them
+    /// only for an access at an address that is a multiple of its size.
+    pub const TSAN_READ1: u32 = TSAN + 2;
+    pub const TSAN_READ2: u32 = TSAN + 3;
+    pub const TSAN_READ4: u32 = TSAN + 4;
+    pub const TSAN_READ8: u32 = TSAN + 5;
+    /// `__tsan_unaligned_read16(addr)`: one 128-bit vector load of the idiom vectorizer. **Not**
+    /// `__tsan_read16`: a vector access is aligned to its element only (4 bytes for `f32`), and
+    /// the aligned entry point rounds the address down to 8 bytes, so for an `f32` vector at an
+    /// address that is 4 more than a multiple of 8 it would name the 4 bytes before the access and
+    /// miss its last element.
+    pub const TSAN_UNALIGNED_READ16: u32 = TSAN + 6;
+    /// `__tsan_write1(addr: *mut u8)`, a write of 1 byte, and likewise the next four.
+    pub const TSAN_WRITE1: u32 = TSAN + 7;
+    pub const TSAN_WRITE2: u32 = TSAN + 8;
+    pub const TSAN_WRITE4: u32 = TSAN + 9;
+    pub const TSAN_WRITE8: u32 = TSAN + 10;
+    /// `__tsan_unaligned_write16(addr)`: one 128-bit vector store (see
+    /// [`TSAN_UNALIGNED_READ16`]).
+    pub const TSAN_UNALIGNED_WRITE16: u32 = TSAN + 11;
+    /// One past the last slot the TSan range uses.
+    pub const TSAN_END: u32 = TSAN + 12;
     /// The first slot of the host shims of a program.
     pub const HOST: u32 = 256;
 
     /// Every named slot, `(layout name without the `io.` prefix, number)`, in slot order; the
     /// range starts follow. The names are what the layout contract records.
-    pub const NAMED: [(&str, u32); 35] = [
+    pub const NAMED: [(&str, u32); 46] = [
         ("rt.slot.sin", SIN),
         ("rt.slot.cos", COS),
         ("rt.slot.tan", TAN),
@@ -412,7 +447,18 @@ pub mod slot {
         ("rt.slot.buf_add_from", BUF_ADD_FROM),
         ("rt.slot.buf_scale_from", BUF_SCALE_FROM),
         ("rt.slot.sync", SYNC),
-        ("rt.slot.tsan", TSAN),
+        ("rt.slot.tsan_func_entry", TSAN_FUNC_ENTRY),
+        ("rt.slot.tsan_func_exit", TSAN_FUNC_EXIT),
+        ("rt.slot.tsan_read1", TSAN_READ1),
+        ("rt.slot.tsan_read2", TSAN_READ2),
+        ("rt.slot.tsan_read4", TSAN_READ4),
+        ("rt.slot.tsan_read8", TSAN_READ8),
+        ("rt.slot.tsan_unaligned_read16", TSAN_UNALIGNED_READ16),
+        ("rt.slot.tsan_write1", TSAN_WRITE1),
+        ("rt.slot.tsan_write2", TSAN_WRITE2),
+        ("rt.slot.tsan_write4", TSAN_WRITE4),
+        ("rt.slot.tsan_write8", TSAN_WRITE8),
+        ("rt.slot.tsan_unaligned_write16", TSAN_UNALIGNED_WRITE16),
         ("rt.slot.host", HOST),
     ];
 
@@ -562,7 +608,23 @@ mod tests {
             ],
             [64, 65, 66, 67, 68, 69]
         );
-        assert_eq!(IOBLOCK_ABI, 4);
+        // The TSan range: twelve hooks from 192, in the order of the sanitizer's own names.
+        assert_eq!(
+            [
+                slot::TSAN_FUNC_ENTRY,
+                slot::TSAN_FUNC_EXIT,
+                slot::TSAN_READ1,
+                slot::TSAN_READ8,
+                slot::TSAN_UNALIGNED_READ16,
+                slot::TSAN_WRITE1,
+                slot::TSAN_WRITE8,
+                slot::TSAN_UNALIGNED_WRITE16,
+                slot::TSAN_END
+            ],
+            [192, 193, 194, 197, 198, 199, 202, 203, 204]
+        );
+        const { assert!(slot::TSAN_END <= 224) };
+        assert_eq!(IOBLOCK_ABI, 5);
         assert_eq!(slot::name(slot::POW), Some("pow"));
         assert_eq!(slot::name(slot::HOST), None);
     }

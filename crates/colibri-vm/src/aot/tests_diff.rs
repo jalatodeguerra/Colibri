@@ -539,6 +539,27 @@ fn every_program_of_the_corpus_runs_the_same_compiled() {
     let _ = FLOATS;
 }
 
+/// Hook mode (row 14) changes no result: every program of the corpus, compiled with the TSan
+/// hooks (which do nothing here), runs the same as the interpreter, and so do generated ones.
+#[test]
+fn the_corpus_in_hook_mode_runs_the_same_compiled() {
+    let hook = Options {
+        tsan: true,
+        ..Options::default()
+    };
+    let mut calls = 0;
+    for p in corpus() {
+        let r = p.run_with(1, hook);
+        r.assert_clean(p.name);
+        calls += r.calls;
+    }
+    assert!(calls > 1000, "{calls}");
+    for seed in 0..6 {
+        let (g, _) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
+        run_generated_with(&g, seed, hook).assert_clean(&format!("generated {seed}"));
+    }
+}
+
 /// The positive controls (design 7.6: "with the operands of `SubF` swapped in the lowering it
 /// reports 125 mismatches, so the method works"): the lowering is given a defect, through the
 /// test-only `Options::mutation`, and the runner must see it, in the result, in the state or in

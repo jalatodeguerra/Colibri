@@ -233,12 +233,24 @@ jobs:
         run: |
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-ffi --lib
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --lib --test vm --test coro_joins --test coro_slots --test leaks --test leaf --test drop_table --test core_state --test thread_checks --test back_edge_steps --test native
-      - name: ThreadSanitizer (colibri-core mem::, colibri-runtime lib & channels)
+      - name: ThreadSanitizer (colibri-core mem::, colibri-runtime lib & channels, compiled code in hook mode)
         env:
           RUSTFLAGS: "-Z sanitizer=thread"
         run: |
+          set -o pipefail
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-core --lib mem::
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-runtime --lib --test channels
+          # Real-time design 7.6: compiled code is invisible to TSan unless the lowering emits the
+          # hooks (`Options::tsan`). `aot::tests_tsan` checks where the hooks are; `tests_tsan_run`
+          # (compiled only in a build with `-Z sanitizer=thread`, `build.rs` sets `colibri_tsan`
+          # from the flags) runs the two-thread test and its four positive controls: each case
+          # is a child process of the test binary, and a control that TSan does not report fails.
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features aot --lib aot::tests_tsan 2>&1 | tee aot-tsan.log
+          # Without the cfg the five tests of `tests_tsan_run` do not exist and the filter passes:
+          # all five must have run and passed.
+          n=$(grep -c '^test aot::tests_tsan_run::.* ok$' aot-tsan.log || true)
+          echo "tests of tests_tsan_run that passed: $n of 5"
+          [ "$n" -eq 5 ]
 
   # AddressSanitizer on the native tier. The `sanitizers` job builds `colibri-vm` without the
   # `native` feature, so `cfg(native_tier)` is unset there and `tests/native.rs` compiles to nothing.

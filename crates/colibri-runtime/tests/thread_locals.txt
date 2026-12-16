@@ -35,3 +35,4 @@ colibri-vm/src/aot/tests.rs::PROBE | test | the stack pointer the probe shim of 
 colibri-vm/src/aot/tests_buf.rs::ARMED | test | whether the counting allocator of the buffer tests counts on this thread (the module is cfg(test))
 colibri-vm/src/aot/tests_buf.rs::ALLOCS | test | the allocations the counting allocator saw on the thread that armed it (the module is cfg(test))
 colibri-vm/src/aot/tests_buf.rs::FREES | test | the frees the counting allocator saw on the thread that armed it (the module is cfg(test))
+colibri-vm/src/aot/tests_tsan.rs::LOG | test | the hook calls the recording table saw on this thread (the module is cfg(test))

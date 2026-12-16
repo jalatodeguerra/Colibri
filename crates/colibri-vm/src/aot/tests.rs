@@ -1575,6 +1575,7 @@ fn unmarked(a: int) -> int
                 ("poke", shim(poke as *const (), &[Int], Unit)),
             ],
             options: Options::default(),
+            tsan_hooks: None,
         }
     }
 }

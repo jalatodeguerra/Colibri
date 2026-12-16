@@ -60,8 +60,8 @@
 //! and acquire-release of `colibri_core::sync`. `fetch_add` wraps; a float is a bit cast;
 //! `Atomic[bool].compare_exchange` is the interpreter's retry loop. Compiled code never reads a
 //! handle's `kind` word (the checker typed every access): the activate-time walk compares it with
-//! [`sync_handle_kind`] of the field's type (row 12). Thread-sanitizer hooks for these accesses
-//! are row 14.
+//! [`sync_handle_kind`] of the field's type (row 12). In hook mode (below) those atomic accesses
+//! are the one kind of access that gets no hook.
 //!
 //! The hand-over of the object graph is [`crate::activate`] (row 12, part 1: the ownership walk,
 //! the private frozen copies, the guard words). It is outside this module and needs no Cranelift,
@@ -71,6 +71,33 @@
 //! `tests_activate` is its suite (it runs compiled code), and the embedding door is
 //! `colibri_runtime::Vm::activate` (and `activate_object`, from the record, for a runner that has
 //! no compiler), in every build.
+//!
+//! **Hook mode** (row 14, design 7.6; [`Options::tsan`]). ThreadSanitizer cannot see machine code
+//! it did not instrument, so a plain run of compiled code proves nothing about races with the Vm
+//! thread. With the option on, every function calls `__tsan_func_entry` (with its return address)
+//! first and `__tsan_func_exit` before every return (a fault's common return included), and
+//! every load and store of heap memory is preceded by `__tsan_read<N>` or `__tsan_write<N>`
+//! (N = 1, 2, 4, 8; the vectorized loops' 128-bit accesses call `__tsan_unaligned_read16` or
+//! `__tsan_unaligned_write16`, since they are aligned to their element only) on its address: class
+//! fields and field blocks, the `Value` payloads that fields and list elements hold (**reads
+//! too**: the spike hooked stores and pointer loads only and a race where the Vm writes what
+//! compiled code reads went unreported), list headers, the guard words, buffer headers and
+//! elements, and the immutable words of a sync handle. Not hooked: the `IoBlock` and the tables it
+//! points at (the audio thread's own scratch, and the hooks are reached through the table), and
+//! the atomic cells of `Atomic` and `ParamValues` (a plain hook before an atomic access would be
+//! reported against the Vm side's atomic access of the same word, which the design shares on
+//! purpose, 7.4.9; the sync accesses the Vm makes are atomics TSan sees, so a non-atomic access of
+//! a cell by the Vm is still reported). The hooks are reached through the extra table slots
+//! `colibri_rt_abi::slot::TSAN_*`, never a symbol, so the object still has no undefined symbol and
+//! the same gate runs on it; a production table has them null and a production object has no call
+//! through them (with the option off the machine code is byte for byte what it was before the
+//! option existed: 1389 of the 1392 objects of the corpus hash equal across the change, and the
+//! other three embed the address of a test-only probe). The recorded program hash of a hook-mode
+//! object is masked ([`Options::bind_program_hash`]), so it differs from a production one (the
+//! runner's comparison of the recorded hash with the pack's is row 15), and the stack bound counts a run-time function below every frame. `tests_tsan` checks the
+//! hooks with a recording table (the exact sequence of each form, entry and exit on every path,
+//! none on the block); `tests_tsan_run` (a build with `-Z sanitizer=thread` only) runs the
+//! two-thread stress test and the four positive controls.
 //!
 //! **Module values** (row 12, part 2; design 6.2 and 7.3). A `const` whose initialiser is a
 //! literal constant expression ([`fold`]: literals, `-`, `!`, `&&`, `||`, the arithmetic and
@@ -137,6 +164,12 @@ mod tests_obj;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_sync;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_tsan;
+#[cfg(all(test, colibri_tsan))]
+#[allow(unsafe_code)]
+mod tests_tsan_run;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_vec;
@@ -357,6 +390,18 @@ pub struct Options {
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have
     /// the scalar loop to compare with.
     pub vectorize: bool,
+    /// Hook mode for ThreadSanitizer (design 7.6, row 14): every compiled function calls
+    /// `__tsan_func_entry` (with its return address) first and `__tsan_func_exit` before every
+    /// return, and every load and store of heap memory is preceded by `__tsan_read<N>` or
+    /// `__tsan_write<N>` on its address, all through the extra `RtTable` slots `slot::TSAN_*`
+    /// (never a symbol: the object still has none). TSan cannot see uninstrumented machine code,
+    /// so without the hooks a "clean" run proves nothing. **A test configuration only**: a
+    /// production table has those slots null, so the object this makes is not for it; the
+    /// recorded program hash of such an object differs ([`Options::bind_program_hash`]), so the
+    /// runner's comparison with the pack's hash (row 15) will refuse it against a production pack.
+    /// Off, the machine code is byte for byte what it was before the option existed (measured
+    /// once over the corpus when the option was added; see the module documentation).
+    pub tsan: bool,
     /// The linkage of the compiled functions: `Export` (the default, what an in-process module
     /// looks them up by) or `Local` (an object, which exports its tables only: [`emit_object`]
     /// sets it).
@@ -374,6 +419,32 @@ pub struct Options {
     pub mutation: lower::Mutation,
 }
 
+/// What a hook-mode object's recorded program hash is masked with (see
+/// [`Options::bind_program_hash`]): 32 bytes, none zero.
+const TSAN_HASH_MASK: [u8; 32] = [
+    0x54, 0x53, 0x41, 0x4e, 0x3a, 0x68, 0x6f, 0x6f, 0x6b, 0x73, 0x3a, 0x72, 0x6f, 0x77, 0x31, 0x34,
+    0xa5, 0x5a, 0xc3, 0x3c, 0x96, 0x69, 0xf0, 0x0f, 0x81, 0x18, 0xe7, 0x7e, 0xb4, 0x4b, 0xd2, 0x2d,
+];
+
+impl Options {
+    /// The program hash an object made with these options records, from the hash the build
+    /// computed for the program (design 7.2). The options that change the machine code without
+    /// changing the program are part of the identity of the object: a production object records
+    /// `program_hash` as it is, and a hook-mode object ([`Options::tsan`]) records it masked, so
+    /// the two can never be mistaken for each other (once the runner compares the recorded hash
+    /// with the pack's, row 15) and no hook-mode object matches the hash of a pack built for production. The mask is a bijection
+    /// (xor with a fixed pattern of non-zero bytes), so it differs in every byte.
+    pub fn bind_program_hash(&self, program_hash: &[u8; 32]) -> [u8; 32] {
+        let mut h = *program_hash;
+        if self.tsan {
+            for (b, m) in h.iter_mut().zip(TSAN_HASH_MASK) {
+                *b ^= m;
+            }
+        }
+        h
+    }
+}
+
 impl Default for Options {
     fn default() -> Options {
         Options {
@@ -381,6 +452,7 @@ impl Default for Options {
             runtime_stack: RUNTIME_STACK,
             budget: true,
             vectorize: true,
+            tsan: false,
             function_linkage: Linkage::Export,
             capture_unwind: false,
             #[cfg(test)]
@@ -398,9 +470,22 @@ pub fn build_table(
     compiled: &Compiled,
     shim_of: &dyn Fn(&str) -> Option<colibri_rt_abi::RtShim>,
 ) -> Result<colibri_rt_abi::rt::RtTableBuf, colibri_rt_abi::rt::TableError> {
+    build_table_with(compiled, shim_of, None)
+}
+
+/// [`build_table`] with the TSan slots filled from `hooks`, for the table of an object made in
+/// hook mode ([`Options::tsan`]); `None` leaves them null, which is what a production table has.
+pub fn build_table_with(
+    compiled: &Compiled,
+    shim_of: &dyn Fn(&str) -> Option<colibri_rt_abi::RtShim>,
+    hooks: Option<&colibri_rt_abi::rt::TsanHooks>,
+) -> Result<colibri_rt_abi::rt::RtTableBuf, colibri_rt_abi::rt::TableError> {
     use colibri_rt_abi::rt::{RtTableBuilder, TableError};
     let mut b = RtTableBuilder::new();
     b.with_math().with_buffers();
+    if let Some(h) = hooks {
+        b.with_tsan(h);
+    }
     for s in &compiled.shims {
         let shim = shim_of(&s.name).ok_or_else(|| TableError::Missing(s.name.clone()))?;
         b.host(s.slot - slot::HOST, &s.name, &shim, &s.params, s.ret)?;
@@ -554,6 +639,7 @@ fn stack_report(
     frames: &BTreeMap<FnId, u64>,
     roots: &[FnId],
     runtime_stack: u64,
+    tsan: bool,
 ) -> StackReport {
     // Post-order over the acyclic graph, so that every callee has its bound before its caller.
     let mut bound: HashMap<FnId, u64> = HashMap::new();
@@ -573,7 +659,11 @@ fn stack_report(
                 .map(|c| bound[c])
                 .max()
                 .unwrap_or(0)
-                .max(if ans[&f].uses_table { runtime_stack } else { 0 });
+                .max(if ans[&f].uses_table || tsan {
+                    runtime_stack
+                } else {
+                    0
+                });
             bound.insert(f, frames[&f] + below);
             path.pop();
         }
@@ -739,6 +829,8 @@ pub fn compile_with<M: Module>(
             }
             em.vectorize = options.vectorize;
             em.budget = options.budget;
+            em.tsan = options.tsan;
+            em.tsan_entry();
             #[cfg(test)]
             {
                 em.vector_probe = options.vector_probe;
@@ -782,7 +874,7 @@ pub fn compile_with<M: Module>(
     }
     fault_lines.sort_unstable();
     fault_lines.dedup();
-    let stack = stack_report(&ans, &frames, roots, options.runtime_stack);
+    let stack = stack_report(&ans, &frames, roots, options.runtime_stack, options.tsan);
     for (r, bound) in &stack.roots {
         if *bound > options.stack_limit {
             return Err(Error::Stack {

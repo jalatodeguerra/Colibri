@@ -177,6 +177,9 @@ pub(super) struct Em<'a, 'b> {
     consts: &'a HashMap<GlobalId, ConstSite>,
     /// Whether the loops charge `io.budget` (see [`Em::charge`]).
     pub budget: bool,
+    /// Hook mode (design 7.6, `Options::tsan`): the sanitizer's hooks before every access of heap
+    /// memory and around every function.
+    pub tsan: bool,
     /// Whether the idiom vectorizer is on (see [`vector`]).
     pub vectorize: bool,
     /// The line of the guard of every loop that was vectorized.
@@ -242,12 +245,91 @@ impl<'a, 'b> Em<'a, 'b> {
             literals,
             consts,
             budget: true,
+            tsan: false,
             vectorize: true,
             vectorized: Vec::new(),
             #[cfg(test)]
             vector_probe: None,
             #[cfg(test)]
             mutation: Mutation::None,
+        }
+    }
+
+    /// A load of heap memory (what the Vm can also reach: class fields, field blocks, list headers
+    /// and elements, guard words, buffer headers and elements, sync payload words). In hook mode
+    /// ([`Em::tsan`]) it is preceded by the sanitizer's `__tsan_read<N>` through the table, as
+    /// `-fsanitize=thread` precedes every access of instrumented code (design 7.6); otherwise it
+    /// is the load, and nothing else. Loads of the `IoBlock`, its tables (the const table, the
+    /// `RtTable`) and the atomic words of `Atomic`/`ParamValues` go through `self.b` directly:
+    /// see [`Em::hook`].
+    fn ld(&mut self, ty: Type, fl: MemFlagsData, base: Value, off: i32) -> Value {
+        self.hook(false, ty.bytes(), base, off);
+        self.b.ins().load(ty, fl, base, off)
+    }
+
+    /// A store to heap memory, hooked like [`Em::ld`].
+    fn st(&mut self, fl: MemFlagsData, v: Value, base: Value, off: i32) {
+        let ty = self.b.func.dfg.value_type(v);
+        self.hook(true, ty.bytes(), base, off);
+        self.b.ins().store(fl, v, base, off);
+    }
+
+    /// In hook mode: the call of `__tsan_read<bytes>` or `__tsan_write<bytes>` on `base + off`
+    /// (for 16 bytes, `__tsan_unaligned_read16`/`write16`: a vector access is aligned to its
+    /// element only; every narrower access is at a multiple of its size).
+    ///
+    /// Not hooked, on purpose: (1) the `IoBlock` and the tables it points at (const table,
+    /// `RtTable`): the audio thread's own scratch and tables that nothing writes while the graph
+    /// is live (the hooks are reached through the table, so hooking the table would recurse);
+    /// (2) the stack of compiled code (spills; no load of it is a Cranelift `load` of ours);
+    /// (3) the **atomic** accesses of `Atomic` and `ParamValues` cells, which are `atomic_*`
+    /// instructions: a plain `__tsan_read8` before an atomic load would be reported against the
+    /// Vm thread's atomic store of the same cell, a race that is not one (7.4.9: these are the
+    /// words the two sides share by design, through atomics only). TSan sees the Vm side's
+    /// atomics through its own instrumentation and has nothing to compare an invisible atomic
+    /// with, so a bug that makes the Vm touch a cell non-atomically is still reported (the
+    /// stress test has the Vm side use only the atomic API). The plain loads of a handle's
+    /// `payload` word and of an array's `len` and `cells` ARE hooked (they are immutable words).
+    fn hook(&mut self, write: bool, bytes: u32, base: Value, off: i32) {
+        if !self.tsan {
+            return;
+        }
+        let at = match bytes {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            16 => 4,
+            n => unreachable!("an access of {n} bytes"),
+        };
+        let slot = if write {
+            self.ct.slots.tsan_write[at]
+        } else {
+            self.ct.slots.tsan_read[at]
+        };
+        let addr = if off == 0 {
+            base
+        } else {
+            self.b.ins().iadd_imm_s(base, i64::from(off))
+        };
+        self.call_table(slot, &[I64], None, &[addr]);
+    }
+
+    /// In hook mode: `__tsan_func_exit` before a `return`.
+    fn ret(&mut self, vals: &[Value]) {
+        if self.tsan {
+            let slot = self.ct.slots.tsan_func_exit;
+            self.call_table(slot, &[], None, &[]);
+        }
+        self.b.ins().return_(vals);
+    }
+
+    /// In hook mode, at the entry of the function: `__tsan_func_entry(return address)`.
+    pub fn tsan_entry(&mut self) {
+        if self.tsan {
+            let ra = self.b.ins().get_return_address(I64);
+            let slot = self.ct.slots.tsan_func_entry;
+            self.call_table(slot, &[I64], None, &[ra]);
         }
     }
 
@@ -381,7 +463,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 t => self.b.ins().iconst(t, 0),
             })
             .collect();
-        self.b.ins().return_(&zeros);
+        self.ret(&zeros);
         let blocks: Vec<((u32, u32, u32), Block)> =
             self.fault_blocks.iter().map(|(k, v)| (*k, *v)).collect();
         for ((code, line, aux_const), blk) in blocks {
@@ -882,10 +964,7 @@ impl<'a, 'b> Em<'a, 'b> {
         if ct.fields_inline(fields.len()) {
             (o, ct.class_fields + idx as i32 * ct.value_size)
         } else {
-            let block = self
-                .b
-                .ins()
-                .load(I64, flags().with_readonly(true), o, ct.class_fields);
+            let block = self.ld(I64, flags().with_readonly(true), o, ct.class_fields);
             (block, idx as i32 * ct.value_size)
         }
     }
@@ -896,22 +975,22 @@ impl<'a, 'b> Em<'a, 'b> {
     fn load_payload(&mut self, d: Reg, k: &Kind, base: Value, off: i32) {
         let ct = self.ct;
         let v = match k {
-            Kind::Float => self.b.ins().load(F64, flags(), base, off + ct.value_word),
-            Kind::Int => self.b.ins().load(I64, flags(), base, off + ct.value_word),
-            Kind::Bool => self.b.ins().load(I8, flags(), base, off + ct.value_byte),
+            Kind::Float => self.ld(F64, flags(), base, off + ct.value_word),
+            Kind::Int => self.ld(I64, flags(), base, off + ct.value_word),
+            Kind::Bool => self.ld(I8, flags(), base, off + ct.value_byte),
             Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) => {
-                let w = self.b.ins().load(I64, flags(), base, off + ct.value_word);
+                let w = self.ld(I64, flags(), base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
             }
             // A buffer: the object the `Value` holds, and its address, length and frozen byte
             // at the published offsets. A buffer of the graph cannot change them while it is
             // live (design 3.6), so one read serves every access through the register.
             Kind::Buf(_) => {
-                let w = self.b.ins().load(I64, flags(), base, off + ct.value_word);
+                let w = self.ld(I64, flags(), base, off + ct.value_word);
                 let obj = self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data));
-                let ptr = self.b.ins().load(I64, flags(), obj, ct.buf_ptr);
-                let len = self.b.ins().load(I64, flags(), obj, ct.buf_len);
-                let frozen = self.b.ins().load(I8, flags(), obj, ct.buf_frozen);
+                let ptr = self.ld(I64, flags(), obj, ct.buf_ptr);
+                let len = self.ld(I64, flags(), obj, ct.buf_len);
+                let frozen = self.ld(I8, flags(), obj, ct.buf_frozen);
                 self.set_parts(d, k, &[ptr, len, frozen]);
                 return;
             }
@@ -930,7 +1009,7 @@ impl<'a, 'b> Em<'a, 'b> {
             Kind::Bool => off + ct.value_byte,
             _ => unreachable!("only scalars are written"),
         };
-        self.b.ins().store(flags(), v, base, at);
+        self.st(flags(), v, base, at);
     }
 
     /// `index >= len` (unsigned: a negative index is out of range too) is a bounds fault.
@@ -947,11 +1026,8 @@ impl<'a, 'b> Em<'a, 'b> {
     /// order of `Guard::violation` (frozen first).
     fn check_list_writable(&mut self, list: Value, pc: usize) {
         let ct = self.ct;
-        let g = self.b.ins().load(I64, flags(), list, ct.list_guard);
-        let words = self
-            .b
-            .ins()
-            .load(I64, flags(), g, ct.rc_data + ct.guard_iterations);
+        let g = self.ld(I64, flags(), list, ct.list_guard);
+        let words = self.ld(I64, flags(), g, ct.rc_data + ct.guard_iterations);
         let (cold, cont) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(cold);
         self.b.ins().brif(words, cold, &[], cont, &[]);
@@ -973,7 +1049,7 @@ impl<'a, 'b> Em<'a, 'b> {
     /// `payload` word. The word is fixed for the life of the handle (the layout contract), which
     /// is longer than any borrow of it, so the load is `readonly`.
     fn sync_payload(&mut self, handle: Value) -> Value {
-        self.b.ins().load(
+        self.ld(
             I64,
             flags().with_readonly(true),
             handle,
@@ -988,9 +1064,9 @@ impl<'a, 'b> Em<'a, 'b> {
     fn param_cell(&mut self, payload: Value, ix: Value, pc: usize) -> Value {
         let ct = self.ct;
         let ro = flags().with_readonly(true);
-        let len = self.b.ins().load(I64, ro, payload, ct.sync_array_len);
+        let len = self.ld(I64, ro, payload, ct.sync_array_len);
         self.check_bounds(ix, len, pc);
-        let cells = self.b.ins().load(I64, ro, payload, ct.sync_array_cells);
+        let cells = self.ld(I64, ro, payload, ct.sync_array_cells);
         let off = self.b.ins().ishl_imm_u(ix, 3);
         self.b.ins().iadd(cells, off)
     }
@@ -1144,7 +1220,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.b.ins().atomic_store(flags(), bits, addr);
             }
             SyncKind::ParamLen => {
-                let len = self.b.ins().load(
+                let len = self.ld(
                     I64,
                     flags().with_readonly(true),
                     payload,
@@ -1200,19 +1276,19 @@ impl<'a, 'b> Em<'a, 'b> {
                 (_, ElemKind::U8) => self.b.ins().ireduce(I8, val),
                 _ => val,
             };
-            self.b.ins().store(fl, val, addr, 0);
+            self.st(fl, val, addr, 0);
             return Ok(());
         }
         let loaded = match el {
-            ElemKind::F32 => self.b.ins().load(F32, fl, addr, 0),
-            ElemKind::F64 => self.b.ins().load(F64, fl, addr, 0),
+            ElemKind::F32 => self.ld(F32, fl, addr, 0),
+            ElemKind::F64 => self.ld(F64, fl, addr, 0),
             ElemKind::I32 => {
-                let w = self.b.ins().load(I32, fl, addr, 0);
+                let w = self.ld(I32, fl, addr, 0);
                 self.b.ins().sextend(I64, w)
             }
-            ElemKind::I64 => self.b.ins().load(I64, fl, addr, 0),
+            ElemKind::I64 => self.ld(I64, fl, addr, 0),
             ElemKind::U8 => {
-                let w = self.b.ins().load(I8, fl, addr, 0);
+                let w = self.ld(I8, fl, addr, 0);
                 self.b.ins().uextend(I64, w)
             }
         };
@@ -1784,24 +1860,24 @@ impl<'a, 'b> Em<'a, 'b> {
                 } else {
                     self.get_parts(st, s)
                 };
-                self.b.ins().return_(&vals);
+                self.ret(&vals);
                 return Ok(true);
             }
             Op::ReturnUnit => {
-                self.b.ins().return_(&[]);
+                self.ret(&[]);
                 return Ok(true);
             }
             Op::ListLen { d, l } => {
                 let p = self.get(st, l);
-                let n = self.b.ins().load(I64, flags(), p, self.ct.list_len);
+                let n = self.ld(I64, flags(), p, self.ct.list_len);
                 self.set(d, &Kind::Int, n);
             }
             Op::ListGetAt { d, l, i } => {
                 let p = self.get(st, l);
                 let ix = self.get(st, i);
-                let len = self.b.ins().load(I64, flags(), p, self.ct.list_len);
+                let len = self.ld(I64, flags(), p, self.ct.list_len);
                 self.check_bounds(ix, len, pc);
-                let buf = self.b.ins().load(I64, flags(), p, self.ct.list_ptr);
+                let buf = self.ld(I64, flags(), p, self.ct.list_ptr);
                 let a = self.b.ins().imul_imm_s(ix, i64::from(self.ct.value_size));
                 let addr = self.b.ins().iadd(buf, a);
                 let k = eff.defs[0].1.clone();
@@ -1814,9 +1890,9 @@ impl<'a, 'b> Em<'a, 'b> {
                 let k = kind(st, v).clone();
                 // The guard first, then the index, as `ListObj::assign` does.
                 self.check_list_writable(p, pc);
-                let len = self.b.ins().load(I64, flags(), p, self.ct.list_len);
+                let len = self.ld(I64, flags(), p, self.ct.list_len);
                 self.check_bounds(ix, len, pc);
-                let buf = self.b.ins().load(I64, flags(), p, self.ct.list_ptr);
+                let buf = self.ld(I64, flags(), p, self.ct.list_ptr);
                 let a = self.b.ins().imul_imm_s(ix, i64::from(self.ct.value_size));
                 let addr = self.b.ins().iadd(buf, a);
                 self.store_payload(&k, addr, 0, val);
@@ -1848,7 +1924,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 #[cfg(not(test))]
                 let checked = true;
                 if checked {
-                    let fz = self.b.ins().load(I8, flags(), ov, self.ct.class_frozen);
+                    let fz = self.ld(I8, flags(), ov, self.ct.class_frozen);
                     self.fault_if(fz, FAULT_FROZEN_WRITE, pc, &[]);
                 }
                 let (base, off) = self.field_addr(ov, t, idx);

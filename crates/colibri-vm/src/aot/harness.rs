@@ -179,6 +179,18 @@ pub(super) fn module_with(probe_flags: &[(&str, &str)]) -> JITModule {
     ))
 }
 
+unsafe extern "C" fn noop_entry(_: *const u8) {}
+unsafe extern "C" fn noop_exit() {}
+unsafe extern "C" fn noop_access(_: *const u8) {}
+
+/// Hooks that do nothing: a hook-mode build run for its results only.
+const NOOP_HOOKS: colibri_rt_abi::rt::TsanHooks = colibri_rt_abi::rt::TsanHooks {
+    func_entry: noop_entry,
+    func_exit: noop_exit,
+    read: [noop_access; 5],
+    write: [noop_access; 5],
+};
+
 /// What a test adds to the plain harness: the interfaces of a host, the interpreter's side of its
 /// functions, the C-ABI shims compiled code calls, and the options of the compiler.
 #[derive(Default)]
@@ -187,6 +199,11 @@ pub(super) struct Setup {
     pub impls: Vec<(&'static str, HostImpl)>,
     pub shims: Vec<(&'static str, RtShim)>,
     pub options: Options,
+    /// What the TSan slots of the table hold (the recorder of the unit tests, the sanitizer's own
+    /// functions in a sanitized build); hooks that do nothing when `options.tsan` is on and this is
+    /// `None`. With `options.tsan` off the slots hold these hooks too if given (the code never
+    /// calls them: a test of that).
+    pub tsan_hooks: Option<colibri_rt_abi::rt::TsanHooks>,
 }
 
 /// The interface of a host that has `body` (the text of a `.cbi` file without its header).
@@ -271,7 +288,12 @@ impl Harness {
                 .find(|(n, _)| name.ends_with(&format!(".{n}")))
                 .map(|(_, s)| *s)
         };
-        let table = super::build_table(&compiled, &shim_of)
+        // Hook mode needs the TSan slots filled: the test's own hooks, or ones that do nothing.
+        let hooks = setup
+            .tsan_hooks
+            .as_ref()
+            .or(setup.options.tsan.then_some(&NOOP_HOOKS));
+        let table = super::build_table_with(&compiled, &shim_of, hooks)
             .unwrap_or_else(|e| panic!("the table of the test: {e}"));
         Ok(Harness {
             program,

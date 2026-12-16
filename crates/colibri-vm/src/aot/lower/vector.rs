@@ -625,13 +625,10 @@ impl Em<'_, '_> {
                 let off = self.b.ins().imul_imm_s(i, width(u.el));
                 let addr = self.b.ins().iadd(views[view].ptr, off);
                 vals[dst] = Some(if u.el == ElemKind::F64 {
-                    (
-                        self.b.ins().load(F64X2, fl, addr, 0),
-                        self.b.ins().load(F64X2, fl, addr, 16),
-                    )
+                    (self.ld(F64X2, fl, addr, 0), self.ld(F64X2, fl, addr, 16))
                 } else {
                     // Four `f32`: one vector, which both halves of the pair name.
-                    let v = self.b.ins().load(F32X4, fl, addr, 0);
+                    let v = self.ld(F32X4, fl, addr, 0);
                     (v, v)
                 });
             }
@@ -641,10 +638,10 @@ impl Em<'_, '_> {
                 let addr = self.b.ins().iadd(views[view].ptr, off);
                 let (lo, hi) = get(vals, src);
                 if u.el == ElemKind::F64 {
-                    self.b.ins().store(fl, lo, addr, 0);
-                    self.b.ins().store(fl, hi, addr, 16);
+                    self.st(fl, lo, addr, 0);
+                    self.st(fl, hi, addr, 16);
                 } else {
-                    self.b.ins().store(fl, lo, addr, 0);
+                    self.st(fl, lo, addr, 0);
                 }
             }
             VOp::Bin { dst, op, a, b } => {
