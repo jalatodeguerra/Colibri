@@ -311,6 +311,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "colibri-lib-fixture"
+version = "0.1.0"
+dependencies = [
+ "colibri-lang",
+ "colibri-pack",
+ "colibri-runtime",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "colibri-lsp"
 version = "0.1.0"
 dependencies = [
@@ -329,6 +340,7 @@ name = "colibri-pack"
 version = "0.1.0"
 dependencies = [
  "colibri-runtime",
+ "libc",
 ]
 
 [[package]]

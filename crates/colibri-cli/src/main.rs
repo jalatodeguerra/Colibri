@@ -43,7 +43,8 @@ enum Command {
     /// resolved as for `run`. It runs on the platform of this `colibri`, unless `--target` and
     /// `--runner` name another. A package with `[rust-dependencies]` is built with a release
     /// runner that has them built in (cargo builds it, once, then it is cached); for another
-    /// platform `--runner` is a project runner built on that one. With `--web` it writes a
+    /// platform `--runner` is a project runner built on that one. `--lib` writes a shared
+    /// library instead, from a library runner. With `--web` it writes a
     /// folder for a static web server instead (`index.html`, `colibri.js`, `colibri.wasm`,
     /// `app.pack`): the program runs in the page, which shows what it prints
     Build {
@@ -69,9 +70,16 @@ enum Command {
         #[arg(long, value_name = "PLATFORM")]
         target: Option<colibri_lang::platform::Target>,
         /// A `colibri` of the target's platform and of this version, to copy as the runner
-        /// (get it from the release of that version). Needs `--target`. It is never downloaded
+        /// (get it from the release of that version). Needs `--target`, except with `--lib`
+        /// (then this platform is the default). It is never downloaded
         #[arg(long, value_name = "FILE")]
         runner: Option<PathBuf>,
+        /// Write a shared library (`.so`, `.dll` or `.dylib`) instead of an executable: the
+        /// program is appended to a library runner, a library built to carry one, which
+        /// `--runner` names. Needs `--runner`; `--target` defaults to this platform. The output is `NAME.so` (`.dll`, `.dylib`) unless `-o`
+        /// says another
+        #[arg(long, conflicts_with = "web")]
+        lib: bool,
         #[command(flatten)]
         build: BuildFlags,
         #[command(flatten)]
@@ -297,6 +305,7 @@ fn main() -> ExitCode {
             web_runner,
             target,
             runner,
+            lib,
             build,
             deps,
         } => {
@@ -324,6 +333,7 @@ fn main() -> ExitCode {
                 deps,
                 target,
                 runner: runner.as_deref(),
+                lib,
             })
         }
         Command::BuildRt(command) => command.run(),

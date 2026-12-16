@@ -17,6 +17,12 @@
 //! bindings marker is compared; a plain `colibri` or the runner of another project is refused).
 //! Another platform needs `--runner`, a project runner built there: nothing is cross-compiled.
 //!
+//! `--lib --runner PATH` writes a shared library instead (`.so`, `.dll`, `.dylib`): the runner is
+//! then a library built by whoever embeds the engine (a plugin, say), which holds the same
+//! version marker (and bindings marker) and which finds its program at run time with
+//! `colibri-pack`, from the path its host gives it or from where it was loaded. The checks are
+//! the executable's, with the header of a shared library instead of an executable's.
+//!
 //! A program for macOS has its `__LINKEDIT` segment extended over the pack ([`crate::macho`]), so
 //! that `codesign -s -` accepts it: this build does that itself on a Mac, and elsewhere warns
 //! that it must be done there.
@@ -32,7 +38,7 @@ use crate::assets;
 use crate::depscmd::{self, DepFlags};
 use crate::macho;
 use crate::pack::{self, Kind, Pack, PackDisk, PackFile, Start};
-use crate::platform::{self, Target};
+use crate::platform::{self, RunnerKind, Target};
 
 /// What `colibri build` was asked for.
 pub struct Options<'a> {
@@ -46,6 +52,19 @@ pub struct Options<'a> {
     pub target: Option<Target>,
     /// A `colibri` of the target's platform, to copy instead of this one.
     pub runner: Option<&'a Path>,
+    /// Write a shared library, copied from the library runner `runner`, instead of an
+    /// executable.
+    pub lib: bool,
+}
+
+impl Options<'_> {
+    fn kind(&self) -> RunnerKind {
+        if self.lib {
+            RunnerKind::Library
+        } else {
+            RunnerKind::Executable
+        }
+    }
 }
 
 /// Builds the executable, printing problems to stderr.
@@ -105,7 +124,7 @@ fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
     let reads = recorder.into_files();
     let out = match options.out {
         Some(out) => out.to_path_buf(),
-        None => default_out(path, options.target),
+        None => default_out(path, options.target, options.lib),
     };
     let pack = make_pack(path, reads, &out)?;
     if out.is_dir() {
@@ -272,8 +291,13 @@ pub(crate) fn program_name(path: &Path) -> String {
     )
 }
 
-fn default_out(path: &Path, target: Option<Target>) -> PathBuf {
-    let suffix = target.map_or(std::env::consts::EXE_SUFFIX, Target::exe_suffix);
+fn default_out(path: &Path, target: Option<Target>, lib: bool) -> PathBuf {
+    let target = target.or_else(Target::host);
+    let suffix = if lib {
+        target.map_or("", RunnerKind::library_suffix)
+    } else {
+        target.map_or(std::env::consts::EXE_SUFFIX, Target::exe_suffix)
+    };
     PathBuf::from(format!("{}{suffix}", program_name(path)))
 }
 
@@ -388,6 +412,13 @@ fn choose_runner(options: &Options<'_>, project: Option<&Project>) -> Result<Cho
             .join(", ")
     };
     let Some(given) = options.runner else {
+        if options.lib {
+            return Err(
+                "`--lib` needs `--runner PATH`, a shared library built to carry a program \
+                 (`colibri` itself is no library)"
+                    .to_string(),
+            );
+        }
         let foreign = options.target.filter(|t| Some(*t) != Target::host());
         if let Some(target) = foreign {
             return Err(if project.is_some() {
@@ -416,13 +447,29 @@ fn choose_runner(options: &Options<'_>, project: Option<&Project>) -> Result<Cho
             })
             .map_err(|e| format!("cannot find the running `colibri` to copy: {e}"));
     };
-    let Some(target) = options.target else {
-        return Err(format!(
-            "`--runner` needs `--target`, the platform the runner is for (one of: {})",
-            list()
-        ));
+    // An explicit `--runner` for an executable says which platform it is for. A library is for
+    // the platform this `colibri` runs on unless `--target` says another.
+    let target = match options.target {
+        Some(target) => target,
+        None if options.lib => Target::host().ok_or_else(|| {
+            format!(
+                "this system is not one of the platforms a program can be built for: say which with `--target` (one of: {})",
+                list()
+            )
+        })?,
+        None => {
+            return Err(format!(
+                "`--runner` needs `--target`, the platform the runner is for (one of: {})",
+                list()
+            ));
+        }
     };
-    check_runner(given, target, project.map(|p| p.found.as_slice()))?;
+    check_runner(
+        given,
+        target,
+        options.kind(),
+        project.map(|p| p.found.as_slice()),
+    )?;
     Ok(Chosen {
         path: given.to_path_buf(),
         interfaces: Vec::new(),
@@ -479,12 +526,14 @@ fn project_runner(options: &Options<'_>, project: &Project) -> Result<Chosen, St
     })
 }
 
-/// Refuses a runner that is not a `colibri` of `target`'s platform and of this version, and, for
+/// Refuses a runner that is not a `colibri` (or, for `RunnerKind::Library`, a shared library that
+/// carries the same markers) of `target`'s platform and of this version, and, for
 /// a package with Rust bindings, one that does not hold exactly those bindings (for one without,
 /// one that holds any).
 fn check_runner(
     runner: &Path,
     target: Target,
+    kind: RunnerKind,
     bindings: Option<&[colibri_runtime::ProjectBinding]>,
 ) -> Result<(), String> {
     let shown = runner.display();
@@ -493,7 +542,7 @@ fn check_runner(
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(format!("the runner `{shown}` is not a file"));
     }
-    platform::check_format(&mut file, target).map_err(|e| format!("`{shown}`: {e}"))?;
+    platform::check_format_of(&mut file, target, kind).map_err(|e| format!("`{shown}`: {e}"))?;
     // (A runner that is a built program already is refused when it is copied.)
     use std::io::Seek;
     file.rewind()
@@ -523,7 +572,7 @@ fn check_runner(
                 .map_err(|e| format!("cannot read the runner `{shown}`: {e}"))?;
             if marker.is_some() {
                 Err(format!(
-                    "the runner `{shown}` is a project runner with Rust bindings built in, and this package declares none: use a plain `colibri` as the runner"
+                    "the runner `{shown}` is a runner with Rust bindings built in, and this package declares none: use a runner without them (a plain `colibri`, or a library built without bindings)"
                 ))
             } else {
                 Ok(())
@@ -877,6 +926,59 @@ mod tests {
         let b = temp_name("out", 0);
         assert_ne!(a, b);
         assert!(a.starts_with(".out.") && a.ends_with(".colibri-build"));
+    }
+
+    #[test]
+    fn a_library_runner_is_for_this_platform_unless_the_target_says_otherwise() {
+        let dir = scratch("host-lib");
+        // The header of a shared library of this platform, and the version marker.
+        let mut lib = platform::host_library_header();
+        lib.extend(
+            format!(
+                "\u{1}colibri-runner-version={}\u{2}",
+                platform::own_version()
+            )
+            .bytes(),
+        );
+        let runner = dir.join("runner");
+        fs::write(&runner, &lib).unwrap();
+        let options = |lib: bool, runner: Option<&Path>, target: Option<Target>| Options {
+            path: Path::new("prog.colibri"),
+            out: None,
+            deps: DepFlags::default(),
+            target,
+            runner: runner.map(|_| &*Box::leak(runner.unwrap().to_path_buf().into_boxed_path())),
+            lib,
+        };
+        // `--lib --runner` without `--target`: this platform. (An executable runner without a
+        // target is still refused, as before.)
+        let chosen = choose_runner(&options(true, Some(&runner), None), None).unwrap();
+        assert_eq!(chosen.path, runner);
+        let err = choose_runner(&options(false, Some(&runner), None), None)
+            .err()
+            .expect("an executable runner needs --target");
+        assert!(err.contains("needs `--target`"), "{err}");
+        // `--lib` with nothing to copy.
+        let err = choose_runner(&options(true, None, None), None)
+            .err()
+            .expect("a library needs a runner");
+        assert!(err.contains("`--lib` needs `--runner"), "{err}");
+        // The default names follow the kind and the target.
+        let linux: Target = "linux-x86_64".parse().unwrap();
+        let windows: Target = "windows-aarch64".parse().unwrap();
+        assert_eq!(
+            default_out(Path::new("prog.colibri"), Some(linux), true),
+            PathBuf::from("prog.so")
+        );
+        assert_eq!(
+            default_out(Path::new("prog.colibri"), Some(windows), true),
+            PathBuf::from("prog.dll")
+        );
+        assert_eq!(
+            default_out(Path::new("prog.colibri"), Some(windows), false),
+            PathBuf::from("prog.exe")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

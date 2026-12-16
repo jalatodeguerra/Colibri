@@ -27,6 +27,7 @@ program built the way this page describes.
 - [Running untrusted scripts](#running-untrusted-scripts)
 - [Interface files](#interface-files)
 - [Running a script's tests from the host](#running-a-scripts-tests-from-the-host)
+- [A library that carries its program](#a-library-that-carries-its-program)
 
 The samples start with this line, which renames the crate to the shorter name the macros and the
 documentation use:
@@ -1681,3 +1682,59 @@ test "a wrong expectation" {
     Ok(())
 }
 ```
+
+## A library that carries its program
+
+`colibri build --lib --runner LIB` writes a shared library (a plugin, say) with a program packed
+after the code of `LIB`, a library you built that embeds `colibri-runtime` (see
+[Building](tools.md#building-build)). The library finds its program at
+run time with the crate `colibri-pack`, which is the format of the pack and its reader and needs
+nothing of the `colibri` tool: no `colibri-lang`, so none of the language server, the debugger or the
+command line, and none of the engine's default features either (no libffi, no C compiler step).
+
+```toml
+[dependencies]
+colibri-pack = "0.1"
+colibri-runtime = { version = "0.1", default-features = false }
+
+[lib]
+crate-type = ["cdylib"]
+```
+
+There are three ways to say which file holds the pack, all of them returning the `Pack` and the open
+file that its assets are read from (`None` when the file has no pack, an error when it has a damaged
+one or one of another format version):
+
+- `colibri_pack::read_path(path)`: a path you were given. A plugin host gives the path of the
+  library to the plugin when it initialises it; this is the way, and it works on every system.
+- `colibri_pack::read_this_library()`: the library this code is linked into, found with `dladdr`
+  (Linux and macOS). Use it when nothing tells the library where it is. The path is the one the
+  loader opened the library with, so it is relative to the folder the process was in when a library
+  was opened by a relative name. On Windows this is not written yet (it will use
+  `GetModuleHandleExW`), and says so: use `read_path`.
+- `colibri_pack::read_own()`: the running executable, as a built `colibri` program does.
+
+Then `pack.file_system()` gives the files of the program, and `Vm::load_from` loads them:
+
+```text
+let (pack, _assets) = colibri_pack::read_path(path)?.ok_or("no program")?;
+let (fs, start) = pack.file_system();
+let mut vm = Vm::builder().thread_free().build_cfg(pack.cfg.clone()).build();
+match &start {
+    Start::File(file) => vm.load_from(&fs, Entry::File(Path::new(file)))?,
+    Start::Package(dir) => vm.load_from(&fs, Entry::Package(Path::new(dir)))?,
+}
+vm.run_main()?;
+```
+
+`crates/colibri-lib-fixture` is a complete library that does this (about fifty lines); its tests pack
+a program into it with `colibri build --lib`, load the result with `dlopen`, run the program from
+the library by path and by `dladdr`, and check with `cargo metadata` that `colibri-lang` is not in
+its dependency tree.
+
+For `colibri build --runner` to take the library it must hold the version marker: call
+`colibri_pack::marker::own_version()` from a function the library exports (the linker drops a static
+that nothing reads), and for a package with Rust bindings the bindings marker that `colibri bindings`
+puts in a project runner. A signature (Authenticode, `codesign`) goes on after the pack is appended.
+A Windows library signed with Authenticode is not read yet: the certificate table follows the data,
+and the reader looks at the end of the file.

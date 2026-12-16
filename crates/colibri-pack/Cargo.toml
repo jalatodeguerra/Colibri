@@ -9,5 +9,9 @@ repository.workspace = true
 [dependencies]
 colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false }
 
+# `dladdr`, to find the library this code is in (`disk::this_library_path`).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [lints]
 workspace = true

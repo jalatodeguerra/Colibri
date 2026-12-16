@@ -14,7 +14,7 @@ code, and building an executable. [Debugging](debugging.md), [testing](testing.m
 | `colibri repl` | an interactive session |
 | `colibri lsp` | the language server, for editors |
 | `colibri debug` | the debug adapter, see [debugging](debugging.md) |
-| `colibri build [file or folder]` | one executable that holds the program (`--target`, `--web`) |
+| `colibri build [file or folder]` | one executable that holds the program (`--target`, `--lib`, `--web`) |
 | `colibri build-rt [file or folder]` | compile the `@realtime` code to an object file and a pack, see [Building real-time code](#building-real-time-code-build-rt) |
 | `colibri new NAME`, `colibri update` | start a package, move its git dependencies, see [packages](packages.md) |
 | `colibri bindings` | build and describe the Rust crates of a package, see [Rust bindings](rust-bindings.md) |
@@ -605,6 +605,28 @@ built tool.exe (3 source files, 14551040 bytes)
 
 The platforms are `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`, `windows-x86_64`
 and `windows-aarch64`. `@when(os == ..)` and `@when(arch == ..)` are decided for the target.
+
+**A shared library.** `--lib` writes a shared library (`.so`, `.dll` or `.dylib`) instead of an
+executable: the program is appended to a *library runner*, a library that someone built to carry a
+program (a plugin, an extension of another application), and that finds its program when it is
+loaded. `colibri` is no library, so `--lib` needs `--runner`:
+
+```console
+$ colibri build app --lib --runner ./target/release/libhost.so -o app.so
+built app.so (2 source files, 5242880 bytes)
+```
+
+The runner is looked at, never run, with the checks of an executable runner: it must be a shared
+library of the target's system and processor (an ELF shared object that is no position-independent
+program, a PE with the DLL flag, a Mach-O dylib or bundle), and say that it is the same `colibri`
+version, and for a package with Rust bindings hold exactly its bindings. The other way round, a
+library is refused as the runner of an executable (and by `run --runner`). Without `--target` the platform is this one. Without `-o` the
+file is named after the program, with the suffix of the target. A library that is already a built
+program is refused, like an executable.
+
+The library reads its program from the end of its own file, with `colibri-pack` and
+`colibri-runtime` (no `colibri-lang`; see [Embedding](embedding.md#a-library-that-carries-its-program)).
+Sign the result after the pack is appended: a signature made before is no longer valid.
 
 **For a web page.** `colibri build --web` writes a folder that any static file server can serve,
 with the program running in the page:

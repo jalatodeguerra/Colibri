@@ -1,0 +1,30 @@
+[package]
+name = "colibri-lib-fixture"
+description = "A shared library that runs the program packed after it, built from colibri-pack and colibri-runtime alone (the tests of library runners; not published)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# What an embedder (a plugin, say) depends on to load and run its own program: the pack reader
+# and the engine, with no `colibri-lang` (the tests check that in the dependency tree) and none of
+# the engine's default features (no libffi, no C compiler step).
+[dependencies]
+colibri-pack = { version = "0.1.0", path = "../colibri-pack" }
+colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false }
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# The tests build a program into the library with `colibri build --lib` (`colibri-lang` as a
+# library, in this process), which is a tool the embedder never links: only dev-dependencies.
+[dev-dependencies]
+colibri-lang = { version = "0.1.0", path = "../colibri-cli" }
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true
