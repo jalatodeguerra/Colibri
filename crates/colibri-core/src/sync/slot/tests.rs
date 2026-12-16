@@ -329,6 +329,14 @@ fn two_threads_hand_buffers_over_whole_and_leak_none() {
                 Err(e) => panic!("{e}"),
             }
         }
+        // A latch that raced the last publish may have filled the queue, and a latch with no
+        // room leaves the last buffer pending: collect (as a plug-in's timer does) until the
+        // audio side has seen it.
+        while !audio.is_finished() {
+            deadline.check("the main side, collecting at the end");
+            s.collect().unwrap();
+            thread::yield_now();
+        }
         let swaps = audio.join().unwrap();
         assert!(swaps >= 1);
     });

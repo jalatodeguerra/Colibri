@@ -254,14 +254,25 @@ fn a_host_thread_publishes_while_the_script_latches() {
         );
         let watch = vm.get_fn::<(BufferSlot<i64>, i64), i64>("watch").unwrap();
         let p = s.clone();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::clone(&done);
         let dog = Watchdog::start(vm.cancel_handle());
         let t = std::thread::spawn(move || {
-            // No `collect()`: a publish that finds the return queue full collects it.
+            // No `collect()` between publishes: a publish that finds the return queue full
+            // collects it.
             for k in 1..=N {
                 p.publish(&[k, k, k, k]).unwrap();
             }
+            // A latch that raced the last publish may have filled the queue, and a latch with
+            // no room leaves the last buffer pending: collect (as a plug-in's timer does) until
+            // the script has seen it.
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                p.collect().unwrap();
+                std::thread::yield_now();
+            }
         });
         let bad = watch.call(&mut vm, (s.clone(), N));
+        done.store(true, std::sync::atomic::Ordering::Release);
         dog.done();
         t.join().unwrap();
         assert_eq!(bad.unwrap(), 0, "{mode:?}");
