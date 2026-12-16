@@ -762,7 +762,15 @@ fn ring_scenario(mutation: Mutation) {
     let (mut got, mut sent) = (0i64, 0i64);
     let mut w = [0u64; 1];
     let mut spins = 0u64;
+    // A bound on the wait (far beyond what a run takes): a ring that loses an element fails the
+    // child instead of hanging it.
+    let until = std::time::Instant::now() + Duration::from_secs(120);
     while got < RING_N || sent < RING_N {
+        if std::time::Instant::now() > until {
+            stop.store(true, Ordering::Release);
+            let _ = audio.join();
+            panic!("no progress for two minutes: got {got} of `a`, sent {sent} into `b`");
+        }
         let mut moved = false;
         if got < RING_N && a.try_pop(&mut w).unwrap() {
             assert_eq!(w[0] as i64, got, "an element of `a` arrived out of order");

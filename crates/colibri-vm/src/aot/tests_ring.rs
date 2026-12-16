@@ -9,9 +9,11 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
-use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, RingBuf, RingShape, SyncHandle};
+use colibri_core::sync::{
+    AtomicCell, KIND_BOOL, KIND_FLOAT, KIND_INT, RingBuf, RingShape, SyncHandle,
+};
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{FAULT_FROZEN_WRITE, FAULT_NONE, IoBlock};
 
@@ -543,35 +545,40 @@ fn compiled_push_and_pop_do_not_allocate() {
 }
 
 /// Compiled code on one thread, the embedding API on another, one queue: every element arrives
-/// once, whole and in order, in both directions.
+/// once, whole and in order, in both directions. The compiled loops also end when `stop` is set,
+/// which the host does when it gives up waiting: a queue that lost an element fails the test
+/// instead of hanging it.
 const THREADS: &str = r#"
 class Pair { a: int, b: int }
-fn produce(r: Ring[Pair], m: Pair, n: int) -> int {
+fn produce(r: Ring[Pair], m: Pair, n: int, stop: Atomic[bool]) -> int {
     let mut sent = 0
-    let mut spins = 0
-    while sent < n {
+    while sent < n && !stop.load() {
         m.a = sent
         m.b = 0 - sent
-        if r.try_push_from(m) { sent += 1 } else { spins += 1 }
+        if r.try_push_from(m) { sent += 1 }
     }
-    return spins
+    return sent
 }
-fn consume(r: Ring[Pair], m: Pair, n: int) -> int {
+fn consume(r: Ring[Pair], m: Pair, n: int, stop: Atomic[bool]) -> int {
     let mut got = 0
     let mut bad = 0
-    let mut spins = 0
-    while got < n {
+    while got < n && !stop.load() {
         if r.try_pop_into(m) {
             if m.a != got || m.b != 0 - got { bad += 1 }
             got += 1
-        } else { spins += 1 }
+        }
     }
+    if got < n { return -1 }
     return bad
 }
 fn mk_pair() -> Pair { return Pair { a: 0, b: 0 } }
 "#;
 
 const N: i64 = 100_000;
+
+/// How long one side waits for the other before it raises `stop` and fails: far beyond what a
+/// run takes.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The address of the object `v` holds, as compiled code takes it.
 fn obj_addr(v: &CoValue) -> *const u8 {
@@ -581,19 +588,31 @@ fn obj_addr(v: &CoValue) -> *const u8 {
     }
 }
 
-/// A raw call of a compiled `(io, ring, object, i64) -> i64`.
+/// A raw call of a compiled `(io, ring, object, i64, Atomic[bool]) -> i64`.
 ///
 /// # Safety
 /// `code` must be the address of such a function that stays valid for the call.
-unsafe fn call(code: usize, r: &Rc<SyncHandle>, m: usize, n: i64) -> (i64, IoBlock) {
+unsafe fn call(
+    code: usize,
+    r: &Rc<SyncHandle>,
+    m: usize,
+    n: i64,
+    stop: &Rc<SyncHandle>,
+) -> (i64, IoBlock) {
     let mut io = IoBlock::empty();
     io.budget = i64::MAX;
-    // SAFETY: the caller's contract; `io` is live, `r` a live handle.
+    // SAFETY: the caller's contract; `io` is live, `r` and `stop` live handles.
     let v = unsafe {
         std::mem::transmute::<
             usize,
-            extern "C" fn(*mut IoBlock, *const SyncHandle, *const u8, i64) -> i64,
-        >(code)(&mut io, Rc::as_ptr(r), m as *const u8, n)
+            extern "C" fn(
+                *mut IoBlock,
+                *const SyncHandle,
+                *const u8,
+                i64,
+                *const SyncHandle,
+            ) -> i64,
+        >(code)(&mut io, Rc::as_ptr(r), m as *const u8, n, Rc::as_ptr(stop))
     };
     (v, io)
 }
@@ -605,64 +624,121 @@ fn compiled_code_and_the_embedding_api_pass_whole_elements_in_order_both_ways() 
     let shape = RingShape::class(&[KIND_INT, KIND_INT]).unwrap();
     // Compiled produces, the host consumes.
     let q = RingBuf::new(16, shape.clone()).unwrap();
+    let stop = AtomicCell::new(0);
     let (mp, mc) = (
         obj_addr(&h.make("mk_pair")) as usize,
         obj_addr(&h.make("mk_pair")) as usize,
     );
-    std::thread::scope(|s| {
+    let next = std::thread::scope(|s| {
         let compiled = {
-            let q = Arc::clone(&q);
+            let (q, stop) = (Arc::clone(&q), Arc::clone(&stop));
             s.spawn(move || {
                 let handle = SyncHandle::ring(q);
-                // SAFETY: `produce` is `(io, Ring[Pair], Pair, int) -> int`; the harness and the
-                // object outlive the scope, and only this thread touches the object.
-                let (_, io) = unsafe { call(produce, &handle, mp, N) };
+                let stop = SyncHandle::atomic(KIND_BOOL, stop).unwrap();
+                // SAFETY: `produce` is `(io, Ring[Pair], Pair, int, Atomic[bool]) -> int`; the
+                // harness and the object outlive the scope, and only this thread touches the
+                // object.
+                let (sent, io) = unsafe { call(produce, &handle, mp, N, &stop) };
                 assert_eq!(io.fault.code, FAULT_NONE);
+                sent
             })
         };
+        let until = std::time::Instant::now() + PATIENCE;
         let mut w = [0u64; 2];
         let mut next = 0i64;
         while next < N {
             if q.try_pop(&mut w).unwrap() {
-                assert_eq!(
-                    (w[0] as i64, w[1] as i64),
-                    (next, -next),
-                    "a torn or reordered element"
-                );
+                if (w[0] as i64, w[1] as i64) != (next, -next) {
+                    stop.bits.store(1, Ordering::Release);
+                    panic!("a torn or reordered element: {w:?} at {next}");
+                }
                 next += 1;
             } else if compiled.is_finished() && q.is_empty() {
+                break;
+            } else if std::time::Instant::now() > until {
+                stop.bits.store(1, Ordering::Release);
                 break;
             } else {
                 std::hint::spin_loop();
             }
         }
-        compiled.join().unwrap();
-        assert_eq!(next, N);
+        assert_eq!(compiled.join().unwrap(), N, "what compiled code pushed");
+        next
     });
+    assert_eq!(next, N, "what the host popped");
     // The host produces, compiled code consumes and counts the elements that are wrong.
     let q = RingBuf::new(16, shape).unwrap();
-    let done = Arc::new(AtomicBool::new(false));
+    let stop = AtomicCell::new(0);
     let bad = std::thread::scope(|s| {
         let compiled = {
-            let (q, done) = (Arc::clone(&q), Arc::clone(&done));
+            let (q, stop) = (Arc::clone(&q), Arc::clone(&stop));
             s.spawn(move || {
                 let handle = SyncHandle::ring(q);
-                // SAFETY: `consume` is `(io, Ring[Pair], Pair, int) -> int`; as above.
-                let (bad, io) = unsafe { call(consume, &handle, mc, N) };
+                let stop = SyncHandle::atomic(KIND_BOOL, stop).unwrap();
+                // SAFETY: `consume` is `(io, Ring[Pair], Pair, int, Atomic[bool]) -> int`; as
+                // above.
+                let (bad, io) = unsafe { call(consume, &handle, mc, N, &stop) };
                 assert_eq!(io.fault.code, FAULT_NONE);
-                done.store(true, Ordering::Release);
                 bad
             })
         };
+        let until = std::time::Instant::now() + PATIENCE;
         let mut i = 0i64;
         while i < N && !compiled.is_finished() {
             if q.try_push(&[i as u64, (-i) as u64]).unwrap() {
                 i += 1;
+            } else if std::time::Instant::now() > until {
+                break;
             } else {
                 std::hint::spin_loop();
             }
         }
+        // Once everything is pushed, compiled code has until the deadline to take it.
+        while !compiled.is_finished() && std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+        stop.bits.store(1, Ordering::Release);
         compiled.join().unwrap()
     });
-    assert_eq!(bad, 0, "elements that arrived torn or out of order");
+    assert_eq!(
+        bad, 0,
+        "elements that arrived torn or out of order (-1: not all arrived)"
+    );
+}
+
+/// The orderings of the index accesses are in the instructions, as for `Atomic` (see
+/// `tests_sync`): on aarch64 a push or a pop loads both indices with `ldar` (an acquire load) and
+/// stores its own with `stlr` (a release store). A plain `ldr` or `str` would be relaxed and
+/// would let the slot words move across the index, which no single-threaded test can see. On
+/// x86-64 the loads are plain `mov`s (acquire by the memory model) and the store is the
+/// sequentially consistent one: a `mov` and an `mfence`, or an `xchg`.
+#[test]
+fn the_index_accesses_are_acquire_loads_and_release_stores_on_every_target() {
+    use super::Target;
+    use super::tests_sync::{emit, text_of, words32};
+    let h = harness();
+    // ldar x, [x] and stlr x, [x] (64-bit): see `tests_sync`.
+    const LDAR: (u32, u32) = (0xffff_fc00, 0xc8df_fc00);
+    const STLR: (u32, u32) = (0xffff_fc00, 0xc89f_fc00);
+    for name in ["push_i", "pop_i", "push_msg", "pop_msg"] {
+        let w = words32(&text_of(&emit(&h, Target::Aarch64LinuxGnu, &[name])));
+        let count = |(m, v): (u32, u32)| w.iter().filter(|x| *x & m == v).count();
+        assert_eq!(
+            count(LDAR),
+            2,
+            "{name}: both indices are loaded with `ldar`"
+        );
+        assert_eq!(
+            count(STLR),
+            1,
+            "{name}: its own index is stored with `stlr`"
+        );
+        let x = text_of(&emit(&h, Target::X86_64LinuxGnu, &[name]));
+        let fences = x.windows(3).filter(|w| *w == [0x0f, 0xae, 0xf0]).count();
+        let xchg = x.windows(2).any(|w| w[0] & 0xf0 == 0x40 && w[1] == 0x87);
+        assert!(
+            fences == 1 || xchg,
+            "{name}: the store of the index is followed by a fence, or is an `xchg`"
+        );
+    }
 }
