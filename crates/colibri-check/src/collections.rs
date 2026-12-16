@@ -550,9 +550,8 @@ impl FnCtx<'_, '_> {
         if !self.expect(&cap, &Ty::INT, reason) {
             return self.error_expr(span);
         }
-        let lit = |this: &mut Self, v: i64| {
-            this.mk(hir::ExprKind::Lit(hir::Lit::Int(v)), Ty::INT, span)
-        };
+        let lit =
+            |this: &mut Self, v: i64| this.mk(hir::ExprKind::Lit(hir::Lit::Int(v)), Ty::INT, span);
         let (count, codes) = (lit(self, shape.0), lit(self, shape.1));
         self.builtin_call(Builtin::RingNew, vec![cap, count, codes], ty, span)
     }

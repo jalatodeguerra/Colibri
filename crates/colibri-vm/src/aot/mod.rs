@@ -181,10 +181,10 @@ mod tests_num;
 #[allow(unsafe_code)]
 mod tests_obj;
 #[cfg(test)]
-mod tests_roots;
-#[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_ring;
+#[cfg(test)]
+mod tests_roots;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_sync;

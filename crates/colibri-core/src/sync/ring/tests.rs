@@ -111,10 +111,7 @@ fn the_shape_word_of_the_checker_decodes() {
         RingShape::class(&[KIND_INT, KIND_BOOL, KIND_FLOAT])
     );
     // A class of one field is not a scalar.
-    assert_eq!(
-        RingShape::decode(1 | 256, 2),
-        RingShape::class(&[KIND_INT])
-    );
+    assert_eq!(RingShape::decode(1 | 256, 2), RingShape::class(&[KIND_INT]));
     assert!(RingShape::decode(1 | 256, 2).unwrap().is_class());
     assert!(!RingShape::decode(1, 2).unwrap().is_class());
     // Garbage is refused: a scalar of two words, a field code of 0, a count past the limit.
@@ -262,7 +259,10 @@ fn a_scalar_ring_pops_a_value_or_nothing() {
         let h = SyncHandle::ring(scalar(kind, 2));
         assert!(h.ring_pop().unwrap().is_none());
         assert!(h.ring_push(&v).unwrap());
-        assert_eq!(format!("{:?}", h.ring_pop().unwrap()), format!("{:?}", Some(v)));
+        assert_eq!(
+            format!("{:?}", h.ring_pop().unwrap()),
+            format!("{:?}", Some(v))
+        );
     }
 }
 
@@ -270,7 +270,10 @@ fn a_scalar_ring_pops_a_value_or_nothing() {
 fn ill_typed_calls_are_refused_before_anything_changes() {
     let ints = SyncHandle::ring(scalar(KIND_INT, 2));
     assert_eq!(ints.ring_push(&Value::Float(1.0)), Err(SyncError::IllTyped));
-    assert_eq!(ints.ring_pop_into(&msg(0, 0.0, false)), Err(SyncError::IllTyped));
+    assert_eq!(
+        ints.ring_pop_into(&msg(0, 0.0, false)),
+        Err(SyncError::IllTyped)
+    );
     let h = class_ring(2);
     assert_eq!(h.ring_push(&Value::Int(1)), Err(SyncError::IllTyped));
     assert_eq!(h.ring_pop(), Err(SyncError::IllTyped));

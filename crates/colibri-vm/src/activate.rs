@@ -86,9 +86,8 @@ use std::rc::Rc;
 
 use colibri_check::hir::{FieldDef, Program, TypeDefKind};
 use colibri_check::types::{
-    ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE, RING_TYPE, Ty,
-    TypeId,
-    VARIANT_NONE, VARIANT_SOME, is_slice_type,
+    ATOMIC_TYPE, BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, PARAM_VALUES_TYPE, RING_TYPE,
+    Ty, TypeId, VARIANT_NONE, VARIANT_SOME, is_slice_type,
 };
 use colibri_core::buf::ElemKind;
 use colibri_core::dispatch::Tables;
@@ -998,10 +997,9 @@ impl<'a> Walk<'a> {
                 Value::Sync(h) if h.kind() == colibri_core::sync::KIND_RING => {
                     match ring_shape_problem(h, *count, *codes) {
                         None => Ok(v.clone()),
-                        Some((expected, found)) => Err(self.err(
-                            at,
-                            Reason::WrongRingShape { expected, found },
-                        )),
+                        Some((expected, found)) => {
+                            Err(self.err(at, Reason::WrongRingShape { expected, found }))
+                        }
                     }
                 }
                 Value::Sync(h) => Err(self.err(

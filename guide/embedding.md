@@ -236,6 +236,33 @@ for an `Atomic[float]`, `Atomic<i64>` for an `Atomic[int]`, `Atomic<bool>` for a
 `Atomic::cell()` and `ParamValues::array()` give the `Arc` of the payload (`colibri_core::sync`),
 which an audio thread can load from and store to directly.
 
+A `Ring[T]` (a bounded queue for one producer and one consumer, see [builtins](builtins.md#ringt))
+is shared the same way with `colibri::Ring<T>`, for `T` equal to `bool`, `i64` or `f64`: make it
+with `Ring::new(capacity)` (a power of two), hand a clone to the other thread and pass another to
+the `Vm`. The host's `try_push` and `try_pop` answer `Ok(false)` or `Ok(None)` when the ring is
+full or empty, and `Err(RingBusy)` if another thread is inside the same end at that moment.
+A ring of records (a class) is made and used by the script; the host side is for rings of
+numbers and bools.
+
+```rust
+use colibri_runtime as colibri;
+use colibri::Ring;
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source(
+        "emit.colibri",
+        "fn emit(q: Ring[int]) -> bool {\n    return q.try_push_from(42)\n}\n",
+    )?;
+    let emit = vm.get_fn::<(Ring<i64>,), bool>("emit")?;
+    let events = Ring::<i64>::new(8).expect("a power of two");
+    assert!(emit.call(&mut vm, (events.clone(),))?);
+    assert_eq!(events.try_pop(), Ok(Some(42)));
+    assert_eq!(events.try_pop(), Ok(None));
+    Ok(())
+}
+```
+
 ## Lend a buffer to the script
 
 Numbers that a script processes in bulk (audio samples, for example) live in a `Buffer[T]`, and a

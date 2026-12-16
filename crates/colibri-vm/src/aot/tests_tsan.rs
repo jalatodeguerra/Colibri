@@ -839,7 +839,10 @@ struct RingLog {
 fn ring_log(h: &colibri_core::sync::SyncHandle, log: &[Ev]) -> (RingLog, usize, usize, usize) {
     let c = ct();
     let payload = h.payload_addr();
-    let (tail, head) = (payload + c.ring_tail as usize, payload + c.ring_head as usize);
+    let (tail, head) = (
+        payload + c.ring_tail as usize,
+        payload + c.ring_head as usize,
+    );
     let slots = word(payload + c.ring_slots as usize);
     let cap = h.ring_arc().expect("a ring").capacity();
     let words = h.ring_arc().expect("a ring").shape().words();
@@ -877,9 +880,17 @@ fn a_ring_push_and_pop_tell_tsan_the_edges_and_hook_the_slot_words_only() {
     );
     assert_eq!(out, Outcome::Bool(true));
     let (l, tail, head, slots) = ring_log(&r, &log);
-    assert_eq!(l.acquires, [head], "the acquire is of the other side's index");
+    assert_eq!(
+        l.acquires,
+        [head],
+        "the acquire is of the other side's index"
+    );
     assert_eq!(l.releases, [tail], "the release is of the index it stores");
-    assert_eq!(l.slot_writes, [slots], "one write of the first word of slot 0");
+    assert_eq!(
+        l.slot_writes,
+        [slots],
+        "one write of the first word of slot 0"
+    );
     assert!(l.slot_reads.is_empty());
     assert_eq!(l.on_indices, 0, "an atomic word has no plain hook");
     // The release comes after the slot write and the acquire before it.
@@ -896,14 +907,28 @@ fn a_ring_push_and_pop_tell_tsan_the_edges_and_hook_the_slot_words_only() {
     // A push into a full ring and a pop from an empty one publish nothing: no release, no slot access.
     let (_, log, _) = record(&h, "rpop", &[Arg::Ref(CoValue::Sync(Rc::clone(&r)))]);
     let (l, ..) = ring_log(&r, &log);
-    assert!(l.releases.is_empty() && l.slot_reads.is_empty(), "an empty pop touches nothing");
-    assert_eq!(l.acquires.len(), 1, "but it did look at the other side's index");
+    assert!(
+        l.releases.is_empty() && l.slot_reads.is_empty(),
+        "an empty pop touches nothing"
+    );
+    assert_eq!(
+        l.acquires.len(),
+        1,
+        "but it did look at the other side's index"
+    );
     let full = ring_of(&[colibri_core::sync::KIND_INT], 1);
     full.ring_push(&colibri_core::value::Value::Int(1)).unwrap();
-    let (out, log, _) = record(&h, "rpush", &[Arg::Ref(CoValue::Sync(Rc::clone(&full))), Arg::Int(2)]);
+    let (out, log, _) = record(
+        &h,
+        "rpush",
+        &[Arg::Ref(CoValue::Sync(Rc::clone(&full))), Arg::Int(2)],
+    );
     assert_eq!(out, Outcome::Bool(false));
     let (l, ..) = ring_log(&full, &log);
-    assert!(l.releases.is_empty() && l.slot_writes.is_empty(), "a refused push writes nothing");
+    assert!(
+        l.releases.is_empty() && l.slot_writes.is_empty(),
+        "a refused push writes nothing"
+    );
     // A class: one write per field of the slot, then the release.
     let pr = made(&mut h, "make_pr");
     let cr = ring_of(
@@ -913,7 +938,10 @@ fn a_ring_push_and_pop_tell_tsan_the_edges_and_hook_the_slot_words_only() {
     let (out, log, _) = record(
         &h,
         "cpush",
-        &[Arg::Ref(CoValue::Sync(Rc::clone(&cr))), Arg::Ref(pr.clone())],
+        &[
+            Arg::Ref(CoValue::Sync(Rc::clone(&cr))),
+            Arg::Ref(pr.clone()),
+        ],
     );
     assert_eq!(out, Outcome::Bool(true));
     let (l, tail, _, slots) = ring_log(&cr, &log);
@@ -967,8 +995,14 @@ fn the_release_mutation_leaves_the_annotation_out_and_nothing_else() {
     );
     assert_eq!(out, Outcome::Bool(true));
     let (l, ..) = ring_log(&r, &log);
-    assert!(l.releases.is_empty(), "the release is the one thing left out");
+    assert!(
+        l.releases.is_empty(),
+        "the release is the one thing left out"
+    );
     assert_eq!(l.acquires.len(), 1);
     assert_eq!(l.slot_writes.len(), 1);
-    assert_eq!(r.ring_pop().unwrap().map(|v| format!("{v:?}")), Some("Int(5)".into()));
+    assert_eq!(
+        r.ring_pop().unwrap().map(|v| format!("{v:?}")),
+        Some("Int(5)".into())
+    );
 }

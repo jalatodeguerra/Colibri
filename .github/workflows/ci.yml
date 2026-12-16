@@ -245,12 +245,14 @@ jobs:
           # (compiled only in a build with `-Z sanitizer=thread`, `build.rs` sets `colibri_tsan`
           # from the flags) runs the two-thread test and its four positive controls: each case
           # is a child process of the test binary, and a control that TSan does not report fails.
+          # Two more cases are the `Ring[T]` (design 8.4): a clean two-way run and a control whose
+          # release annotations are left out by `Options::mutation`.
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features aot --lib aot::tests_tsan 2>&1 | tee aot-tsan.log
-          # Without the cfg the five tests of `tests_tsan_run` do not exist and the filter passes:
-          # all five must have run and passed.
+          # Without the cfg the seven tests of `tests_tsan_run` do not exist and the filter passes:
+          # all seven must have run and passed.
           n=$(grep -c '^test aot::tests_tsan_run::.* ok$' aot-tsan.log || true)
-          echo "tests of tests_tsan_run that passed: $n of 5"
-          [ "$n" -eq 5 ]
+          echo "tests of tests_tsan_run that passed: $n of 7"
+          [ "$n" -eq 7 ]
 
   # AddressSanitizer on the native tier. The `sanitizers` job builds `colibri-vm` without the
   # `native` feature, so `cfg(native_tier)` is unset there and `tests/native.rs` compiles to nothing.

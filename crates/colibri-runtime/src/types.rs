@@ -47,6 +47,8 @@ pub enum TypeDesc {
     SliceMut(Box<TypeDesc>),
     /// `Atomic[T]`, `T` being `bool`, `int` or `float`: [`crate::Atomic`] on the Rust side.
     Atomic(Box<TypeDesc>),
+    /// `Ring[T]`, `T` being `bool`, `int` or `float`: [`crate::Ring`] on the Rust side.
+    Ring(Box<TypeDesc>),
     /// `ParamValues`: [`crate::ParamValues`] on the Rust side.
     ParamValues,
     /// `Channel[T]`: a queue between tasks and coroutines (a return type only: the host makes it
@@ -104,6 +106,7 @@ impl fmt::Display for TypeDesc {
             TypeDesc::Slice(t) => write!(f, "Slice[{t}]"),
             TypeDesc::SliceMut(t) => write!(f, "SliceMut[{t}]"),
             TypeDesc::Atomic(t) => write!(f, "Atomic[{t}]"),
+            TypeDesc::Ring(t) => write!(f, "Ring[{t}]"),
             TypeDesc::ParamValues => f.write_str("ParamValues"),
             TypeDesc::Channel(t) => write!(f, "Channel[{t}]"),
             TypeDesc::Result(t) => write!(f, "Result[{t}]"),
@@ -231,6 +234,12 @@ impl TypeDesc {
                 }
                 _ => return None,
             },
+            Ty::Adt(colibri_check::types::RING_TYPE, args) => match args.as_slice() {
+                [t @ (Ty::Bool | Ty::Float | Ty::Int(IntTy::I64))] => {
+                    TypeDesc::Ring(Box::new(of(t)?))
+                }
+                _ => return None,
+            },
             Ty::Adt(colibri_check::types::PARAM_VALUES_TYPE, args) if args.is_empty() => {
                 TypeDesc::ParamValues
             }
@@ -307,6 +316,7 @@ impl SigDesc {
                         | T::SliceMut(_)
                         | T::Host(_)
                         | T::Atomic(_)
+                        | T::Ring(_)
                         | T::ParamValues
                 ))
             {

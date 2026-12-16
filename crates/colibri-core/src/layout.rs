@@ -875,8 +875,11 @@ fn check_sync(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
         )
     };
     // The ring: one element of two words pushed, the payload read back at the layout's offsets.
-    let ring = RingBuf::new(8, RingShape::class(&[sync::KIND_INT, sync::KIND_FLOAT]).ok_or_else(unsupported)?)
-        .map_err(|_| unsupported())?;
+    let ring = RingBuf::new(
+        8,
+        RingShape::class(&[sync::KIND_INT, sync::KIND_FLOAT]).ok_or_else(unsupported)?,
+    )
+    .map_err(|_| unsupported())?;
     let rh = SyncHandle::ring(Arc::clone(&ring));
     let vr = Value::Sync(Rc::clone(&rh));
     if ring.try_push(&[7, 2.5f64.to_bits()]) != Ok(true) {
@@ -904,14 +907,22 @@ fn check_sync(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
         )
     };
     let checks: [(&'static str, u64, u64); 13] = [
-        ("sync.handle.kind (ring)", u64::from(rkind), u64::from(sync::KIND_RING)),
+        (
+            "sync.handle.kind (ring)",
+            u64::from(rkind),
+            u64::from(sync::KIND_RING),
+        ),
         ("sync.ring.cap", rcap, 8),
         ("sync.ring.mask", rmask, 7),
         ("sync.ring.nfields", rn, 2),
         ("sync.ring.tail (after a push)", rtail, 1),
         ("sync.ring.head", rhead, 0),
         ("sync.ring.slots (word 0 of slot 0)", rslot0, 7),
-        ("sync.ring.slots (word 1 of slot 0)", rslot1, 2.5f64.to_bits()),
+        (
+            "sync.ring.slots (word 1 of slot 0)",
+            rslot1,
+            2.5f64.to_bits(),
+        ),
         (
             "sync.handle.kind (cell)",
             u64::from(ckind),

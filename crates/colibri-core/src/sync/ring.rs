@@ -320,7 +320,11 @@ impl RingBuf {
     /// operations of this end on different threads are ordered by something (a lock, a join, an
     /// edge of the host).
     pub unsafe fn push_raw(&self, words: &[u64]) -> bool {
-        assert_eq!(words.len() as u64, self.nfields, "a slot of the wrong width");
+        assert_eq!(
+            words.len() as u64,
+            self.nfields,
+            "a slot of the wrong width"
+        );
         let t = self.tail.0.load(Ordering::Relaxed);
         let h = self.head.0.load(Ordering::Acquire);
         if t.wrapping_sub(h) >= self.cap {
@@ -363,7 +367,11 @@ impl RingBuf {
     /// [`RingBuf::push_raw`] for a caller that may share the end with another thread: the end is
     /// taken for the call, and `Err` says another call holds it.
     pub fn try_push(&self, words: &[u64]) -> Result<bool, RingBusy> {
-        assert_eq!(words.len() as u64, self.nfields, "a slot of the wrong width");
+        assert_eq!(
+            words.len() as u64,
+            self.nfields,
+            "a slot of the wrong width"
+        );
         if self.producing.swap(true, Ordering::Acquire) {
             return Err(RingBusy { producer: true });
         }

@@ -11,9 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use colibri_core::sync::{
-    KIND_BOOL, KIND_FLOAT, KIND_INT, RingBuf, RingShape, SyncHandle,
-};
+use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, RingBuf, RingShape, SyncHandle};
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{FAULT_FROZEN_WRITE, FAULT_NONE, IoBlock};
 
@@ -120,8 +118,23 @@ fn row_wide(r: Ring[Wide], inp: Wide, out: Wide) -> float {
 "#;
 
 const ROOTS: [&str; 18] = [
-    "push_i", "pop_i", "push_f", "pop_f", "push_b", "pop_b", "push_msg", "pop_msg", "push_wide",
-    "pop_wide", "push_one", "pop_one", "set_msg", "row_int", "row_float", "row_bool", "row_msg",
+    "push_i",
+    "pop_i",
+    "push_f",
+    "pop_f",
+    "push_b",
+    "pop_b",
+    "push_msg",
+    "pop_msg",
+    "push_wide",
+    "pop_wide",
+    "push_one",
+    "pop_one",
+    "set_msg",
+    "row_int",
+    "row_float",
+    "row_bool",
+    "row_msg",
     "row_wide",
 ];
 
@@ -209,7 +222,10 @@ fn both(
     };
     let want = h.interpret(name, &args(&a, &oa));
     let (got, io) = h.run_compiled(name, &args(&b, &ob));
-    assert_eq!(got, want, "{name}({rings:?}, {rest:?}): compiled {got:?}, interpreter {want:?}");
+    assert_eq!(
+        got, want,
+        "{name}({rings:?}, {rest:?}): compiled {got:?}, interpreter {want:?}"
+    );
     if let Outcome::Fault(o) = &got {
         assert_eq!(io.fault.code, o.code);
     } else {
@@ -218,7 +234,10 @@ fn both(
     for (x, y) in oa.iter().zip(&ob) {
         assert_eq!(fields(x), fields(y), "{name}: the fields of an object");
     }
-    let (da, db): (Vec<_>, Vec<_>) = (a.iter().map(|r| drain(r)).collect(), b.iter().map(|r| drain(r)).collect());
+    let (da, db): (Vec<_>, Vec<_>) = (
+        a.iter().map(|r| drain(r)).collect(),
+        b.iter().map(|r| drain(r)).collect(),
+    );
     assert_eq!(da, db, "{name}({rings:?}): what the rings hold");
     (got, db.into_iter().next().unwrap_or_default())
 }
@@ -228,37 +247,109 @@ fn scalar_pushes_and_pops_agree_and_are_in_order() {
     let mut h = harness();
     let f = |x: f64| x.to_bits();
     // int: room, then full, then pops from full, empty and in between.
-    let (o, held) = both(&mut h, "push_i", &[scalar(KIND_INT, 4, &[1, 2])], &[], &[Arg::Int(9)]);
+    let (o, held) = both(
+        &mut h,
+        "push_i",
+        &[scalar(KIND_INT, 4, &[1, 2])],
+        &[],
+        &[Arg::Int(9)],
+    );
     assert_eq!(o, Outcome::Bool(true));
     assert_eq!(held, vec![vec![1], vec![2], vec![9]]);
-    let (o, held) = both(&mut h, "push_i", &[scalar(KIND_INT, 2, &[1, 2])], &[], &[Arg::Int(9)]);
+    let (o, held) = both(
+        &mut h,
+        "push_i",
+        &[scalar(KIND_INT, 2, &[1, 2])],
+        &[],
+        &[Arg::Int(9)],
+    );
     assert_eq!(o, Outcome::Bool(false), "a full ring refuses");
     assert_eq!(held, vec![vec![1], vec![2]], "and keeps what it had");
-    let (o, held) = both(&mut h, "pop_i", &[scalar(KIND_INT, 4, &[7, 8])], &[], &[Arg::Int(-1)]);
+    let (o, held) = both(
+        &mut h,
+        "pop_i",
+        &[scalar(KIND_INT, 4, &[7, 8])],
+        &[],
+        &[Arg::Int(-1)],
+    );
     assert_eq!(o, Outcome::Int(7), "the oldest comes out first");
     assert_eq!(held, vec![vec![8]]);
-    let (o, held) = both(&mut h, "pop_i", &[scalar(KIND_INT, 4, &[])], &[], &[Arg::Int(-1)]);
+    let (o, held) = both(
+        &mut h,
+        "pop_i",
+        &[scalar(KIND_INT, 4, &[])],
+        &[],
+        &[Arg::Int(-1)],
+    );
     assert_eq!(o, Outcome::Int(-1), "an empty ring gives the default");
     assert!(held.is_empty());
-    let (o, _) = both(&mut h, "pop_i", &[scalar(KIND_INT, 1, &[i64::MIN as u64])], &[], &[Arg::Int(0)]);
+    let (o, _) = both(
+        &mut h,
+        "pop_i",
+        &[scalar(KIND_INT, 1, &[i64::MIN as u64])],
+        &[],
+        &[Arg::Int(0)],
+    );
     assert_eq!(o, Outcome::Int(i64::MIN));
     // float: the bits survive (a NaN payload, -0.0).
     let nan = f64::from_bits(0x7ff8_0000_dead_beef);
-    let (o, _) = both(&mut h, "pop_f", &[scalar(KIND_FLOAT, 2, &[f(nan)])], &[], &[Arg::Float(1.0)]);
+    let (o, _) = both(
+        &mut h,
+        "pop_f",
+        &[scalar(KIND_FLOAT, 2, &[f(nan)])],
+        &[],
+        &[Arg::Float(1.0)],
+    );
     assert_eq!(o, Outcome::Float(nan.to_bits()));
-    let (o, held) = both(&mut h, "push_f", &[scalar(KIND_FLOAT, 2, &[])], &[], &[Arg::Float(-0.0)]);
+    let (o, held) = both(
+        &mut h,
+        "push_f",
+        &[scalar(KIND_FLOAT, 2, &[])],
+        &[],
+        &[Arg::Float(-0.0)],
+    );
     assert_eq!(o, Outcome::Bool(true));
     assert_eq!(held, vec![vec![(-0.0f64).to_bits()]]);
-    let (o, _) = both(&mut h, "pop_f", &[scalar(KIND_FLOAT, 2, &[])], &[], &[Arg::Float(2.5)]);
+    let (o, _) = both(
+        &mut h,
+        "pop_f",
+        &[scalar(KIND_FLOAT, 2, &[])],
+        &[],
+        &[Arg::Float(2.5)],
+    );
     assert_eq!(o, Outcome::Float(2.5f64.to_bits()));
     // bool: 0 and 1 in the slot; a nonzero word another side wrote reads as true.
-    let (o, held) = both(&mut h, "push_b", &[scalar(KIND_BOOL, 2, &[])], &[], &[Arg::Bool(true)]);
+    let (o, held) = both(
+        &mut h,
+        "push_b",
+        &[scalar(KIND_BOOL, 2, &[])],
+        &[],
+        &[Arg::Bool(true)],
+    );
     assert_eq!((o, held), (Outcome::Bool(true), vec![vec![1]]));
-    let (o, _) = both(&mut h, "pop_b", &[scalar(KIND_BOOL, 2, &[0])], &[], &[Arg::Bool(true)]);
+    let (o, _) = both(
+        &mut h,
+        "pop_b",
+        &[scalar(KIND_BOOL, 2, &[0])],
+        &[],
+        &[Arg::Bool(true)],
+    );
     assert_eq!(o, Outcome::Bool(false));
-    let (o, _) = both(&mut h, "pop_b", &[scalar(KIND_BOOL, 2, &[7])], &[], &[Arg::Bool(false)]);
+    let (o, _) = both(
+        &mut h,
+        "pop_b",
+        &[scalar(KIND_BOOL, 2, &[7])],
+        &[],
+        &[Arg::Bool(false)],
+    );
     assert_eq!(o, Outcome::Bool(true));
-    let (o, _) = both(&mut h, "pop_b", &[scalar(KIND_BOOL, 2, &[])], &[], &[Arg::Bool(true)]);
+    let (o, _) = both(
+        &mut h,
+        "pop_b",
+        &[scalar(KIND_BOOL, 2, &[])],
+        &[],
+        &[Arg::Bool(true)],
+    );
     assert_eq!(o, Outcome::Bool(true));
 }
 
@@ -275,7 +366,13 @@ fn hot_loops_agree_from_several_starts_and_wrap_the_slots() {
             &[],
         );
         assert!(matches!(o, Outcome::Int(_)), "{o:?}");
-        let (o, _) = both(&mut h, "row_float", &[scalar(KIND_FLOAT, cap, &[])], &[], &[]);
+        let (o, _) = both(
+            &mut h,
+            "row_float",
+            &[scalar(KIND_FLOAT, cap, &[])],
+            &[],
+            &[],
+        );
         assert!(matches!(o, Outcome::Float(_)), "{o:?}");
         let (o, _) = both(&mut h, "row_bool", &[scalar(KIND_BOOL, cap, &[])], &[], &[]);
         assert!(matches!(o, Outcome::Int(_)), "{o:?}");
@@ -311,14 +408,28 @@ fn a_class_goes_in_by_its_fields_and_comes_out_into_an_existing_object() {
     let m = h.make("mk_msg");
     h.interpret(
         "set_msg",
-        &[Arg::Ref(m.clone()), Arg::Int(-3), Arg::Float(0.125), Arg::Bool(true)],
+        &[
+            Arg::Ref(m.clone()),
+            Arg::Int(-3),
+            Arg::Float(0.125),
+            Arg::Bool(true),
+        ],
     );
     let (got, _) = h.run_compiled("push_msg", &[arg(&ring_b), Arg::Ref(m)]);
     assert_eq!(got, Outcome::Bool(true));
-    assert_eq!(drain(&ring_b), vec![vec![(-3i64) as u64, 0.125f64.to_bits(), 1]]);
+    assert_eq!(
+        drain(&ring_b),
+        vec![vec![(-3i64) as u64, 0.125f64.to_bits(), 1]]
+    );
     // A full ring refuses a class too.
     let full = [vec![1, 0, 0], vec![2, 0, 0]];
-    let (o, held) = both(&mut h, "push_msg", &[class(&MSG, 2, &full)], &["mk_msg"], &[]);
+    let (o, held) = both(
+        &mut h,
+        "push_msg",
+        &[class(&MSG, 2, &full)],
+        &["mk_msg"],
+        &[],
+    );
     assert_eq!(o, Outcome::Bool(false));
     assert_eq!(held, full.to_vec());
 }
@@ -346,9 +457,21 @@ fn class_loops_agree_for_narrow_and_wide_slots() {
         assert!(matches!(o, Outcome::Float(_)), "{o:?}");
     }
     // One field: the object has its field inline.
-    let (o, held) = both(&mut h, "push_one", &[class(&[KIND_FLOAT], 2, &[])], &["mk_one"], &[]);
+    let (o, held) = both(
+        &mut h,
+        "push_one",
+        &[class(&[KIND_FLOAT], 2, &[])],
+        &["mk_one"],
+        &[],
+    );
     assert_eq!((o, held), (Outcome::Bool(true), vec![vec![0]]));
-    let (o, _) = both(&mut h, "pop_one", &[class(&[KIND_FLOAT], 2, &[vec![1.5f64.to_bits()]])], &["mk_one"], &[]);
+    let (o, _) = both(
+        &mut h,
+        "pop_one",
+        &[class(&[KIND_FLOAT], 2, &[vec![1.5f64.to_bits()]])],
+        &["mk_one"],
+        &[],
+    );
     assert_eq!(o, Outcome::Bool(true));
 }
 
@@ -365,7 +488,10 @@ fn a_pop_into_a_frozen_object_is_refused_and_the_element_stays() {
     let want = h.interpret("pop_msg", &[arg(&a), Arg::Ref(oa)]);
     let (got, io) = h.run_compiled("pop_msg", &[arg(&b), Arg::Ref(ob.clone())]);
     assert_eq!(got, want);
-    assert!(matches!(got, Outcome::Fault(ref f) if f.code == FAULT_FROZEN_WRITE), "{got:?}");
+    assert!(
+        matches!(got, Outcome::Fault(ref f) if f.code == FAULT_FROZEN_WRITE),
+        "{got:?}"
+    );
     assert_eq!(io.fault.code, FAULT_FROZEN_WRITE);
     assert_eq!(drain(&a), queued, "the interpreter took nothing");
     assert_eq!(drain(&b), queued, "compiled code took nothing");
@@ -409,7 +535,11 @@ fn compiled_push_and_pop_do_not_allocate() {
             let _ = ints.ring_pop();
         }
     });
-    assert_eq!((allocs, frees), (0, 0), "the interpreter's push and pop of scalars");
+    assert_eq!(
+        (allocs, frees),
+        (0, 0),
+        "the interpreter's push and pop of scalars"
+    );
 }
 
 /// Compiled code on one thread, the embedding API on another, one queue: every element arrives
@@ -475,7 +605,10 @@ fn compiled_code_and_the_embedding_api_pass_whole_elements_in_order_both_ways() 
     let shape = RingShape::class(&[KIND_INT, KIND_INT]).unwrap();
     // Compiled produces, the host consumes.
     let q = RingBuf::new(16, shape.clone()).unwrap();
-    let (mp, mc) = (obj_addr(&h.make("mk_pair")) as usize, obj_addr(&h.make("mk_pair")) as usize);
+    let (mp, mc) = (
+        obj_addr(&h.make("mk_pair")) as usize,
+        obj_addr(&h.make("mk_pair")) as usize,
+    );
     std::thread::scope(|s| {
         let compiled = {
             let q = Arc::clone(&q);
@@ -491,7 +624,11 @@ fn compiled_code_and_the_embedding_api_pass_whole_elements_in_order_both_ways() 
         let mut next = 0i64;
         while next < N {
             if q.try_pop(&mut w).unwrap() {
-                assert_eq!((w[0] as i64, w[1] as i64), (next, -next), "a torn or reordered element");
+                assert_eq!(
+                    (w[0] as i64, w[1] as i64),
+                    (next, -next),
+                    "a torn or reordered element"
+                );
                 next += 1;
             } else if compiled.is_finished() && q.is_empty() {
                 break;

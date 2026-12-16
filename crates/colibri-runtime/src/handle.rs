@@ -496,6 +496,7 @@ impl<T: HostType> RealtimeParam for RefMut<T> {}
 impl<T: crate::numbuf::Sample> RealtimeParam for crate::numbuf::NumBuffer<T> {}
 impl<T: crate::syncval::AtomicScalar> RealtimeParam for crate::syncval::Atomic<T> {}
 impl RealtimeParam for crate::syncval::ParamValues {}
+impl<T: crate::syncval::AtomicScalar> RealtimeParam for crate::ringval::Ring<T> {}
 impl<T: crate::numbuf::Sample> RealtimeParam for crate::numbuf::Slice<T> {}
 impl<T: crate::numbuf::Sample> RealtimeParam for crate::numbuf::SliceMut<T> {}
 impl<T: crate::numbuf::Sample> RealtimeResult for crate::numbuf::Slice<T> {}

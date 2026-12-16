@@ -40,6 +40,7 @@
 //! The parents run one child at a time (a mutex) so that the five cases do not share the cores.
 
 use std::io::Write;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -50,6 +51,7 @@ use colibri_rt_abi::rt::TsanHooks;
 
 use super::Options;
 use super::contract::Contract;
+use super::lower::Mutation;
 use super::tests::{Harness, Setup};
 use crate::activate::{ActivateOptions, activate};
 
@@ -68,6 +70,8 @@ unsafe extern "C" {
     fn __tsan_write4(a: *const u8);
     fn __tsan_write8(a: *const u8);
     fn __tsan_unaligned_write16(a: *const u8);
+    fn __tsan_acquire(a: *const u8);
+    fn __tsan_release(a: *const u8);
 }
 
 const SANITIZER: TsanHooks = TsanHooks {
@@ -87,6 +91,8 @@ const SANITIZER: TsanHooks = TsanHooks {
         __tsan_write8,
         __tsan_unaligned_write16,
     ],
+    acquire: __tsan_acquire,
+    release: __tsan_release,
 };
 
 /// The processor: the shapes of the spike (a biquad in fields, a list, a buffer) plus what the
@@ -470,7 +476,11 @@ fn scenario(case: Case) {
 #[ignore = "run in a child process by the tests of this module, with COLIBRI_TSAN_CASE set"]
 fn child() {
     let case = std::env::var("COLIBRI_TSAN_CASE").expect("COLIBRI_TSAN_CASE");
-    scenario(Case::parse(&case));
+    match case.as_str() {
+        RING_CLEAN => ring_scenario(Mutation::None),
+        RING_NO_RELEASE => ring_scenario(Mutation::RingNoRelease),
+        _ => scenario(Case::parse(&case)),
+    }
 }
 
 /// What the children run with. `halt_on_error=0` and `exitcode=66`: the child runs to its end and
@@ -494,6 +504,10 @@ struct Ran {
 }
 
 fn run_child(case: Case) -> Ran {
+    run_child_named(case.name())
+}
+
+fn run_child_named(case: &str) -> Ran {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let exe = std::env::current_exe().expect("the test binary");
     let out = std::process::Command::new(exe)
@@ -504,7 +518,7 @@ fn run_child(case: Case) -> Ran {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env("COLIBRI_TSAN_CASE", case.name())
+        .env("COLIBRI_TSAN_CASE", case)
         .env("TSAN_OPTIONS", TSAN_OPTIONS)
         .output()
         .expect("the child starts");
@@ -646,4 +660,181 @@ fn control_c_a_shared_frozen_list_is_reported_when_the_vm_iterates_it() {
 #[test]
 fn control_d_an_f32_element_that_a_vector_loop_reads_unaligned_is_reported_when_the_vm_writes_it() {
     control(Case::Vector);
+}
+
+// ---- Ring[T]: the release/acquire edges of the indices (real-time design 8.4, 7.6) ----
+
+const RING_CLEAN: &str = "ring";
+const RING_NO_RELEASE: &str = "ring_no_release";
+
+/// Two rings of ints, both ways at once. Compiled code on the audio thread pushes a counting
+/// sequence into `a` and pops `b`; the Vm's thread pops `a` and pushes the sequence into `b`,
+/// through the embedding API's checked ends of the same queues. The indices are accessed
+/// atomically by compiled code (invisible to TSan: that is what the annotations are for) and the
+/// slot words with plain, hooked loads and stores.
+const RING_PROG: &str = r#"
+fn push(a: Ring[int], x: int) -> int {
+    if a.try_push_from(x) { return 1 }
+    return 0
+}
+fn pop(b: Ring[int]) -> int { return b.try_pop_or(-1) }
+"#;
+
+const RING_N: i64 = 4_000;
+
+type RingCall = extern "C" fn(*mut IoBlock, *const colibri_core::sync::SyncHandle, i64) -> i64;
+
+/// One run of the ring case, in this process (the child's work). `mutation` is `None` for the
+/// clean run and `RingNoRelease` for the control, which is the same run with the annotations
+/// of the release edges left out of the compiled code.
+fn ring_scenario(mutation: Mutation) {
+    use colibri_core::sync::{KIND_INT, RingBuf, RingShape, SyncHandle};
+    let setup = Setup {
+        options: Options {
+            tsan: true,
+            mutation,
+            ..Options::default()
+        },
+        tsan_hooks: Some(SANITIZER),
+        ..Setup::default()
+    };
+    let h = Harness::build(&setup, RING_PROG, &["push", "pop"]).expect("the hook-mode build");
+    let shape = RingShape::scalar(KIND_INT).unwrap();
+    let a = RingBuf::new(8, shape.clone()).unwrap();
+    let b = RingBuf::new(8, shape).unwrap();
+    let c = Contract::running().unwrap();
+    // The slot words of `a`, where compiled code writes and the Vm's thread reads.
+    let slots_a = {
+        let at = Arc::as_ptr(&a) as usize + c.ring_slots as usize;
+        // SAFETY: the `slots` word of a live ring (its offset is the contract's).
+        unsafe { std::ptr::read(at as *const usize) }
+    };
+    println!("TARGET {RING_CLEAN} {:#x} {:#x}", slots_a, slots_a + 8 * 8);
+    std::io::stdout().flush().unwrap();
+
+    let (push, pop) = (h.code_of("push") as usize, h.code_of("pop") as usize);
+    struct SendIo(IoBlock);
+    // SAFETY: the block is copied to the audio thread and used there only; its pointers are to
+    // the harness's table and code, which outlive the thread.
+    unsafe impl Send for SendIo {}
+    let io0 = SendIo(h.new_io());
+    let stop = Arc::new(AtomicBool::new(false));
+    let audio = {
+        let (a, b, stop) = (Arc::clone(&a), Arc::clone(&b), Arc::clone(&stop));
+        std::thread::Builder::new()
+            .name("audio".into())
+            .spawn(move || {
+                // Capture the whole wrapper, not its field.
+                let io0 = io0;
+                let mut io = io0.0;
+                io.budget = i64::MAX;
+                // The handles are made on this thread: they are `Rc`s.
+                let (ha, hb) = (SyncHandle::ring(a), SyncHandle::ring(b));
+                // SAFETY: `push` is `(io, Ring[int], int) -> int` and `pop` is
+                // `(io, Ring[int]) -> int`; both are called with the arguments of those
+                // signatures below, and the harness that owns the code outlives this thread (the
+                // parent joins it).
+                let (push, pop) = unsafe {
+                    (
+                        std::mem::transmute::<usize, RingCall>(push),
+                        std::mem::transmute::<
+                            usize,
+                            extern "C" fn(*mut IoBlock, *const SyncHandle) -> i64,
+                        >(pop),
+                    )
+                };
+                let (mut next, mut expect, mut bad, mut popped) = (0i64, 0i64, 0u64, 0u64);
+                while !stop.load(Ordering::Relaxed) {
+                    if push(&mut io, Rc::as_ptr(&ha), next) == 1 {
+                        next += 1;
+                    }
+                    let v = pop(&mut io, Rc::as_ptr(&hb));
+                    if v >= 0 {
+                        bad += u64::from(v != expect);
+                        expect += 1;
+                        popped += 1;
+                    }
+                }
+                (bad, popped, io.fault.code)
+            })
+            .unwrap()
+    };
+    let (mut got, mut sent) = (0i64, 0i64);
+    let mut w = [0u64; 1];
+    let mut spins = 0u64;
+    while got < RING_N || sent < RING_N {
+        let mut moved = false;
+        if got < RING_N && a.try_pop(&mut w).unwrap() {
+            assert_eq!(w[0] as i64, got, "an element of `a` arrived out of order");
+            got += 1;
+            moved = true;
+        }
+        if sent < RING_N && b.try_push(&[sent as u64]).unwrap() {
+            sent += 1;
+            moved = true;
+        }
+        if !moved {
+            spins += 1;
+            std::hint::spin_loop();
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let (bad, popped, fault) = audio.join().expect("the audio thread ran");
+    assert_eq!(fault, 0, "no fault");
+    assert_eq!(bad, 0, "an element of `b` arrived out of order");
+    println!("STATS ring got={got} sent={sent} popped={popped} spins={spins} rounds={ROUNDS}");
+}
+
+#[test]
+fn a_ring_between_compiled_code_and_the_vm_is_clean_under_threadsanitizer() {
+    let r = run_child_named(RING_CLEAN);
+    let why = format!(
+        "exit {:?}\n--- stdout\n{}\n--- stderr (first 6000 bytes)\n{}",
+        r.status,
+        r.stdout,
+        r.stderr.chars().take(6000).collect::<String>()
+    );
+    assert!(
+        !r.stderr.contains("ThreadSanitizer"),
+        "TSan reported:\n{why}"
+    );
+    assert_eq!(r.status, Some(0), "{why}");
+    assert_eq!(
+        stat(&r.stdout, "STATS ring", "got="),
+        RING_N as u64,
+        "{why}"
+    );
+    assert_eq!(
+        stat(&r.stdout, "STATS ring", "sent="),
+        RING_N as u64,
+        "{why}"
+    );
+}
+
+#[test]
+fn control_e_a_ring_whose_release_edge_is_left_out_is_reported() {
+    let r = run_child_named(RING_NO_RELEASE);
+    let why = format!(
+        "exit {:?}\n--- stdout\n{}\n--- stderr (first 6000 bytes)\n{}",
+        r.status,
+        r.stdout,
+        r.stderr.chars().take(6000).collect::<String>()
+    );
+    let range = target(&r.stdout);
+    let (n, hit) = reports(&r.stderr, range);
+    assert!(
+        n > 0,
+        "TSan did not report the race of the ring control: the indices are blind to it\n{why}"
+    );
+    assert!(
+        hit,
+        "TSan reported races, but none on the slots of the ring ({:#x}..{:#x})\n{why}",
+        range.0, range.1
+    );
+    assert_eq!(r.status, Some(66), "TSan's exit code\n{why}");
+    assert_eq!(
+        stat(&r.stdout, "STATS ring", "got="),
+        RING_N as u64,
+        "{why}"
+    );
 }
