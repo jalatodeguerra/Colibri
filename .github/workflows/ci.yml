@@ -159,6 +159,21 @@ jobs:
           -p colibri-vm -p colibri-runtime --features colibri-vm/native-test-env,colibri-runtime/native-test-env
           -- -D warnings
 
+  # The `Ring[T]` protocol (real-time design 8.4) under loom: every interleaving of one producer
+  # and one consumer, with the orderings the code really uses (`cfg(loom)` swaps the atomics and the
+  # slot cells of `colibri-core/src/sync/ring.rs` for loom's). Seconds. The same tests' non-loom
+  # twins run under Miri in the `miri` job below, which finds a missing release in a real thread.
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: "cargo test -p colibri-core --lib -- sync::ring::loom_tests"
+        env:
+          RUSTFLAGS: "--cfg loom"
+
   # The counting allocator's pointer arithmetic (the prefix, `realloc` moving it, the leaked
   # account table) under Miri. Its unit tests call `CountingAlloc(System)` directly. And the owned
   # storage of lists and class objects (`heap`, `listbody`, `objfields`, and `release`, which takes a
