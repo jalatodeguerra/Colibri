@@ -3,8 +3,9 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 
-use colibri::{Error, NativeMode, Ring, Vm};
+use colibri::{CancelHandle, Error, NativeMode, Ring, Vm};
 use colibri_runtime as colibri;
 
 struct Counting;
@@ -12,22 +13,27 @@ struct Counting;
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static BIGGEST: Cell<usize> = const { Cell::new(0) };
 }
 
-// SAFETY: every method forwards to `System` unchanged, with the caller's arguments, so the
-// contract of `GlobalAlloc` is the one `System` already keeps; the thread-local counters are
+/// The allocator under the counters: the runtime's counting allocator, which a memory limit needs.
+static INNER: colibri::CountingAlloc<System> = colibri::CountingAlloc(System);
+
+// SAFETY: every method forwards to `INNER` unchanged, with the caller's arguments, so the
+// contract of `GlobalAlloc` is the one `INNER` already keeps; the thread-local counters are
 // `const`-initialised `Cell`s, which never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if ARMED.with(Cell::get) {
             ALLOCS.with(|c| c.set(c.get() + 1));
+            BIGGEST.with(|c| c.set(c.get().max(l.size())));
         }
         // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
-        unsafe { System.alloc(l) }
+        unsafe { INNER.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
-        unsafe { System.dealloc(p, l) }
+        unsafe { INNER.dealloc(p, l) }
     }
 }
 
@@ -42,6 +48,39 @@ fn vm_with(src: &str, mode: NativeMode) -> Vm {
 }
 
 const MODES: [NativeMode; 2] = [NativeMode::Off, NativeMode::Always];
+
+/// How long a two-thread test waits for the other side before it fails: far beyond what a run
+/// takes, so that a queue that lost an element fails the test instead of hanging it.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// Cancels the script's run if it has not ended within [`PATIENCE`]: a script that spins on a
+/// ring that lost an element (or on a host thread that failed) ends with `Cancelled` instead of
+/// hanging the test. The run ends before [`Watchdog::done`] is called, so a late cancel never
+/// reaches another run.
+struct Watchdog {
+    done: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Watchdog {
+    fn start(cancel: CancelHandle) -> Watchdog {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            if wait.recv_timeout(PATIENCE).is_err() {
+                // Keep cancelling until the run takes it (it may be between two calls).
+                while !cancel.cancel() && wait.try_recv().is_err() {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        Watchdog { done, thread }
+    }
+
+    fn done(self) {
+        let _ = self.done.send(());
+        self.thread.join().unwrap();
+    }
+}
 
 #[test]
 fn a_host_and_a_script_share_the_queue_they_pass() {
@@ -125,18 +164,23 @@ fn a_producer_thread_pushes_and_the_script_pops_in_order() {
         );
         let drain = vm.get_fn::<(Ring<i64>, i64), i64>("drain").unwrap();
         let p = q.clone();
+        let dog = Watchdog::start(vm.cancel_handle());
         let t = std::thread::spawn(move || {
+            let until = Instant::now() + PATIENCE;
             let mut i = 0;
             while i < N {
                 if p.try_push(i).unwrap() {
                     i += 1;
                 } else {
+                    assert!(Instant::now() < until, "the script stopped popping");
                     std::hint::spin_loop();
                 }
             }
         });
-        assert_eq!(drain.call(&mut vm, (q.clone(), N)).unwrap(), 0, "{mode:?}");
+        let drained = drain.call(&mut vm, (q.clone(), N));
+        dog.done();
         t.join().unwrap();
+        assert_eq!(drained.unwrap(), 0, "{mode:?}");
         assert!(q.is_empty());
     }
 }
@@ -156,19 +200,24 @@ fn the_script_pushes_and_a_host_thread_pops_in_order() {
         );
         let fill = vm.get_fn::<(Ring<i64>, i64), ()>("fill").unwrap();
         let c = q.clone();
+        let dog = Watchdog::start(vm.cancel_handle());
         let t = std::thread::spawn(move || {
+            let until = Instant::now() + PATIENCE;
             let mut next = 0;
             while next < N {
                 if let Some(v) = c.try_pop().unwrap() {
                     assert_eq!(v, next);
                     next += 1;
                 } else {
+                    assert!(Instant::now() < until, "the script stopped pushing");
                     std::hint::spin_loop();
                 }
             }
         });
-        fill.call(&mut vm, (q, N)).unwrap();
+        let filled = fill.call(&mut vm, (q, N));
+        dog.done();
         t.join().unwrap();
+        filled.unwrap();
     }
 }
 
@@ -266,4 +315,36 @@ fn host_functions_pass_rings_both_ways() {
     let run = vm.get_fn::<(), i64>("run").unwrap();
     assert_eq!(run.call(&mut vm, ()).unwrap(), 56);
     assert!(q.is_empty());
+}
+
+#[test]
+fn a_ring_over_the_memory_limit_is_refused_before_its_slots_are_allocated() {
+    let mut vm = Vm::builder().memory_limit(1 << 20).build();
+    vm.load_source(
+        "main.colibri",
+        "fn make() -> int {\n    let r = Ring[int](capacity: 4194304)\n    return r.try_pop_or(0)\n}\n",
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    let make = vm.get_fn::<(), i64>("make").unwrap();
+    BIGGEST.with(|c| c.set(0));
+    ARMED.with(|c| c.set(true));
+    let r = make.call(&mut vm, ());
+    ARMED.with(|c| c.set(false));
+    assert!(matches!(r, Err(Error::MemoryLimit { .. })), "{r:?}");
+    // The 32 MiB of slots were never asked for.
+    let biggest = BIGGEST.with(Cell::get);
+    assert!(biggest < 1 << 22, "an allocation of {biggest} bytes");
+}
+
+#[test]
+fn a_queue_is_taken_as_a_ring_of_its_own_element_only() {
+    let ints = Ring::<i64>::new(4).unwrap();
+    assert!(Ring::<i64>::from_ring(std::sync::Arc::clone(ints.ring())).is_some());
+    assert!(Ring::<f64>::from_ring(std::sync::Arc::clone(ints.ring())).is_none());
+    let records = colibri_core::sync::RingBuf::new(
+        4,
+        colibri_core::sync::RingShape::class(&[colibri_core::sync::KIND_INT]).unwrap(),
+    )
+    .unwrap();
+    assert!(Ring::<i64>::from_ring(records).is_none());
 }

@@ -74,15 +74,25 @@ impl<T: AtomicScalar> Ring<T> {
     /// [`RingError`] if the capacity is not a power of two or is too large.
     pub fn new(capacity: usize) -> Result<Self, RingError> {
         let shape = RingShape::scalar(T::KIND).expect("an `AtomicScalar` kind is a scalar kind");
-        Ok(Self::from_ring(RingBuf::new(capacity, shape)?))
+        Ok(Ring {
+            ring: RingBuf::new(capacity, shape)?,
+            _t: PhantomData,
+        })
     }
 
-    /// A queue that already exists (its element must be a `T`).
-    pub fn from_ring(ring: Arc<RingBuf>) -> Self {
-        Ring {
+    /// A queue that already exists, if its element is a `T` (a scalar ring of `T`'s kind):
+    /// `None` for a ring of another scalar or of records. The script reads the slots by the
+    /// ring's own shape, so a `Ring<f64>` over a ring of ints would hand it `int` values where
+    /// its type says `float`.
+    pub fn from_ring(ring: Arc<RingBuf>) -> Option<Self> {
+        let s = ring.shape();
+        if s.is_class() || s.words() != 1 || s.kinds().next() != Some(T::KIND) {
+            return None;
+        }
+        Some(Ring {
             ring,
             _t: PhantomData,
-        }
+        })
     }
 
     /// The shared queue.
@@ -153,14 +163,7 @@ impl<T: AtomicScalar> FromColibri for Ring<T> {
     fn from_colibri(value: &Value, _: &mut Cx<'_>) -> Result<Self, Error> {
         let wrong = || Error::Convert(format!("expected a `Ring[{}]`", T::desc()));
         match &value.0 {
-            Inner::Sync(h) => {
-                let ring = h.ring_arc().ok_or_else(wrong)?;
-                let s = ring.shape();
-                if s.is_class() || s.kinds().len() != 1 || s.kinds().next() != Some(T::KIND) {
-                    return Err(wrong());
-                }
-                Ok(Ring::from_ring(ring))
-            }
+            Inner::Sync(h) => h.ring_arc().and_then(Ring::from_ring).ok_or_else(wrong),
             _ => Err(wrong()),
         }
     }
