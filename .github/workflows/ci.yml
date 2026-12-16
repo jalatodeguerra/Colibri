@@ -247,7 +247,9 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0,detect_stack_use_after_return=0"
         run: |
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-ffi --lib
-          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --lib --test vm --test coro_joins --test coro_slots --test leaks --test leaf --test drop_table --test core_state --test thread_checks --test back_edge_steps --test native
+          # `--features activate`: the hand-over of an object graph and `quiesce` (off by default) are
+          # in the `--lib` suite here too.
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features activate --lib --test vm --test coro_joins --test coro_slots --test leaks --test leaf --test drop_table --test core_state --test thread_checks --test back_edge_steps --test native
       - name: ThreadSanitizer (colibri-core mem::, colibri-runtime lib & channels, compiled code in hook mode)
         env:
           RUSTFLAGS: "-Z sanitizer=thread"
@@ -304,7 +306,7 @@ jobs:
           # (`Machine::mutex_copy` walks a coroutine stack) stops on a false stack-buffer-underflow
           # in `__asan_memcpy` under `corosensei::util::decode_val`.
           set -o pipefail
-          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features native-test-env,corosensei/sanitizer --lib --test native --test native_boxed --test native_diff 2>&1 | tee vm.log
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features native-test-env,activate,corosensei/sanitizer --lib --test native --test native_boxed --test native_diff 2>&1 | tee vm.log
           # Without the `native` feature a suite compiles to `running 0 tests` and passes. All four
           # suites (lib, native, native_boxed, native_diff) must have run something.
           n=$(grep -c '^running [1-9]' vm.log || true)
@@ -408,7 +410,7 @@ jobs:
       - name: VM tests and golden tests in release
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: |
-          bash .github/scripts/ci-test.sh cargo test --release -p colibri-vm --no-fail-fast
+          bash .github/scripts/ci-test.sh cargo test --release -p colibri-vm --features activate --no-fail-fast
           bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --test golden
       # The `colibri` command runs the native tier in mode `auto` by default (the steps above run
       # the golden suite that way, in release: the interpreter and native code must agree). This
@@ -504,8 +506,12 @@ jobs:
       # and the runner of a plugin activates from the object record alone.
       - run: cargo clippy -p colibri-vm --features activate --all-targets -- -D warnings
       - run: cargo clippy -p colibri-runtime --features activate --all-targets -- -D warnings
+      # And the two crates as a plain program has them: the workspace clippy has `activate` on
+      # (the lib fixture turns it on and cargo unifies features), so it never sees this build.
+      - run: cargo clippy -p colibri-vm --all-targets -- -D warnings
+      - run: cargo clippy -p colibri-runtime --all-targets -- -D warnings
       - name: The hand-over of the object graph (colibri-vm activate module), no compiler
-        run: 'bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features activate --lib activate::'
+        run: 'bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features activate --lib -- activate:: quiesce::'
       - name: The embedding door of the activation (`Vm::activate`, `Vm::activate_object`, `Vm::quiesce`), no compiler
         run: bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --features activate --test activate
       # `colibri build-rt` (the `aot` feature of the CLI): the object and pack it writes are the same
@@ -526,13 +532,13 @@ jobs:
       - name: The run-time functions of compiled code (the table's wrappers, `rt_shim!`)
         run: bash .github/scripts/ci-test.sh cargo test -p colibri-rt-abi --features rt
       - name: VM tests with the native tier built in (and the differential tests)
-        run: bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env --no-fail-fast
+        run: bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env,activate --no-fail-fast
       - name: VM tests with every chunk compiled
-        run: COLIBRI_TEST_NATIVE=always bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env --no-fail-fast
+        run: COLIBRI_TEST_NATIVE=always bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env,activate --no-fail-fast
       - name: VM tests with every chunk compiled and an exit every instruction, and every seventh
         run: |
           for n in 1 7; do
-            COLIBRI_TEST_NATIVE=always COLIBRI_TEST_NATIVE_STRESS=$n bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env --no-fail-fast
+            COLIBRI_TEST_NATIVE=always COLIBRI_TEST_NATIVE_STRESS=$n bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env,activate --no-fail-fast
           done
       - name: Golden tests with every program on native code
         run: COLIBRI_TEST_NATIVE=always bash .github/scripts/ci-test.sh cargo test -p colibri-lang --features native-test-env --test golden
@@ -562,7 +568,7 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: |
           export COLIBRI_TEST_NATIVE=always
-          bash .github/scripts/ci-test.sh cargo test --release -p colibri-vm --features native-test-env --no-fail-fast
+          bash .github/scripts/ci-test.sh cargo test --release -p colibri-vm --features native-test-env,activate --no-fail-fast
           bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --features native-test-env --test golden
           bash .github/scripts/ci-test.sh cargo test --release -p colibri-runtime --features native-test-env --no-fail-fast --test mutated_programs $RUNTIME_NATIVE_TESTS
       # Generated programs and mutated golden programs, interpreter against native code, longer than

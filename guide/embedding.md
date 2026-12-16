@@ -1045,9 +1045,10 @@ does not accept (`root.voices[3].cb`) and an `ActivateReason` that you can match
 another kind than the field's type, a closure or a map in the graph, a reference from outside,
 a layout that is not the running binary's, and so on; the enum is `#[non_exhaustive]`).
 
-`quiesce`, `activate`, `activate_object`, `deactivate` and `ActivateReason` are behind the
-`activate` feature of `colibri-runtime`, which is off by default: a plain program has no compiled
-code to hand a graph to, and the walk and the record reader would be dead weight in every binary.
+`quiesce`, the `activate` and `activate_object` methods, `deactivate`, `program_id`, `plan_of`
+and their types (`Activation`, `ActivateError`, `ActivateReason`, ...) are behind the `activate`
+feature of `colibri-runtime`, which is off by default: a plain program has no compiled code to hand
+a graph to, and the walk and the record reader would be dead weight in every binary.
 A plugin's runner turns it on (`colibri-runtime = { version = "0.1", features = ["activate"] }`).
 It needs no compiler, so a runner built without the `aot` feature can hand a graph over. Such a
 runner has the **object record** that the build linked into the plugin (the bytes of the symbol
