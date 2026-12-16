@@ -986,7 +986,7 @@ false
 
 | Form | |
 | --- | --- |
-| `Ring[T](capacity: n)` | a new empty ring. `n` must be a power of two from 1 to 16777216 (a panic otherwise) |
+| `Ring[T](capacity: n)` | a new empty ring. `n` must be a power of two from 1 to 16777216, and `n` times the fields of a class at most 67108864 (a panic otherwise) |
 | `r.try_push_from(x)` | copy `x` (a number, a bool, or a class instance's fields) into the next slot; `false` and nothing changed when the ring is full |
 | `r.try_pop_into(x)` | a ring of a class: write the oldest element into the fields of `x`, in place; `false` when the ring is empty. `x` must not be frozen (a panic: `const` and `Shared` objects are) |
 | `r.try_pop_or(default)` | a ring of numbers or bools: the oldest element, or `default` when the ring is empty |
@@ -997,7 +997,8 @@ and a field name the same queue, and it crosses to a thread task as the same que
 are the program's to keep apart: only one thread pushes and only one pops. The interpreter and
 the embedding API refuse a second thread that enters the same end at the same moment (the call
 panics, or answers `RingBusy` to the host) instead of racing; compiled `@realtime` code trusts
-the promise and does not check it. Pushes and pops are release and acquire operations on the two
+the promise and does not check it, so in a plug-in the end that the audio code uses is never used
+by the main thread's code as well. Pushes and pops are release and acquire operations on the two
 indices, so what the producer wrote into a slot is whole and visible to the consumer that pops it.
 
 In `@realtime` code `try_push_from`, `try_pop_into` and `try_pop_or` are allowed, on a ring that

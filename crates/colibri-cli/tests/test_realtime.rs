@@ -322,6 +322,58 @@ mod audited {
         );
     }
 
+    #[test]
+    fn calls_that_push_and_pop_a_ring_are_audited_and_allocate_nothing() {
+        // The ring is made by the test (outside the audited calls); the calls copy into and out
+        // of its slots. The comparison with compiled code needs the handles of an activation,
+        // so under `aot` the functions are interpreter only.
+        let source = "
+    class Ev { id: int, gain: float }
+
+    @realtime
+    fn send(q: Ring[Ev], e: Ev, id: int) -> bool {
+        e.id = id
+        return q.try_push_from(e)
+    }
+
+    @realtime
+    fn take(q: Ring[Ev], e: Ev) -> int {
+        if q.try_pop_into(e) { return e.id }
+        return -1
+    }
+
+    @realtime
+    fn level(q: Ring[float]) -> float => q.try_pop_or(0.0)
+
+    test \"rings\" {
+        let q = Ring[Ev](capacity: 2)
+        let e = Ev { id: 0, gain: 0.5 }
+        assert(send(q, e, 1))
+        assert(send(q, e, 2))
+        assert(!send(q, e, 3))
+        assert_eq(take(q, e), 1)
+        assert_eq(take(q, e), 2)
+        assert_eq(take(q, e), -1)
+        let f = Ring[float](capacity: 4)
+        assert(f.try_push_from(0.25))
+        assert_eq(level(f), 0.25)
+        assert_eq(level(f), 0.0)
+    }
+    ";
+        let o = run("ring", source, &["--realtime"]);
+        assert_eq!(o.status.code(), Some(0), "{}\n{}", out(&o), err(&o));
+        assert!(out(&o).contains("1 passed, 0 failed"), "{}", out(&o));
+        if cfg!(feature = "aot") {
+            for f in ["send", "take", "level"] {
+                assert!(
+                    err(&o).contains(&format!("`{f}` interpreter only: ")),
+                    "{}",
+                    err(&o)
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "aot")]
     #[test]
     fn a_function_that_reads_a_module_value_is_interpreter_only() {
