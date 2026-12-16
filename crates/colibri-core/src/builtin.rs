@@ -450,7 +450,13 @@ pub trait Builtins: Engine {
             | Builtin::RingNew
             | Builtin::RingPushFrom
             | Builtin::RingPopInto
-            | Builtin::RingPopOr => return self.sync_op(fiber, op, args, span),
+            | Builtin::RingPopOr
+            | Builtin::SlotNew
+            | Builtin::SlotPublish
+            | Builtin::SlotCollect
+            | Builtin::SlotLatch
+            | Builtin::SlotCurrent
+            | Builtin::SlotSwapped => return self.sync_op(fiber, op, args, span),
             Builtin::SetNew => Value::Set(SetObj::new(OrderedMap::new())),
             Builtin::ListWithCapacity => {
                 let Some(Value::Int(n)) = args.first() else {

@@ -6,11 +6,12 @@
 use colibri_check::hir::Builtin;
 use colibri_syntax::Span;
 
+use crate::buf::ElemKind;
 use crate::builtin::bytes_steps;
 use crate::ctl::{Ctl, Eval};
 use crate::engine::Engine;
 use crate::prelude::*;
-use crate::sync::{AtomicArray, RingBuf, RingShape, SyncError, SyncHandle};
+use crate::sync::{AtomicArray, RingBuf, RingShape, SlotBuf, SyncError, SyncHandle};
 use crate::value::Value;
 
 /// The most parameters a `ParamValues(n)` made by a script has.
@@ -23,13 +24,18 @@ fn message(e: SyncError) -> String {
             b.index, b.len
         ),
         SyncError::IllTyped => {
-            "an ill-typed operation on an `Atomic`, a `ParamValues` or a `Ring`".to_string()
+            "an ill-typed operation on an `Atomic`, a `ParamValues`, a `Ring` or a `BufferSlot`"
+                .to_string()
         }
         SyncError::RingBusy(producer) => format!(
             "the {} end of this `Ring` is in use by another thread at this moment (a `Ring` has one producer and one consumer)",
             if producer { "producer" } else { "consumer" }
         ),
         SyncError::Frozen => crate::heap::FROZEN_MESSAGE.to_string(),
+        SyncError::Slot(e) => e.to_string(),
+        SyncError::Buffer(crate::buf::BufError::Published) => "buffer was published".to_string(),
+        SyncError::Buffer(crate::buf::BufError::Frozen) => crate::heap::FROZEN_MESSAGE.to_string(),
+        SyncError::Buffer(_) => "a buffer that cannot be published".to_string(),
     }
 }
 
@@ -40,9 +46,11 @@ pub trait SyncOps: Engine {
         let text = message(e);
         match e {
             SyncError::IllTyped => self.internal(fiber, span, &text),
-            SyncError::Bounds(_) | SyncError::RingBusy(_) | SyncError::Frozen => {
-                self.panic(fiber, span, text)
-            }
+            SyncError::Bounds(_)
+            | SyncError::RingBusy(_)
+            | SyncError::Frozen
+            | SyncError::Slot(_)
+            | SyncError::Buffer(_) => self.panic(fiber, span, text),
         }
     }
 
@@ -120,6 +128,19 @@ pub trait SyncOps: Engine {
                     Err(e) => Err(self.panic(fiber, span, e.to_string())),
                 };
             }
+            Builtin::SlotNew => {
+                let Some(elem) = args
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Int(n) => u8::try_from(*n).ok(),
+                        _ => None,
+                    })
+                    .and_then(ElemKind::from_u8)
+                else {
+                    return Err(self.internal(fiber, span, "ill-typed `BufferSlot` constructor"));
+                };
+                return Ok(Value::Sync(SyncHandle::slot(SlotBuf::new(elem))));
+            }
             _ => {}
         }
         let Some(Value::Sync(h)) = args.first() else {
@@ -143,6 +164,13 @@ pub trait SyncOps: Engine {
                 h.ring_pop().map(|v| v.unwrap_or_else(|| default.clone()))
             }
             (Builtin::ParamsLen, _, _) => h.param_len().map(|n| Value::Int(n as i64)),
+            (Builtin::SlotPublish, Some(Value::Buf(b)), _) => {
+                h.slot_publish(b).map(|()| Value::Unit)
+            }
+            (Builtin::SlotCollect, _, _) => h.slot_collect().map(|n| Value::Int(n as i64)),
+            (Builtin::SlotLatch, _, _) => h.slot_latch().map(Value::Bool),
+            (Builtin::SlotSwapped, _, _) => h.slot_swapped().map(Value::Bool),
+            (Builtin::SlotCurrent, _, _) => h.slot_current().map(Value::Buf),
             _ => Err(SyncError::IllTyped),
         };
         done.map_err(|e| self.sync_panic(fiber, span, e))

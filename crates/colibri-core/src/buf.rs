@@ -136,6 +136,8 @@ pub enum BufError {
     TooLarge(usize),
     /// The buffer is frozen (it is a `const`, or it came from a `Shared`).
     Frozen,
+    /// The buffer was handed to a `BufferSlot` (`publish`): it is empty now and has no memory.
+    Published,
 }
 
 /// A numeric buffer. See the module documentation for the layout contract.
@@ -173,6 +175,31 @@ const _: () = {
     assert!(SIZE == 32);
     assert!(size_of::<ElemKind>() == 1);
 };
+
+/// A block of `bytes` zeroed bytes (8-aligned) for a buffer that a host builds without a
+/// `BufObj` (`bytes` is within [`MAX_BYTES`] and not 0), to be freed with [`free_block`].
+pub(crate) fn alloc_block(bytes: usize) -> *mut u8 {
+    debug_assert!(bytes != 0 && bytes <= MAX_BYTES);
+    let layout = block(bytes);
+    // SAFETY: the layout has a non-zero size.
+    let p = unsafe { alloc_zeroed(layout) };
+    if p.is_null() {
+        handle_alloc_error(layout);
+    }
+    p
+}
+
+/// Frees a block made by [`alloc_block`] or by a buffer (`bytes` is its size).
+///
+/// # Safety
+/// `p` came from `alloc_block(bytes)` or from the storage of a buffer of `bytes` bytes, and is
+/// freed once.
+pub(crate) unsafe fn free_block(p: *mut u8, bytes: usize) {
+    if bytes != 0 {
+        // SAFETY: the caller's contract: the layout is the one it was allocated with.
+        unsafe { dealloc(p, block(bytes)) };
+    }
+}
 
 /// The layout of the block for `bytes` bytes. Only called for a non-zero size within the limit.
 #[inline]
@@ -216,6 +243,69 @@ impl BufObj {
         })
     }
 
+    /// The error of an index outside the buffer: a buffer that was published (no memory, length
+    /// 0) says so instead of "out of bounds".
+    #[cold]
+    fn out_of_bounds(&self, index: i64, len: usize) -> BufError {
+        if len == 0 && self.ptr.get().is_null() {
+            BufError::Published
+        } else {
+            BufError::Bounds(OutOfBounds { index, len })
+        }
+    }
+
+    /// A buffer that owns no memory and names none yet: the handle that `BufferSlot.current()`
+    /// gives the interpreter (module documentation). It is frozen (a slot's buffer is read-only
+    /// to the audio side) and empty until [`BufObj::rebind`].
+    pub fn view(elem: ElemKind) -> Rc<BufObj> {
+        Rc::new(BufObj {
+            ptr: Cell::new(NonNull::<u64>::dangling().as_ptr().cast::<u8>()),
+            len: Cell::new(0),
+            elem,
+            frozen: Cell::new(true),
+            storage: Cell::new(ptr::null_mut()),
+        })
+    }
+
+    /// Points a view (a buffer with no `storage`) at `len` elements at `ptr`.
+    ///
+    /// # Safety
+    /// `ptr` is 8-aligned and names `len` elements of this buffer's type that stay valid, and are
+    /// not written, for as long as this object reads them: until the next `rebind` or its drop.
+    /// (For `len` 0 `ptr` is not read.) Panics when the buffer owns memory.
+    pub unsafe fn rebind(&self, ptr: *mut u8, len: usize) {
+        assert!(
+            self.storage.get().is_null(),
+            "a buffer that owns memory is not rebound"
+        );
+        self.ptr.set(ptr);
+        self.len.set(len);
+    }
+
+    /// Moves the memory out of the buffer for a `BufferSlot` (`publish`): the block and its
+    /// length in elements. The buffer is empty afterwards (`ptr` null, `len` 0, no `storage`)
+    /// and says "buffer was published" to any later access. A frozen buffer, a view and an
+    /// already published one are refused, and nothing changes. The block (dangling when the
+    /// length is 0) is for [`crate::sync::Published`] to free.
+    pub fn take_block(&self) -> Result<(*mut u8, usize), BufError> {
+        if self.frozen.get() {
+            return Err(BufError::Frozen);
+        }
+        let block = self.storage.get();
+        if block.is_null() {
+            return Err(if self.ptr.get().is_null() {
+                BufError::Published
+            } else {
+                BufError::IllTyped
+            });
+        }
+        let len = self.len.get();
+        self.storage.set(ptr::null_mut());
+        self.ptr.set(ptr::null_mut());
+        self.len.set(0);
+        Ok((block, len))
+    }
+
     /// The number of elements.
     #[inline]
     pub fn len(&self) -> usize {
@@ -245,7 +335,7 @@ impl BufObj {
     pub fn get(&self, i: i64) -> Result<Value, BufError> {
         let len = self.len.get();
         let Some(i) = usize::try_from(i).ok().filter(|&i| i < len) else {
-            return Err(BufError::Bounds(OutOfBounds { index: i, len }));
+            return Err(self.out_of_bounds(i, len));
         };
         let p = self.ptr.get();
         // SAFETY: `i < len`, so element `i` lies in the block, which holds `len` elements of
@@ -271,7 +361,7 @@ impl BufObj {
             return Err(BufError::Frozen);
         }
         let Some(i) = usize::try_from(i).ok().filter(|&i| i < len) else {
-            return Err(BufError::Bounds(OutOfBounds { index: i, len }));
+            return Err(self.out_of_bounds(i, len));
         };
         let p = self.ptr.get();
         // SAFETY: `i < len`, as in `get`: the element is in the block and aligned, and a write of

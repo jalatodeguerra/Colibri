@@ -645,13 +645,17 @@ fn an_emptied_buffer_with_a_null_pointer_is_safe_to_use_and_to_drop() {
     for elem in ElemKind::ALL {
         let gone = borrowing(elem, ptr::null_mut(), 0);
         let one = make(elem, 0);
-        assert!(matches!(gone.get(0), Err(BufError::Bounds(_))));
+        // A null pointer with length 0 is the published state (design 8.4): it says so. An
+        // empty buffer of a dangling pointer is only out of bounds.
+        assert!(matches!(gone.get(0), Err(BufError::Published)));
+        assert!(matches!(one.get(0), Err(BufError::Bounds(_))));
         let zero = match elem {
             ElemKind::F32 => Value::F32(0.0),
             ElemKind::F64 => Value::Float(0.0),
             _ => Value::Int(0),
         };
-        assert!(matches!(gone.set(0, &zero), Err(BufError::Bounds(_))));
+        assert!(matches!(gone.set(0, &zero), Err(BufError::Published)));
+        assert!(matches!(one.set(0, &zero), Err(BufError::Bounds(_))));
         gone.fill(&zero).unwrap();
         gone.copy_from(&one).unwrap();
         one.copy_from(&gone).unwrap();
@@ -664,4 +668,57 @@ fn an_emptied_buffer_with_a_null_pointer_is_safe_to_use_and_to_drop() {
         assert_eq!(copy.len(), 0);
         assert!(!copy.storage.get().is_null() && !copy.ptr.get().is_null());
     }
+}
+
+#[test]
+fn take_block_empties_the_buffer_and_refuses_what_it_cannot_take() {
+    for elem in ElemKind::ALL {
+        let b = make(elem, 3);
+        let at = b.ptr.get();
+        let (block, len) = b.take_block().unwrap();
+        assert_eq!((block, len), (at, 3));
+        // Empty, with no memory and no storage: nothing is freed twice.
+        assert_eq!(b.len(), 0);
+        assert!(b.ptr.get().is_null() && b.storage.get().is_null());
+        assert!(matches!(b.get(0), Err(BufError::Published)));
+        assert!(matches!(b.take_block(), Err(BufError::Published)));
+        // SAFETY: the block is the one `make` allocated, taken once.
+        unsafe { free_block(block, 3 * elem.size()) };
+        // A frozen buffer is refused and keeps its memory.
+        let f = make(elem, 2);
+        f.freeze();
+        assert!(matches!(f.take_block(), Err(BufError::Frozen)));
+        assert_eq!(f.len(), 2);
+        // A view owns nothing to give.
+        let owner = make(elem, 2);
+        let view = borrowing(elem, owner.ptr.get(), 2);
+        assert!(matches!(view.take_block(), Err(BufError::IllTyped)));
+        assert_eq!(view.len(), 2);
+        // An empty buffer gives its dangling block, which is not freed (zero bytes).
+        let e = make(elem, 0);
+        let (block, len) = e.take_block().unwrap();
+        assert_eq!(len, 0);
+        // SAFETY: a zero-byte block is never freed.
+        unsafe { free_block(block, 0) };
+    }
+}
+
+#[test]
+fn a_view_is_frozen_empty_and_rebinds_only_without_storage() {
+    let owner = make(ElemKind::I32, 3);
+    let v = BufObj::view(ElemKind::I32);
+    assert!(v.is_frozen() && v.is_empty() && v.storage.get().is_null());
+    // SAFETY: the owner's block has 3 aligned elements and outlives the reads below.
+    unsafe { v.rebind(owner.ptr.get(), 3) };
+    assert_eq!(v.len(), 3);
+    owner.set(1, &Value::Int(9)).unwrap();
+    assert_eq!(v.get(1).unwrap(), Value::Int(9));
+    assert!(matches!(v.set(1, &Value::Int(1)), Err(BufError::Frozen)));
+    // A buffer that owns memory is never rebound.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the call panics before it touches anything.
+        unsafe { owner.rebind(owner.ptr.get(), 0) }
+    }));
+    assert!(r.is_err());
+    assert_eq!(owner.len(), 3);
 }

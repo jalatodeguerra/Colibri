@@ -58,20 +58,24 @@
 //! here knows about events. The place for it is [`SyncHandle::param_set`]: the layer wraps the
 //! handle it hands out (or watches the cells), and core needs no hook.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::mem::{offset_of, size_of};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::buf::BufObj;
 use crate::heap::{ClassObj, OutOfBounds};
 use crate::portable::CrossesAsIs;
 use crate::value::Value;
 
 mod ring;
+mod slot;
 pub use ring::{
     MAX_RING_CAPACITY, MAX_RING_FIELDS, MAX_RING_WORDS, RingBuf, RingBusy, RingError, RingShape,
 };
+pub use slot::{Published, RETURN_CAP, SlotBuf, SlotBusy, SlotError};
 
 /// The kind of a handle whose cell holds a `bool` (`Atomic[bool]`): bits 0 and 1.
 pub const KIND_BOOL: u32 = 1;
@@ -85,8 +89,18 @@ pub const KIND_PARAMS: u32 = 4;
 /// `Ring[T]`: a [`RingBuf`], the bounded single-producer single-consumer queue of design 8.4.
 pub const KIND_RING: u32 = 5;
 
+/// `BufferSlot[T]`: a [`SlotBuf`], the buffer swap of design 8.4.
+pub const KIND_BUFFER_SLOT: u32 = 6;
+
 /// Every kind, in order (the layout contract names them).
-pub const KINDS: [u32; 5] = [KIND_BOOL, KIND_INT, KIND_FLOAT, KIND_PARAMS, KIND_RING];
+pub const KINDS: [u32; 6] = [
+    KIND_BOOL,
+    KIND_INT,
+    KIND_FLOAT,
+    KIND_PARAMS,
+    KIND_RING,
+    KIND_BUFFER_SLOT,
+];
 
 /// The payload of an `Atomic[T]`: one atomic word.
 #[repr(C)]
@@ -202,6 +216,7 @@ pub enum SyncOwner {
     Cell(Arc<AtomicCell>),
     Array(Arc<AtomicArray>),
     Ring(Arc<RingBuf>),
+    Slot(Arc<SlotBuf>),
 }
 
 impl SyncOwner {
@@ -210,6 +225,7 @@ impl SyncOwner {
             SyncOwner::Cell(a) => Arc::as_ptr(a).cast(),
             SyncOwner::Array(a) => Arc::as_ptr(a).cast(),
             SyncOwner::Ring(a) => Arc::as_ptr(a).cast(),
+            SyncOwner::Slot(a) => Arc::as_ptr(a).cast(),
         }
     }
 
@@ -219,6 +235,7 @@ impl SyncOwner {
             SyncOwner::Cell(_) => matches!(kind, KIND_BOOL | KIND_INT | KIND_FLOAT),
             SyncOwner::Array(_) => kind == KIND_PARAMS,
             SyncOwner::Ring(_) => kind == KIND_RING,
+            SyncOwner::Slot(_) => kind == KIND_BUFFER_SLOT,
         }
     }
 }
@@ -235,6 +252,10 @@ pub enum SyncError {
     RingBusy(bool),
     /// A `try_pop_into` of a frozen object.
     Frozen,
+    /// A `BufferSlot` call that was refused (see [`SlotError`]).
+    Slot(SlotError),
+    /// A buffer that cannot be published (it was published, is frozen, or is a view).
+    Buffer(crate::buf::BufError),
 }
 
 /// The object a `Value::Sync` holds. `repr(C)`: compiled code reads `kind` and `payload` by
@@ -250,6 +271,19 @@ pub struct SyncHandle {
     payload: *const u8,
     /// Keeps the payload alive. Never read by compiled code.
     owner: SyncOwner,
+    /// A `BufferSlot`'s handle for the interpreter: what `current()` returns (see [`SlotView`]).
+    view: Option<SlotView>,
+}
+
+/// The interpreter's view of the current buffer of a `BufferSlot`: one `BufObj` that owns no
+/// memory (design 3.2), created with the handle so that `current()` allocates nothing, and
+/// pointed at the current buffer by each `current()`. It holds an owner of that buffer, so a
+/// view that a script kept never reads freed memory (the buffer is freed, on this thread, when
+/// the next `current()` replaces it); it names the *newest* current buffer once `current()` is
+/// called again, so a script must not keep one across a `latch`.
+struct SlotView {
+    buf: Rc<BufObj>,
+    held: RefCell<Option<Arc<Published>>>,
 }
 
 impl fmt::Debug for SyncHandle {
@@ -270,11 +304,19 @@ impl SyncHandle {
         if !owner.fits(kind) {
             return None;
         }
+        let view = match &owner {
+            SyncOwner::Slot(s) => Some(SlotView {
+                buf: BufObj::view(s.elem()),
+                held: RefCell::new(None),
+            }),
+            _ => None,
+        };
         Some(Rc::new(SyncHandle {
             kind,
             pad: 0,
             payload: owner.payload(),
             owner,
+            view,
         }))
     }
 
@@ -315,7 +357,7 @@ impl SyncHandle {
     pub fn cell_arc(&self) -> Option<Arc<AtomicCell>> {
         match &self.owner {
             SyncOwner::Cell(a) => Some(Arc::clone(a)),
-            SyncOwner::Array(_) | SyncOwner::Ring(_) => None,
+            SyncOwner::Array(_) | SyncOwner::Ring(_) | SyncOwner::Slot(_) => None,
         }
     }
 
@@ -323,7 +365,7 @@ impl SyncHandle {
     pub fn array_arc(&self) -> Option<Arc<AtomicArray>> {
         match &self.owner {
             SyncOwner::Array(a) => Some(Arc::clone(a)),
-            SyncOwner::Cell(_) | SyncOwner::Ring(_) => None,
+            SyncOwner::Cell(_) | SyncOwner::Ring(_) | SyncOwner::Slot(_) => None,
         }
     }
 
@@ -333,6 +375,92 @@ impl SyncHandle {
             SyncOwner::Ring(a) => Some(Arc::clone(a)),
             _ => None,
         }
+    }
+
+    /// The `Arc` of the payload of a `BufferSlot`.
+    pub fn slot_arc(&self) -> Option<Arc<SlotBuf>> {
+        match &self.owner {
+            SyncOwner::Slot(a) => Some(Arc::clone(a)),
+            _ => None,
+        }
+    }
+
+    /// A `BufferSlot[T]` over a shared slot.
+    pub fn slot(slot: Arc<SlotBuf>) -> Rc<SyncHandle> {
+        Self::new(KIND_BUFFER_SLOT, SyncOwner::Slot(slot)).expect("a slot fits its kind")
+    }
+
+    /// The `BufferSlot` payload, for the ops below.
+    #[inline]
+    fn slot_buf(&self) -> Result<&SlotBuf, SyncError> {
+        match &self.owner {
+            SyncOwner::Slot(s) => Ok(s),
+            _ => Err(SyncError::IllTyped),
+        }
+    }
+
+    /// `s.publish(b)` of a `BufferSlot` (main side): moves the memory of `b` into the slot and
+    /// leaves `b` empty. A frozen buffer, one that was published already and a full return
+    /// queue are refused, and then `b` is as it was.
+    pub fn slot_publish(&self, b: &BufObj) -> Result<(), SyncError> {
+        let s = self.slot_buf()?;
+        if b.elem() != s.elem() {
+            return Err(SyncError::Slot(SlotError::Elem));
+        }
+        let turn = s.begin_publish().map_err(SyncError::Slot)?;
+        let (block, len) = b.take_block().map_err(SyncError::Buffer)?;
+        // SAFETY: `take_block` gave the block and the length of a buffer of this element type,
+        // which nothing else owns any more.
+        let new = unsafe { Published::from_block(b.elem(), block, len) };
+        turn.send(new);
+        Ok(())
+    }
+
+    /// `s.collect()` (main side): frees the buffers that the audio side gave back; how many.
+    pub fn slot_collect(&self) -> Result<usize, SyncError> {
+        self.slot_buf()?
+            .collect()
+            .map_err(|b| SyncError::Slot(SlotError::Busy(b)))
+    }
+
+    /// `s.latch()` (audio side): takes the newest published buffer; whether there was one.
+    pub fn slot_latch(&self) -> Result<bool, SyncError> {
+        self.slot_buf()?
+            .latch()
+            .map_err(|b| SyncError::Slot(SlotError::Busy(b)))
+    }
+
+    /// `s.swapped()`: whether the last latch installed a buffer.
+    pub fn slot_swapped(&self) -> Result<bool, SyncError> {
+        self.slot_buf()?
+            .swapped()
+            .map_err(|b| SyncError::Slot(SlotError::Busy(b)))
+    }
+
+    /// `s.current()`: the latched buffer as a read-only `Slice`, which is this handle's one
+    /// view object pointed at it (no allocation). Empty before the first latch.
+    pub fn slot_current(&self) -> Result<Rc<BufObj>, SyncError> {
+        let s = self.slot_buf()?;
+        let view = self.view.as_ref().ok_or(SyncError::IllTyped)?;
+        let cur = s
+            .current_shared()
+            .map_err(|b| SyncError::Slot(SlotError::Busy(b)))?;
+        match &cur {
+            Some(p) if !p.is_empty() => {
+                // SAFETY: the view holds an owner of the buffer (`held`, below), so the block
+                // stays valid until the next `current()`; nothing writes a published buffer.
+                unsafe { view.buf.rebind(p.as_ptr(), p.len()) }
+            }
+            // SAFETY: a length of 0 reads no memory; the address is aligned.
+            _ => unsafe {
+                view.buf
+                    .rebind(std::ptr::NonNull::<u64>::dangling().as_ptr().cast(), 0)
+            },
+        }
+        // The previous buffer's owner goes here; it frees the buffer only if the main side
+        // collected it already.
+        *view.held.borrow_mut() = cur;
+        Ok(Rc::clone(&view.buf))
     }
 
     /// A `Ring[T]` over a shared queue.
@@ -454,7 +582,9 @@ impl SyncHandle {
     pub fn param_len(&self) -> Result<usize, SyncError> {
         match &self.owner {
             SyncOwner::Array(a) => Ok(a.len()),
-            SyncOwner::Cell(_) | SyncOwner::Ring(_) => Err(SyncError::IllTyped),
+            SyncOwner::Cell(_) | SyncOwner::Ring(_) | SyncOwner::Slot(_) => {
+                Err(SyncError::IllTyped)
+            }
         }
     }
 
@@ -553,6 +683,15 @@ impl SyncHandle {
     pub fn describe(&self) -> String {
         match self.kind {
             KIND_PARAMS => format!("ParamValues(len {})", self.param_len().unwrap_or(0)),
+            KIND_BUFFER_SLOT => match self.slot_buf() {
+                Ok(s) => format!(
+                    "BufferSlot[{}](pending {}, returned {})",
+                    s.elem().name(),
+                    s.has_pending(),
+                    s.returned()
+                ),
+                Err(_) => "BufferSlot(?)".to_string(),
+            },
             KIND_RING => match self.queue() {
                 Ok(q) => format!("Ring(len {} of {})", q.len(), q.capacity()),
                 Err(_) => "Ring(?)".to_string(),
@@ -641,7 +780,9 @@ const _: () = {
     assert!(std::mem::align_of::<AtomicArray>() >= PAYLOAD_ALIGN);
     assert!(std::mem::size_of::<AtomicCell>() >= PAYLOAD_ALIGN);
     assert!(std::mem::size_of::<AtomicArray>() >= PAYLOAD_ALIGN);
-    assert!((KIND_RING as usize) < PAYLOAD_ALIGN);
+    assert!((KIND_BUFFER_SLOT as usize) < PAYLOAD_ALIGN);
+    assert!(std::mem::align_of::<SlotBuf>() >= PAYLOAD_ALIGN);
+    assert!(std::mem::size_of::<SlotBuf>() >= PAYLOAD_ALIGN);
     assert!(std::mem::align_of::<RingBuf>() >= PAYLOAD_ALIGN);
     assert!(std::mem::size_of::<RingBuf>() >= PAYLOAD_ALIGN);
 };
