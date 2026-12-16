@@ -614,6 +614,10 @@ pub struct TsanHooks {
     pub func_exit: unsafe extern "C" fn(),
     pub read: [TsanAccess; 5],
     pub write: [TsanAccess; 5],
+    /// `__tsan_acquire(addr)`.
+    pub acquire: unsafe extern "C" fn(*const u8),
+    /// `__tsan_release(addr)`.
+    pub release: unsafe extern "C" fn(*const u8),
 }
 
 /// A table that owns its entries: the [`RtTable`] a block points at, with a stable address.
@@ -735,7 +739,7 @@ impl RtTableBuilder {
         self
     }
 
-    /// Sets the twelve TSan slots (`slot::TSAN..slot::TSAN_END`) of a table that an object made in
+    /// Sets the fourteen TSan slots (`slot::TSAN..slot::TSAN_END`) of a table that an object made in
     /// hook mode runs with (`Options::tsan`, design 7.6): the sanitizer's own functions in a
     /// sanitized test host, a recorder in the unit tests. A production table never calls this, so
     /// its range stays null, and a production object never calls through it.
@@ -753,6 +757,8 @@ impl RtTableBuilder {
             self.fns[r as usize] = hooks.read[i] as *const ();
             self.fns[w as usize] = hooks.write[i] as *const ();
         }
+        self.fns[slot::TSAN_ACQUIRE as usize] = hooks.acquire as *const ();
+        self.fns[slot::TSAN_RELEASE as usize] = hooks.release as *const ();
         self
     }
 

@@ -230,6 +230,7 @@ pub use roots::{RootSpec, resolve_roots};
 pub fn sync_handle_kind(program: &Program, ty: &colibri_check::types::Ty) -> Option<u32> {
     match kinds::kind_of(program, ty) {
         Ok(kinds::Kind::Sync(h)) => Some(h.code()),
+        Ok(kinds::Kind::Ring(_)) => Some(colibri_core::sync::KIND_RING),
         _ => None,
     }
 }

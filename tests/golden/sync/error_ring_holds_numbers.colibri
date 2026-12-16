@@ -1,0 +1,3 @@
+fn main() {
+    print(Ring[str](capacity: 4)) // error: a `Ring` cannot hold `str`
+}

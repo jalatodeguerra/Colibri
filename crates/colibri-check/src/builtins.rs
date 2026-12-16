@@ -20,7 +20,7 @@ use crate::optres::{
 };
 use crate::suggest;
 use crate::types::{
-    ATOMIC_TYPE, BUFFER_TYPE, BYTES_BUILDER_TYPE, CHANNEL_TYPE, COGROUP_TYPE, COROUTINE_TYPE,
+    ATOMIC_TYPE, BUFFER_TYPE, RING_TYPE, BYTES_BUILDER_TYPE, CHANNEL_TYPE, COGROUP_TYPE, COROUTINE_TYPE,
     ERROR_TYPE, ITER, IntTy, MUTEX_TYPE, PARAM_VALUES_TYPE, RESULT_TYPE, SHARED_TYPE, SIGNAL_TYPE,
     SLICE_MUT_TYPE, SLICE_TYPE, STR_BUILDER_TYPE, TASK_TYPE, Ty,
 };
@@ -715,6 +715,34 @@ fn param_values_sig(name: &str) -> Option<Sig> {
     })
 }
 
+/// The methods of a `Ring[T]` of scalars (`try_pop_or`) and of a class (`try_pop_into`).
+const RING_METHODS_SCALAR: &[&str] = &["try_push_from", "try_pop_or"];
+const RING_METHODS_CLASS: &[&str] = &["try_push_from", "try_pop_into"];
+
+fn ring_methods(t: &Ty) -> &'static [&'static str] {
+    if matches!(t, Ty::Adt(..)) {
+        RING_METHODS_CLASS
+    } else {
+        RING_METHODS_SCALAR
+    }
+}
+
+/// The signature of a method of `Ring[T]` (real-time design 8.4): `try_push_from(x)` copies a
+/// scalar or the fields of a class instance in, and says whether there was room; a class is
+/// popped in place with `try_pop_into(x)`, a scalar comes back from `try_pop_or(default)`
+/// (a scalar cannot be written through a parameter).
+fn ring_sig(t: &Ty, name: &str) -> Option<Sig> {
+    if !ring_methods(t).contains(&name) {
+        return None;
+    }
+    Some(match name {
+        "try_push_from" => sig(Builtin::RingPushFrom, vec![("x", t.clone())], Ty::Bool),
+        "try_pop_into" => sig(Builtin::RingPopInto, vec![("x", t.clone())], Ty::Bool),
+        "try_pop_or" => sig(Builtin::RingPopOr, vec![("default", t.clone())], t.clone()),
+        _ => return None,
+    })
+}
+
 fn str_builder_sig(name: &str) -> Option<Sig> {
     Some(match name {
         "push" => sig(Builtin::StrBuilderPush, vec![("s", Ty::Str)], Ty::Unit),
@@ -1055,6 +1083,7 @@ pub(crate) fn builtin_method_exists(ty: &Ty, name: &str) -> bool {
         }
         Ty::Adt(ATOMIC_TYPE, a) if a.len() == 1 => atomic_sig(&a[0], name).is_some(),
         Ty::Adt(PARAM_VALUES_TYPE, _) => param_values_sig(name).is_some(),
+        Ty::Adt(RING_TYPE, a) if a.len() == 1 => ring_sig(&a[0], name).is_some(),
         _ => false,
     }
 }
@@ -1142,6 +1171,10 @@ pub(crate) fn builtin_methods(ty: &Ty) -> Vec<crate::members::MethodSig> {
         Ty::Adt(PARAM_VALUES_TYPE, _) => PARAM_VALUES_METHODS
             .iter()
             .map(|n| (*n, param_values_sig(n)))
+            .collect(),
+        Ty::Adt(RING_TYPE, a) if a.len() == 1 => ring_methods(&a[0])
+            .iter()
+            .map(|n| (*n, ring_sig(&a[0], n)))
             .collect(),
         _ => Vec::new(),
     };
@@ -1288,6 +1321,9 @@ impl FnCtx<'_, '_> {
                 (atomic_sig(&a[0], &name.name), atomic_methods(&a[0]))
             }
             Ty::Adt(PARAM_VALUES_TYPE, _) => (param_values_sig(&name.name), PARAM_VALUES_METHODS),
+            Ty::Adt(RING_TYPE, a) if a.len() == 1 => {
+                (ring_sig(&a[0], &name.name), ring_methods(&a[0]))
+            }
             _ => return Err(recv),
         };
         // The hidden helpers of the prelude are no methods of a program's lists.

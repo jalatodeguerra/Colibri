@@ -1,0 +1,16 @@
+class M { a: int }
+const FROZEN = M { a: 1 }
+
+fn main() {
+    let r = Ring[M](capacity: 2)
+    r.try_push_from(M { a: 5 })
+    let mine = M { a: 0 }
+    print(r.try_pop_into(mine))
+    print(mine.a)
+    r.try_push_from(M { a: 6 })
+    print(r.try_pop_into(FROZEN))
+}
+
+// expect: true
+// expect: 5
+// panic: cannot modify a frozen value (it is a `const`, or it came from `Shared`)

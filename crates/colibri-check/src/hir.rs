@@ -1345,6 +1345,18 @@ pub enum Builtin {
     ParamsSet,
     /// `p.len()`.
     ParamsLen,
+    // ---- Ring[T] (real-time design 8.4) ----
+    /// `Ring[T](capacity: n)`: a new queue. The arguments are the capacity, the shape word
+    /// (`colibri_core::sync::RingShape::encode`) and the field kinds, two bits each.
+    RingNew,
+    /// `r.try_push_from(x)`: copies a scalar or the fields of a class instance in; `false` when
+    /// the ring is full.
+    RingPushFrom,
+    /// `r.try_pop_into(x)` of a ring of a class: writes the oldest element into `x`; `false`
+    /// when the ring is empty.
+    RingPopInto,
+    /// `r.try_pop_or(default)` of a ring of scalars: the oldest element, or `default`.
+    RingPopOr,
     // ---- ranges and iterators ----
     RangeContains,
     RangeLen,

@@ -19,5 +19,9 @@ smallvec = "1.15"
 unicode-width = { version = "0.2", default-features = false }
 unicode-segmentation = "1.13"
 
+# The model checker of the `Ring` and `BufferSlot` protocols: only built with `--cfg loom`.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [lints]
 workspace = true

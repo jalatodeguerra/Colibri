@@ -50,10 +50,10 @@
 //! these prefixes ([`EXTENSION_PREFIXES`]) and names of lower-case words joined by dots, so an
 //! extension can neither shadow nor imitate a core entry:
 //!
-//! * `sync.ring.*` and `sync.buffer_slot.*` (row 10): the `Ring` header and the `BufferSlot`
-//!   audio cells, each a `repr(C)` struct of core with its own `offset_of!` constants. (The
-//!   `sync.handle.*`, `sync.atomic_cell.*`, `sync.atomic_array.*` and `sync.kind.*` entries of
-//!   row 7c, the `Value::Sync` handle and its two payloads, are core entries: see
+//! * `sync.buffer_slot.*` (row 10, not yet built): the `BufferSlot` audio cells, a `repr(C)`
+//!   struct of core with its own `offset_of!` constants. (The `sync.handle.*`,
+//!   `sync.atomic_cell.*`, `sync.atomic_array.*`, `sync.ring.*` and `sync.kind.*` entries, the
+//!   `Value::Sync` handle and its payloads of rows 7c and 10, are core entries: see
 //!   [`crate::sync`].)
 //! * `io.*` (row 7b): the `IoBlock`, its `abi` number and its `size`.
 //!
@@ -77,12 +77,12 @@
 
 use std::fmt;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::buf::{BufObj, ElemKind};
 use crate::heap::ListObj;
 use crate::probe::{self, Scratch, ptr_at, read_at, tag_of};
-use crate::sync::{self, AtomicArray, AtomicCell, SyncHandle};
+use crate::sync::{self, AtomicArray, AtomicCell, RingBuf, RingShape, SyncHandle};
 use crate::value::{DynVal, Value, layout as contract};
 
 /// The version of the list's meaning and encoding (the value of `format.version`).
@@ -362,6 +362,16 @@ impl Layout {
         e("sync.kind.int", u64::from(sync::KIND_INT));
         e("sync.kind.float", u64::from(sync::KIND_FLOAT));
         e("sync.kind.params", u64::from(sync::KIND_PARAMS));
+        // The `Ring` payload (row 10, design 8.4): the capacity and its mask, the fields of a
+        // slot, the slot block and the two indices (on lines of their own).
+        e("sync.ring.cap", RingBuf::CAP as u64);
+        e("sync.ring.mask", RingBuf::MASK as u64);
+        e("sync.ring.nfields", RingBuf::NFIELDS as u64);
+        e("sync.ring.slots", RingBuf::SLOTS as u64);
+        e("sync.ring.tail", RingBuf::TAIL as u64);
+        e("sync.ring.head", RingBuf::HEAD as u64);
+        e("sync.ring.size", RingBuf::SIZE as u64);
+        e("sync.kind.ring", u64::from(sync::KIND_RING));
         Ok(l)
     }
 
@@ -864,7 +874,44 @@ fn check_sync(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
             read_at::<u64>(cells.cast::<u8>(), 16),
         )
     };
-    let checks: [(&'static str, u64, u64); 5] = [
+    // The ring: one element of two words pushed, the payload read back at the layout's offsets.
+    let ring = RingBuf::new(8, RingShape::class(&[sync::KIND_INT, sync::KIND_FLOAT]).ok_or_else(unsupported)?)
+        .map_err(|_| unsupported())?;
+    let rh = SyncHandle::ring(Arc::clone(&ring));
+    let vr = Value::Sync(Rc::clone(&rh));
+    if ring.try_push(&[7, 2.5f64.to_bits()]) != Ok(true) {
+        return Err(unsupported());
+    }
+    // SAFETY: as for the cell and the array above, for a live `RingBuf` that the handle keeps
+    // alive: `cap`, `mask`, `nfields`, `slots`, `tail` and `head` are initialised words at the
+    // offsets that `offset_of!` gives, and `slots` names `cap * nfields` initialised words.
+    let (rkind, rcap, rmask, rn, rtail, rhead, rslot0, rslot1) = unsafe {
+        let o = ptr_at(&vr, contract::WORD).wrapping_offset(heap.rc_data as isize);
+        if !std::ptr::eq(o, Rc::as_ptr(&rh).cast::<u8>()) {
+            return Err(unsupported());
+        }
+        let rp = read_at::<*const u8>(o, SyncHandle::PAYLOAD as i32);
+        let slots = read_at::<*const u64>(rp, RingBuf::SLOTS as i32);
+        (
+            read_at::<u32>(o, SyncHandle::KIND as i32),
+            read_at::<u64>(rp, RingBuf::CAP as i32),
+            read_at::<u64>(rp, RingBuf::MASK as i32),
+            read_at::<u64>(rp, RingBuf::NFIELDS as i32),
+            read_at::<u64>(rp, RingBuf::TAIL as i32),
+            read_at::<u64>(rp, RingBuf::HEAD as i32),
+            read_at::<u64>(slots.cast::<u8>(), 0),
+            read_at::<u64>(slots.cast::<u8>(), 8),
+        )
+    };
+    let checks: [(&'static str, u64, u64); 13] = [
+        ("sync.handle.kind (ring)", u64::from(rkind), u64::from(sync::KIND_RING)),
+        ("sync.ring.cap", rcap, 8),
+        ("sync.ring.mask", rmask, 7),
+        ("sync.ring.nfields", rn, 2),
+        ("sync.ring.tail (after a push)", rtail, 1),
+        ("sync.ring.head", rhead, 0),
+        ("sync.ring.slots (word 0 of slot 0)", rslot0, 7),
+        ("sync.ring.slots (word 1 of slot 0)", rslot1, 2.5f64.to_bits()),
         (
             "sync.handle.kind (cell)",
             u64::from(ckind),
@@ -1109,8 +1156,8 @@ mod tests {
     /// and say why in its message. It does not depend on the platform or the compiler version: a
     /// change of this number between two machines is a layout that differs. (The value below was
     /// also computed from the failure message's list by an FNV-1a written apart from this code.)
-    const GOLDEN: u64 = 0x6a80_c21f_2bcc_cbb1;
-    const GOLDEN_ENTRIES: usize = 69;
+    const GOLDEN: u64 = 0xc7d9_559b_aa25_a567;
+    const GOLDEN_ENTRIES: usize = 77;
 
     #[test]
     fn the_hash_of_the_running_layout_is_the_pinned_one() {
@@ -1253,14 +1300,15 @@ mod tests {
         let mut names: Vec<&str> = l.entries().iter().map(|e| e.name.as_str()).collect();
         assert!(names.iter().all(|n| well_formed(n)), "{names:?}");
         assert_eq!(names[0], "format.version");
-        // None of them is an extension's (`io.*`), and the only `sync.*` entries are row 7c's
-        // handle and payloads: the ring and the buffer slot of row 10 are pushed.
+        // None of them is an extension's (`io.*`), and the only `sync.*` entries are the handle
+        // and the payloads of rows 7c and 10: the buffer slot's (row 10) are pushed.
         assert!(names.iter().all(|n| !n.starts_with("io.")));
         assert!(names.iter().filter(|n| n.starts_with("sync.")).all(|n| {
             [
                 "sync.handle.",
                 "sync.atomic_cell.",
                 "sync.atomic_array.",
+                "sync.ring.",
                 "sync.kind.",
             ]
             .iter()
@@ -1325,7 +1373,7 @@ mod tests {
     fn push_takes_only_extension_names() {
         let mut l = running().clone();
         assert_eq!(l.push("io.abi", 1), Ok(()));
-        assert_eq!(l.push("sync.ring.head", 16), Ok(()));
+        assert_eq!(l.push("sync.buffer_slot.cur_ptr", 16), Ok(()));
         // A core entry of the `sync.` family cannot be pushed again, whatever its number.
         assert_eq!(
             l.push("sync.atomic_cell.bits", 0),

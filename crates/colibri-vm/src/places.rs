@@ -469,6 +469,14 @@ impl Machine {
                 _ => Err(SyncError::IllTyped),
             },
             SyncKind::ParamLen => handle.param_len().map(|n| Some(Value::Int(n as i64))),
+            SyncKind::RingPush => handle.ring_push(&regs[a]).map(|ok| Some(Value::Bool(ok))),
+            SyncKind::RingPopInto => match &regs[a] {
+                Value::Obj(o) => handle.ring_pop_into(o).map(|ok| Some(Value::Bool(ok))),
+                _ => Err(SyncError::IllTyped),
+            },
+            SyncKind::RingPopOr => handle
+                .ring_pop()
+                .map(|v| Some(v.unwrap_or_else(|| regs[a].clone()))),
         };
         match done {
             Ok(Some(v)) => {

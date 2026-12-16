@@ -289,6 +289,23 @@ impl<'a> Checker<'a> {
             );
             return Ty::Error;
         }
+        if id == crate::types::RING_TYPE
+            && let Some((elem, at)) = tys.first().zip(args.first())
+            && crate::types::atomic_kind_code(elem).is_none()
+            && !matches!(elem, Ty::Adt(..) | Ty::Error | Ty::Infer(_))
+        {
+            let shown = self.show_ty(elem);
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "a `Ring` cannot hold `{shown}`: it holds a `bool`, an `int`, a `float` or an instance of a class of those"
+                    ),
+                    at.span,
+                )
+                .with_hint("a queue of anything else allocates per element; use a `Channel`"),
+            );
+            return Ty::Error;
+        }
         if crate::types::is_slice_type(id) {
             self.slices_named = true;
         }

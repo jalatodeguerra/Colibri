@@ -40,7 +40,7 @@ use super::ConstSite;
 use super::contract::Contract;
 use super::fold::Folded;
 use super::host::{self, Conv, IntrinsicCall, Lowering, MathHost};
-use super::kinds::{Eff, FnInfo, Handle, Kind, Refusal, Reg, Slot};
+use super::kinds::{Eff, FnInfo, Handle, Kind, Refusal, Reg, RingElem, Slot, ring_fields};
 use crate::bytecode::{BufKind, Op, SyncKind};
 
 /// The Cranelift types of the machine values of a value of `k`: none for `()`, three for a
@@ -48,7 +48,7 @@ use crate::bytecode::{BufKind, Op, SyncKind};
 pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
     match k {
         Kind::Unit | Kind::Lit(_) => vec![],
-        Kind::Int | Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) => vec![I64],
+        Kind::Int | Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) => vec![I64],
         Kind::Float => vec![F64],
         Kind::F32 => vec![F32],
         Kind::Bool => vec![I8],
@@ -212,6 +212,14 @@ pub enum Mutation {
     WrongAux,
     /// The line of every fault record is the next one.
     WrongLine,
+    /// A `Ring` push or pop does not release its index to the other side in hook mode: the
+    /// `__tsan_release` annotation is left out (the instruction is the same), so TSan sees the
+    /// slot data handed over with no edge. The positive control of the ring's TSan test.
+    RingNoRelease,
+    /// A `Ring` push writes the slot but never publishes the index (the queue stays empty).
+    RingNoPublish,
+    /// A `Ring` push ignores a full ring and overwrites the oldest slot.
+    RingIgnoreFull,
 }
 
 impl<'a, 'b> Em<'a, 'b> {
@@ -978,7 +986,7 @@ impl<'a, 'b> Em<'a, 'b> {
             Kind::Float => self.ld(F64, flags(), base, off + ct.value_word),
             Kind::Int => self.ld(I64, flags(), base, off + ct.value_word),
             Kind::Bool => self.ld(I8, flags(), base, off + ct.value_byte),
-            Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) => {
+            Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) => {
                 let w = self.ld(I64, flags(), base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
             }
@@ -1219,6 +1227,9 @@ impl<'a, 'b> Em<'a, 'b> {
                 let bits = self.b.ins().bitcast(I64, MemFlagsData::new(), v);
                 self.b.ins().atomic_store(flags(), bits, addr);
             }
+            SyncKind::RingPush | SyncKind::RingPopInto | SyncKind::RingPopOr => {
+                unreachable!("a ring operation is lowered by `ring_op`")
+            }
             SyncKind::ParamLen => {
                 let len = self.ld(
                     I64,
@@ -1229,6 +1240,189 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.set(x, &Kind::Int, len);
             }
         }
+        Ok(())
+    }
+
+    // ---- Ring[T] ----
+
+    /// In hook mode: `__tsan_acquire(addr)` after an atomic load of a ring index, or
+    /// `__tsan_release(addr)` before an atomic store of one. The atomic instructions are
+    /// invisible to TSan (see [`Em::hook`]), and the ring publishes plain slot data through
+    /// them, so the edge is told to the sanitizer by hand; the Vm side's real atomics on the same
+    /// addresses pair with it.
+    fn tsan_edge(&mut self, acquire: bool, addr: Value) {
+        if !self.tsan {
+            return;
+        }
+        #[cfg(test)]
+        if !acquire && self.mutation == Mutation::RingNoRelease {
+            return;
+        }
+        let slot = if acquire {
+            self.ct.slots.tsan_acquire
+        } else {
+            self.ct.slots.tsan_release
+        };
+        self.call_table(slot, &[I64], None, &[addr]);
+    }
+
+    /// The address of the slot for index `i` (the first word of it).
+    fn ring_slot(&mut self, payload: Value, i: Value, nfields: usize) -> Value {
+        let ro = flags().with_readonly(true);
+        let mask = self.ld(I64, ro, payload, self.ct.ring_mask);
+        let slots = self.ld(I64, ro, payload, self.ct.ring_slots);
+        let at = self.b.ins().band(i, mask);
+        let off = self.b.ins().imul_imm_s(at, 8 * nfields as i64);
+        self.b.ins().iadd(slots, off)
+    }
+
+    /// `Op::Sync` of a `Ring`: the SPSC protocol of `colibri_core::sync::RingBuf::push_raw` and
+    /// `pop_raw`, inline. The indices are atomic accesses (sequentially consistent in Cranelift,
+    /// which implies the release/acquire the protocol needs), the slot words plain loads and
+    /// stores (hooked in hook mode, like every heap access).
+    ///
+    /// ```text
+    /// push: t = tail; h = head (acquire); t - h >= cap -> false;
+    ///       slot[t & mask] = fields; tail = t + 1 (release); true
+    /// pop:  h = head; t = tail (acquire); h == t -> false (try_pop_or: the default);
+    ///       fields = slot[h & mask]; head = h + 1 (release); true
+    /// ```
+    /// A class element is written word by word (`bool` as 0 or 1, `float` as its bits) into the
+    /// slot and back; `try_pop_into` checks the frozen byte of the target first, as every write of
+    /// a field does, and before it takes anything.
+    fn ring_op(
+        &mut self,
+        pc: usize,
+        st: &[Slot],
+        sk: SyncKind,
+        regs: [Reg; 3],
+    ) -> Result<(), String> {
+        let [x, h, a] = regs;
+        let Kind::Ring(elem) = *kind(st, h) else {
+            unreachable!("the analysis made r{h} a ring")
+        };
+        let ct = self.ct;
+        let (class, fields): (Option<TypeId>, Vec<Kind>) = match elem {
+            RingElem::Obj(t) => (Some(t), ring_fields(self.an.prog, t)?),
+            e => (None, vec![e.value()]),
+        };
+        let hv = self.get(st, h);
+        let payload = self.sync_payload(hv);
+        let tail_at = self.b.ins().iadd_imm_s(payload, i64::from(ct.ring_tail));
+        let head_at = self.b.ins().iadd_imm_s(payload, i64::from(ct.ring_head));
+        let push = sk == SyncKind::RingPush;
+        // The result: a `bool`, or the element of `try_pop_or`.
+        let result_kind = if sk == SyncKind::RingPopOr {
+            elem.value()
+        } else {
+            Kind::Bool
+        };
+        let rty = cl_type(&result_kind).expect("a ring result has a machine value");
+        let done = self.b.create_block();
+        self.b.append_block_param(done, rty);
+        if sk == SyncKind::RingPopInto {
+            let o = self.get(st, a);
+            let fz = self.ld(I8, flags(), o, ct.class_frozen);
+            self.fault_if(fz, FAULT_FROZEN_WRITE, pc, &[]);
+        }
+        // `mine` is the index this side owns, `other` the one it reads from the other side.
+        let (mine_at, other_at) = if push {
+            (tail_at, head_at)
+        } else {
+            (head_at, tail_at)
+        };
+        let mine = self.b.ins().atomic_load(I64, flags(), mine_at);
+        let other = self.b.ins().atomic_load(I64, flags(), other_at);
+        self.tsan_edge(true, other_at);
+        let blocked = if push {
+            let used = self.b.ins().isub(mine, other);
+            let cap = self.ld(I64, flags().with_readonly(true), payload, ct.ring_cap);
+            let full = self
+                .b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, used, cap);
+            #[cfg(test)]
+            let full = if self.mutation == Mutation::RingIgnoreFull {
+                self.b.ins().iconst(I8, 0)
+            } else {
+                full
+            };
+            full
+        } else {
+            self.b.ins().icmp(IntCC::Equal, mine, other)
+        };
+        let go = self.b.create_block();
+        let stop = self.b.create_block();
+        self.b.ins().brif(blocked, stop, &[], go, &[]);
+        // Full or empty: `false`, or the default of `try_pop_or`.
+        self.b.switch_to_block(stop);
+        let none = if sk == SyncKind::RingPopOr {
+            self.get(st, a)
+        } else {
+            self.b.ins().iconst(I8, 0)
+        };
+        self.b.ins().jump(done, &[none.into()]);
+        self.b.switch_to_block(go);
+        let slot = self.ring_slot(payload, mine, fields.len());
+        let mut popped = None;
+        for (i, k) in fields.iter().enumerate() {
+            let at = 8 * i as i32;
+            if push {
+                let word = match (class, k) {
+                    (Some(t), _) => {
+                        let o = self.get(st, a);
+                        let (base, off) = self.field_addr(o, t, i);
+                        match k {
+                            Kind::Int => self.ld(I64, flags(), base, off + ct.value_word),
+                            Kind::Float => self.ld(F64, flags(), base, off + ct.value_word),
+                            _ => {
+                                let b = self.ld(I8, flags(), base, off + ct.value_byte);
+                                self.b.ins().uextend(I64, b)
+                            }
+                        }
+                    }
+                    (None, Kind::Bool) => {
+                        let v = self.get(st, a);
+                        self.b.ins().uextend(I64, v)
+                    }
+                    (None, _) => self.get(st, a),
+                };
+                self.st(flags(), word, slot, at);
+            } else {
+                let word = match k {
+                    Kind::Float => self.ld(F64, flags(), slot, at),
+                    Kind::Int => self.ld(I64, flags(), slot, at),
+                    _ => {
+                        let w = self.ld(I64, flags(), slot, at);
+                        self.b.ins().icmp_imm_u(IntCC::NotEqual, w, 0)
+                    }
+                };
+                if let Some(t) = class {
+                    let o = self.get(st, a);
+                    let (base, off) = self.field_addr(o, t, i);
+                    self.store_payload(k, base, off, word);
+                } else {
+                    popped = Some(word);
+                }
+            }
+        }
+        self.tsan_edge(false, mine_at);
+        let next = self.b.ins().iadd_imm_s(mine, 1);
+        #[cfg(test)]
+        let publish = !(push && self.mutation == Mutation::RingNoPublish);
+        #[cfg(not(test))]
+        let publish = true;
+        if publish {
+            self.b.ins().atomic_store(flags(), next, mine_at);
+        }
+        let ok = match popped {
+            Some(v) => v,
+            None => self.b.ins().iconst(I8, 1),
+        };
+        self.b.ins().jump(done, &[ok.into()]);
+        self.b.switch_to_block(done);
+        let r = self.b.block_params(done)[0];
+        self.set(x, &result_kind, r);
         Ok(())
     }
 
@@ -2003,6 +2197,12 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.set(d, &Kind::Float, v);
             }
             Op::Buf { kind: bk, x, b, i } => self.buf_op(pc, st, bk, [x, b, i])?,
+            Op::Sync {
+                kind: sk @ (SyncKind::RingPush | SyncKind::RingPopInto | SyncKind::RingPopOr),
+                x,
+                h,
+                a,
+            } => self.ring_op(pc, st, sk, [x, h, a])?,
             Op::Sync { kind: sk, x, h, a } => self.sync_op(pc, st, sk, [x, h, a])?,
             Op::Builtin { base, site, .. } => {
                 let (which, _) = host::builtin_site(&self.an.chunk, site)?;

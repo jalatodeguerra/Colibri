@@ -202,7 +202,12 @@ impl Chunk {
                 SyncKind::Store => format!("Store r{h} r{a}"),
                 SyncKind::ParamSet => format!("ParamSet r{h} r{a} r{}", a + 1),
                 SyncKind::CompareExchange => format!("CompareExchange r{x} r{h} r{a} r{}", a + 1),
-                SyncKind::Swap | SyncKind::FetchAdd | SyncKind::ParamGet => {
+                SyncKind::Swap
+                | SyncKind::FetchAdd
+                | SyncKind::ParamGet
+                | SyncKind::RingPush
+                | SyncKind::RingPopInto
+                | SyncKind::RingPopOr => {
                     format!("{kind:?} r{x} r{h} r{a}")
                 }
             },

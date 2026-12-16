@@ -1001,7 +1001,8 @@ pub enum Op {
         b: Reg,
         i: Reg,
     },
-    /// A method of an `Atomic[T]` or a `ParamValues` (real-time design 8.4); `kind` says which.
+    /// A method of an `Atomic[T]`, a `ParamValues` or a `Ring` (real-time design 8.4); `kind` says
+    /// which (`RingPush`, `RingPopInto` and `RingPopOr` are `x = h.m(a)`).
     /// `h` is the handle (a `Value::Sync`), `x` the result, `a` the argument, and a second
     /// argument is in `a + 1` (`CompareExchange`, `ParamSet`): `x = h.load()`; `h.store(a)`;
     /// `x = h.swap(a)`; `x = h.fetch_add(a)`; `x = h.compare_exchange(a, a + 1)`; `x = h.get(a)`;
@@ -1073,6 +1074,14 @@ pub enum SyncKind {
     ParamSet,
     /// `x = h.len()` of a `ParamValues`.
     ParamLen,
+    /// `x = h.try_push_from(a)` of a `Ring`: copies the scalar, or the fields of the object, in;
+    /// `false` when the ring is full.
+    RingPush,
+    /// `x = h.try_pop_into(a)` of a `Ring` of a class: writes the oldest element into the
+    /// object `a`; `false` when the ring is empty. A frozen object panics.
+    RingPopInto,
+    /// `x = h.try_pop_or(a)` of a `Ring` of scalars: the oldest element, or `a`.
+    RingPopOr,
 }
 
 /// What a [`Op::Pause`] waits for.

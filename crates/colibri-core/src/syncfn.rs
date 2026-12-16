@@ -10,7 +10,7 @@ use crate::builtin::bytes_steps;
 use crate::ctl::{Ctl, Eval};
 use crate::engine::Engine;
 use crate::prelude::*;
-use crate::sync::{AtomicArray, SyncError, SyncHandle};
+use crate::sync::{AtomicArray, RingBuf, RingError, RingShape, SyncError, SyncHandle};
 use crate::value::Value;
 
 /// The most parameters a `ParamValues(n)` made by a script has.
@@ -22,7 +22,14 @@ fn message(e: SyncError) -> String {
             "parameter {} out of bounds for ParamValues of length {}",
             b.index, b.len
         ),
-        SyncError::IllTyped => "an ill-typed operation on an `Atomic` or `ParamValues`".to_string(),
+        SyncError::IllTyped => {
+            "an ill-typed operation on an `Atomic`, a `ParamValues` or a `Ring`".to_string()
+        }
+        SyncError::RingBusy(producer) => format!(
+            "the {} end of this `Ring` is in use by another thread at this moment (a `Ring` has one producer and one consumer)",
+            if producer { "producer" } else { "consumer" }
+        ),
+        SyncError::Frozen => crate::heap::FROZEN_MESSAGE.to_string(),
     }
 }
 
@@ -33,7 +40,9 @@ pub trait SyncOps: Engine {
         let text = message(e);
         match e {
             SyncError::IllTyped => self.internal(fiber, span, &text),
-            SyncError::Bounds(_) => self.panic(fiber, span, text),
+            SyncError::Bounds(_) | SyncError::RingBusy(_) | SyncError::Frozen => {
+                self.panic(fiber, span, text)
+            }
         }
     }
 
@@ -82,6 +91,27 @@ pub trait SyncOps: Engine {
                 self.mem_reserve(fiber, span, bytes)?;
                 return Ok(Value::Sync(SyncHandle::params(AtomicArray::new(len))));
             }
+            Builtin::RingNew => {
+                let (Some(Value::Int(cap)), Some(Value::Int(count)), Some(Value::Int(codes))) =
+                    (args.first(), args.get(1), args.get(2))
+                else {
+                    return Err(self.internal(fiber, span, "ill-typed `Ring` constructor"));
+                };
+                let Some(shape) = RingShape::decode(*count, *codes) else {
+                    return Err(self.internal(fiber, span, "ill-typed `Ring` constructor"));
+                };
+                let made = usize::try_from(*cap)
+                    .map_err(|_| RingError::NotPowerOfTwo(0))
+                    .and_then(|c| RingBuf::new(c, shape.clone()));
+                let ring = match made {
+                    Ok(r) => r,
+                    Err(e) => return Err(self.panic(fiber, span, e.to_string())),
+                };
+                let bytes = ring.capacity() * shape.words() * 8;
+                self.charge_bulk(fiber, span, bytes_steps(bytes), op, bytes)?;
+                self.mem_reserve(fiber, span, bytes)?;
+                return Ok(Value::Sync(SyncHandle::ring(ring)));
+            }
             _ => {}
         }
         let Some(Value::Sync(h)) = args.first() else {
@@ -98,6 +128,11 @@ pub trait SyncOps: Engine {
             (Builtin::ParamsGet, Some(Value::Int(i)), _) => h.param_get(*i).map(Value::Float),
             (Builtin::ParamsSet, Some(Value::Int(i)), Some(Value::Float(v))) => {
                 h.param_set(*i, *v).map(|()| Value::Unit)
+            }
+            (Builtin::RingPushFrom, Some(v), _) => h.ring_push(v).map(Value::Bool),
+            (Builtin::RingPopInto, Some(Value::Obj(o)), _) => h.ring_pop_into(o).map(Value::Bool),
+            (Builtin::RingPopOr, Some(default), _) => {
+                h.ring_pop().map(|v| v.unwrap_or_else(|| default.clone()))
             }
             (Builtin::ParamsLen, _, _) => h.param_len().map(|n| Value::Int(n as i64)),
             _ => Err(SyncError::IllTyped),
