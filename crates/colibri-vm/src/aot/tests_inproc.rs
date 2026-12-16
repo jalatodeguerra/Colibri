@@ -285,3 +285,38 @@ fn loud(x: int) -> int {
     .expect_err("refused");
     assert_eq!(msg, super::inproc::describe(&err));
 }
+
+const PANICS: &str = "
+fn pick(a: int) -> int {
+    if a > 0 {
+        panic(\"first\")
+    }
+    if a < 0 {
+        panic(\"second\")
+    }
+    return 0
+}
+";
+
+#[test]
+fn a_panic_is_compared_by_the_message_its_aux_names() {
+    agrees(PANICS, "pick", &[Value::Int(1)]);
+    agrees(PANICS, "pick", &[Value::Int(-1)]);
+    // `aux` one too far names the other literal: the same code, function and line, another
+    // message.
+    let msg = differs(
+        PANICS,
+        "pick",
+        &[Value::Int(1)],
+        &mutated(Mutation::WrongAux),
+    );
+    assert!(msg.contains("the message `second`"), "{msg}");
+    // And past the end of the table it names none.
+    let msg = differs(
+        PANICS,
+        "pick",
+        &[Value::Int(-1)],
+        &mutated(Mutation::WrongAux),
+    );
+    assert!(msg.contains("names no message"), "{msg}");
+}

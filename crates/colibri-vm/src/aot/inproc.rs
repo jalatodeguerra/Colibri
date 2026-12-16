@@ -235,7 +235,7 @@ impl Native {
         let fault: Fault = io.fault;
         match (interp, fault.code) {
             (Interp::Returned(v), FAULT_NONE) => {
-                self.same_result(v, ret[0])?;
+                self.same_result(v, ret[0], !case.buffers.is_empty())?;
                 for (i, (theirs, mine)) in case.buffers.iter().enumerate() {
                     same_buffer(theirs, mine).map_err(|at| {
                         format!(
@@ -292,49 +292,59 @@ impl Native {
                         fault.line
                     ));
                 }
-                match fault_code(message) {
-                    Some(c) if c != code => Err(format!(
-                        "the interpreter panicked ({message}) and the compiled `{}` faulted with {}, not {}, in `{function}` at line {line}",
-                        self.name,
-                        fault_name(code),
-                        fault_name(c)
-                    )),
-                    Some(_) => {
-                        let want =
-                            super::fault_aux::expected_aux(code, message, &self.compiled.literals);
-                        match want {
-                            Ok(aux) if aux != fault.aux => Err(format!(
-                                "the interpreter panicked ({message}) and the compiled `{}` faulted with {} but another `aux`: {:#x}, not {aux:#x}",
-                                self.name,
-                                fault_name(code),
-                                fault.aux
-                            )),
-                            _ => Ok(()),
-                        }
-                    }
-                    // A message no code stands for (a `panic("text")` of the program): the
-                    // compiled fault is a PANIC or an ASSERT whose literal is that text.
-                    None => match super::fault_aux::expected_aux(
-                        colibri_rt_abi::FAULT_PANIC,
-                        message,
-                        &self.compiled.literals,
-                    ) {
-                        Ok(_)
-                            if matches!(
-                                code,
-                                colibri_rt_abi::FAULT_PANIC | colibri_rt_abi::FAULT_ASSERT
-                            ) =>
-                        {
-                            Ok(())
-                        }
-                        _ => Err(format!(
-                            "the interpreter panicked ({message}) and the compiled `{}` faulted with {}",
-                            self.name,
-                            fault_name(code)
-                        )),
-                    },
-                }
+                self.same_fault(code, fault.aux, message)
             }
+        }
+    }
+
+    /// Whether the compiled fault `code` with `aux` is the interpreter's panic `message` (raised
+    /// in the same function on the same line): the same kind of fault, and the same `aux` as the
+    /// one the message stands for, exactly as the differential runner compares them. A `panic`
+    /// or an `assert` names its message by its index in the table of literals, so the text it
+    /// names must be the interpreter's message, whatever that says.
+    fn same_fault(&self, code: u32, aux: i64, message: &str) -> Result<(), String> {
+        use colibri_rt_abi::{FAULT_ASSERT, FAULT_PANIC};
+        let literals = &self.compiled.literals;
+        if matches!(code, FAULT_PANIC | FAULT_ASSERT) {
+            return match usize::try_from(aux).ok().and_then(|i| literals.get(i)) {
+                Some(text) if text == message => Ok(()),
+                Some(text) => Err(format!(
+                    "the interpreter panicked ({message}) and the compiled `{}` faulted with {} and the message `{text}`",
+                    self.name,
+                    fault_name(code)
+                )),
+                None => Err(format!(
+                    "the interpreter panicked ({message}) and the compiled `{}` faulted with {} and an `aux` of {aux:#x}, which names no message",
+                    self.name,
+                    fault_name(code)
+                )),
+            };
+        }
+        match fault_code(message) {
+            Some(c) if c == code => match super::fault_aux::expected_aux(code, message, literals) {
+                Ok(want) if want == aux => Ok(()),
+                Ok(want) => Err(format!(
+                    "the interpreter panicked ({message}) and the compiled `{}` faulted with {} but another `aux`: {aux:#x}, not {want:#x}",
+                    self.name,
+                    fault_name(code)
+                )),
+                Err(why) => Err(format!(
+                    "the interpreter panicked ({message}) and the compiled `{}` faulted with {}, whose `aux` ({aux:#x}) cannot be checked against that message: {why}",
+                    self.name,
+                    fault_name(code)
+                )),
+            },
+            Some(c) => Err(format!(
+                "the interpreter panicked ({message}) and the compiled `{}` faulted with {}, not {}",
+                self.name,
+                fault_name(code),
+                fault_name(c)
+            )),
+            None => Err(format!(
+                "the interpreter panicked ({message}) and the compiled `{}` faulted with {}",
+                self.name,
+                fault_name(code)
+            )),
         }
     }
 
@@ -342,12 +352,19 @@ impl Native {
         self.fn_names.get(id as usize).map_or("?", String::as_str)
     }
 
-    fn same_result(&self, interp: &Value, raw: u64) -> Result<(), String> {
+    /// The result, bit for bit. With `loose` (a call given buffers, which may have run a bulk
+    /// kernel: see [`same_buffer`]) a NaN equals any NaN, as the differential runner compares the
+    /// programs that run one.
+    fn same_result(&self, interp: &Value, raw: u64, loose: bool) -> Result<(), String> {
         let (same, got) = match (&self.ret, interp) {
             (Ty::Unit, Value::Unit) => (true, "()".to_string()),
             (Ty::Int(IntTy::I64), Value::Int(i)) => (*i as u64 == raw, (raw as i64).to_string()),
             (Ty::Float, Value::Float(f)) => {
-                (f.to_bits() == raw, format!("{:?}", f64::from_bits(raw)))
+                let theirs = f64::from_bits(raw);
+                (
+                    f.to_bits() == raw || (loose && f.is_nan() && theirs.is_nan()),
+                    format!("{theirs:?} [{raw:#018x}]"),
+                )
             }
             (Ty::Bool, Value::Bool(b)) => {
                 (u64::from(*b) == raw & 0xff, (raw & 0xff != 0).to_string())
@@ -365,7 +382,10 @@ impl Native {
         } else {
             Err(format!(
                 "the result differs: the interpreter returned {}, the compiled `{}` returned {got}",
-                show_value(interp),
+                match interp {
+                    Value::Float(f) => format!("{f:?} [{:#018x}]", f.to_bits()),
+                    other => show_value(other),
+                },
                 self.name
             ))
         }
