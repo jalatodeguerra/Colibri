@@ -199,6 +199,16 @@ impl Cost {
         }
     }
 
+    /// The larger of each of the three: what a call that may run either of two functions costs
+    /// at most.
+    fn max(self, o: Cost) -> Cost {
+        Cost {
+            c: self.c.max(o.c),
+            f: self.f.max(o.f),
+            e: self.e.max(o.e),
+        }
+    }
+
     /// The iterations of a call with the policy's largest counts: what the loops are compared by.
     fn at_max(self, p: &BudgetPolicy) -> u64 {
         self.c
@@ -556,6 +566,28 @@ impl Ctx<'_, '_> {
                 total = total.add(*cost);
                 consider(*cost, note);
             }
+            // A call through an interface runs one implementation: at most the costliest
+            // (each of the three numbers at its largest), with the note of the costliest one.
+            if let Op::CallDyn { site, .. } | Op::CallBound { site, .. } = self.an.code[pc]
+                && let Ok((iface, method, _)) = self.an.iface_site(site)
+                && let Ok(targets) = super::kinds::dyn_targets(self.an.prog, iface, method)
+            {
+                let mut worst = Cost::default();
+                let mut note: Option<(u64, LoopNote)> = None;
+                for (_, g) in targets {
+                    if let Some((cost, n)) = callee_costs.get(&g) {
+                        worst = worst.max(*cost);
+                        let w = cost.at_max(self.policy);
+                        if let Some(n) = n
+                            && note.as_ref().is_none_or(|(best, _)| w > *best)
+                        {
+                            note = Some((w, n.clone()));
+                        }
+                    }
+                }
+                total = total.add(worst);
+                consider(worst, &note.map(|(_, n)| n));
+            }
         }
         (total, largest.map(|(_, n)| n))
     }
@@ -855,9 +887,14 @@ impl Ctx<'_, '_> {
             | Op::NeI { d, .. }
             | Op::Math { d, .. }
             | Op::CallHost { d, .. }
+            | Op::CallDyn { d, .. }
+            | Op::CallBound { d, .. }
             | Op::Call { d, .. } => {
                 // A call's argument window is clobbered too: every register from its base up.
-                if let Op::CallHost { base, .. } | Op::Call { base, .. } = *op
+                if let Op::CallHost { base, .. }
+                | Op::Call { base, .. }
+                | Op::CallDyn { base, .. }
+                | Op::CallBound { base, .. } = *op
                     && r >= base
                     && r != d
                 {

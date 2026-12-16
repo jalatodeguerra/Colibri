@@ -120,7 +120,26 @@
 //! where `@realtime` code reads it. [`Compiled::consts`] is the table the object's plan lists, in
 //! ascending id order.
 //!
-//! Not yet (M2 and later): `Dyn` calls, `defer`, `for x in list` holds, `f32` and the narrow
+//! **Interface values and `Dyn` calls** (row 9, part 2; design 7.3). An interface value in a field,
+//! a list element or a parameter is a [`kinds::Kind::Dyn`]: one machine word, the address of the
+//! class object its `DynVal` wraps (the field's `Value` payload, the `DynVal`'s `val` payload, each
+//! plus `rc.data`; the walk of `activate` checked that it is an object of a class that implements
+//! the interface). A call of one of its methods compares the object's class id (`class.ty`)
+//! with each class that has an `impl` of the interface, in `TypeId` order, and calls the function
+//! of the arm that matches (the class's own method, or the interface's default body); every arm
+//! joins in one place that tests `io.fault`. An id that none of them has is the `DISPATCH` fault
+//! with the id as `aux`, never a lookup and never the interpreter. The classes are **every
+//! non-generic class with an `impl` of the interface** ([`kinds::dyn_targets`]), not only the ones
+//! the program builds: the program is known at build time, an implementation that does not compile
+//! is a build error at its own line, and the walk needs nothing else in the object record (the
+//! plan's impl table already says which class each implementation is for). A default body is one
+//! compiled function whose `Self` is a [`kinds::Kind::Dyn`] of its interface: a call through
+//! `Self` dispatches like any other, so the body is shared by every class that does not override it
+//! (design 6.5 says "compiled per class"; the behaviour is the same and the object is smaller). A
+//! budget hint takes the largest of the implementations' costs. `mut self` interface methods
+//! (`CallIfaceInout`) and generic interfaces stay refused.
+//!
+//! Not yet (M2 and later): `defer`, `for x in list` holds, `f32` and the narrow
 //! integer types (and `u64`) as values of their own, string values (the messages of a `panic`
 //! and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
 
@@ -170,6 +189,9 @@ mod tests_const;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_diff;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_dyn;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_hints;
