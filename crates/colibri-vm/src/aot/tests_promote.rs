@@ -630,6 +630,77 @@ fn a_dispatch_that_may_reach_the_object_is_not_promoted_across() {
     }
 }
 
+/// Interface calls on a receiver that is the same object on every iteration (a local read before
+/// the loop, a parameter), with every arm inlined, so no call is left in the loop. The arms access
+/// the fields of three classes through the one receiver: one with no field, one with a field
+/// (both inline in the object) and one with three (in a field block). Only the arm of the
+/// receiver's class runs; loaded before the loop, the others would read the object with another
+/// class's layout (the inline first field taken for the field block pointer: a null pointer for
+/// the class with no field, a crash). So no field is promoted through a receiver.
+const DYN_RECEIVER: &str = r#"
+interface Step { fn step(self, x: float) -> float }
+class Sz { }
+class Sa { g: float }
+class Sb { g: float, n: int, k: float }
+impl Step for Sz {
+    fn step(self, x: float) -> float { return x * 2.0 }
+}
+impl Step for Sa {
+    fn step(self, x: float) -> float {
+        self.g = self.g + x
+        return self.g
+    }
+}
+impl Step for Sb {
+    fn step(self, x: float) -> float {
+        self.n = self.n + 1
+        self.k = self.k * x
+        self.g = self.g * 0.5 + x
+        return self.g
+    }
+}
+class Dh { s: Step, t: float }
+fn mk_z() -> Dh { return Dh { s: Sz { }, t: 0.0 } }
+fn mk_a() -> Dh { return Dh { s: Sa { g: 1.0 }, t: 0.0 } }
+fn mk_b() -> Dh { return Dh { s: Sb { g: 2.0, n: 0, k: 1.0 }, t: 0.0 } }
+fn step_z() -> Step { return Sz { } }
+fn step_a() -> Step { return Sa { g: -1.0 } }
+fn step_b() -> Step { return Sb { g: 0.5, n: 7, k: 2.0 } }
+fn dyn_local(h: Dh, trips: int) -> float {
+    let s = h.s
+    for i in 0..trips {
+        h.t = h.t + s.step(1.5)
+    }
+    return h.t
+}
+fn dyn_param(s: Step, h: Dh, trips: int) -> float {
+    for i in 0..trips {
+        h.t = h.t * 0.5 + s.step(0.25)
+    }
+    return h.t
+}
+"#;
+
+#[test]
+fn no_field_is_loaded_before_the_loop_through_the_receiver_of_an_interface_call() {
+    // The class with fields in a block first: with the defect it is promoted (5 fields) and
+    // fails the count cleanly before the class with no field crashes.
+    for makers in [["mk_b", "step_b"], ["mk_a", "step_a"], ["mk_z", "step_z"]] {
+        let w = ways(
+            "dispatch receiver",
+            DYN_RECEIVER,
+            &["dyn_local", "dyn_param"],
+            &makers,
+        );
+        for r in [w.on(), w.all_inlined()] {
+            // `Dh.t` only: the dispatch is inlined (no call is left, or it would be 0), and none
+            // of `Sa.g`, `Sb.g`, `Sb.n`, `Sb.k` is promoted through the receiver.
+            assert_eq!(fields_in(r, "dyn_local"), 1, "{makers:?}: {:?}", r.promoted);
+            assert_eq!(fields_in(r, "dyn_param"), 1, "{makers:?}: {:?}", r.promoted);
+        }
+    }
+}
+
 // ---- the synchronised types ----
 
 const SYNCS: &str = r#"

@@ -57,6 +57,7 @@
 //! | [`ELEM`] | the elements of a buffer or a slice | a store here cannot be a field |
 //! | [`LIST`] | the cells and the guard of a list | a store here cannot be a field |
 //! | [`SYNC`] | the cells of a `BufferSlot`, the slots of a `Ring` | a barrier |
+//! | [`DISPATCH`] | the class id of the receiver of an interface call | its base is a receiver |
 //! | none, base is the `IoBlock` | the fault record, the budget, the tables | a store here cannot be a field |
 //! | none, other | | a store here is a barrier |
 //!
@@ -92,8 +93,24 @@
 //! The *base* of a promoted field is an expression the pass can rebuild before the loop: a value
 //! defined outside the loop, an addition of a constant, a `readonly` load (the field block
 //! pointer of a class of more than two fields), or a load of a reference field that nothing in
-//! the loop stores. Anything else (a list element, a `Dyn` receiver, a value computed in the
-//! loop) makes the field unpromotable.
+//! the loop stores. Anything else (a list element, a value computed in the loop) makes the field
+//! unpromotable.
+//!
+//! # Speculation
+//!
+//! The preheader loads every promoted field, and computes its base, whether or not the loop
+//! would have reached an access of it: the load is *speculated*. That is safe for an object whose
+//! class is the class of the field's tag, which every reference of compiled code is (a
+//! `Kind::Obj` register holds an object of its class, never none: `Option` has no compiled form),
+//! with one exception: **the receiver of an interface call**. Its arms, once inlined, access the
+//! fields of every class that implements the interface through the one receiver, and only the arm
+//! of the receiver's own class runs. Speculated, the arm of another class reads the receiver's
+//! memory with that class's layout: past the end of a smaller object, or the inline first field
+//! of an object of at most two fields taken for a field block pointer and dereferenced (a crash on
+//! the audio thread when the object has no field at all: a null pointer). So the lowering tags the
+//! load of the receiver's class id ([`DISPATCH`]), and a field whose base contains a receiver of
+//! a dispatch in the loop is not promoted. (A receiver computed in the loop gives its arms no
+//! invariant base anyway.)
 //!
 //! # Hook mode
 //!
@@ -139,6 +156,9 @@ pub(super) const SYNC: u32 = 1;
 pub(super) const ELEM: u32 = 2;
 /// The tag of the cells and the guard of a list.
 pub(super) const LIST: u32 = 3;
+/// The tag of the load of the class id of an interface call's receiver (its base is the
+/// receiver: see "Speculation" in the module documentation).
+pub(super) const DISPATCH: u32 = 4;
 /// The first tag of a class field.
 const FIELD0: u32 = 16;
 
@@ -311,6 +331,8 @@ struct Scan<'a> {
     accesses: BTreeMap<u32, Vec<Access>>,
     /// The tags stored in the loop.
     stored: BTreeSet<u32>,
+    /// The receivers of the interface calls in the loop (the bases of the [`DISPATCH`] loads).
+    receivers: Vec<Value>,
 }
 
 impl Scan<'_> {
@@ -326,6 +348,7 @@ impl Scan<'_> {
                         offset,
                     } => match tag_of(f, *flags) {
                         Some(SYNC) => self.barrier = true,
+                        Some(DISPATCH) => self.receivers.push(*arg),
                         Some(t) if t >= FIELD0 => {
                             let r = f.dfg.first_result(inst);
                             self.add(t, inst, false, f.dfg.value_type(r), *arg, (*offset).into());
@@ -436,6 +459,17 @@ impl Scan<'_> {
     }
 }
 
+impl Expr {
+    /// Whether `e` is `self` or a part of it.
+    fn contains(&self, e: &Expr) -> bool {
+        self == e
+            || match self {
+                Expr::Out(_) => false,
+                Expr::Add(x, _) | Expr::Ro(_, _, x) | Expr::Field(_, _, x) => x.contains(e),
+            }
+    }
+}
+
 /// Rebuilds `e` at the cursor.
 fn emit(pos: &mut FuncCursor, e: &Expr) -> Value {
     match e {
@@ -534,11 +568,19 @@ fn promote_loop(
         barrier: false,
         accesses: BTreeMap::new(),
         stored: BTreeSet::new(),
+        receivers: Vec::new(),
     };
     scan.run(&blocks);
     if scan.barrier {
         return None;
     }
+    // The receivers of the dispatches of the loop that are the same object on every iteration:
+    // no field reached through one is loaded before the loop (see "Speculation" above).
+    let receivers: Vec<Expr> = scan
+        .receivers
+        .iter()
+        .filter_map(|r| scan.expr(*r))
+        .collect();
     // The fields that can be promoted: one base, one offset, one type, a loop-invariant base,
     // and at least one load.
     let mut plans: Vec<Plan> = Vec::new();
@@ -553,6 +595,9 @@ fn promote_loop(
         let Some(base) = scan.expr(first.base) else {
             continue;
         };
+        if receivers.iter().any(|r| base.contains(r)) {
+            continue;
+        }
         if accs
             .iter()
             .any(|a| scan.expr(a.base).as_ref() != Some(&base))

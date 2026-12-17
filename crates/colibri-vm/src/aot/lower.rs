@@ -655,7 +655,10 @@ impl<'a, 'b> Em<'a, 'b> {
         let ret = eff.defs.last().expect("the result's kind").1.clone();
         let recv = self.get(st, base);
         let ct = self.ct;
-        let class = self.ld(I32, flags(), recv, ct.class_ty);
+        // Tagged: the pass must not load the fields of an arm before the loop (`promote`,
+        // "Speculation").
+        let fl = self.tagged(flags(), Some(promote::DISPATCH));
+        let class = self.ld(I32, fl, recv, ct.class_ty);
         let mut args = vec![self.io, recv];
         for k in 1..argc {
             args.extend(self.get_parts(st, base + k));
