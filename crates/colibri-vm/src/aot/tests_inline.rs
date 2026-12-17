@@ -430,10 +430,20 @@ fn recursion_is_refused_in_every_way_and_so_never_inlined() {
                 options: opts(inline),
                 ..Setup::default()
             };
-            let Err(e) = Harness::build(&setup, src, &[root]) else {
-                panic!("{root} compiled ({way})");
-            };
-            assert!(e.to_string().contains("recursion"), "{way}: {e}");
+            // The refusal of the recursion check itself, before anything is emitted (a cycle
+            // that reached the inliner would be a backend error, and one that reached the stack
+            // bound would not end: `callees_first` stops it).
+            match Harness::build(&setup, src, &[root]) {
+                Err(super::Error::Refused(r)) => {
+                    assert!(r.reason.starts_with("recursion ("), "{way}: {r}");
+                    assert!(
+                        ["fact", "even", "odd"].contains(&r.function.as_str()),
+                        "{way}: {r}"
+                    );
+                }
+                Err(e) => panic!("{root} ({way}): not the recursion refusal: {e}"),
+                Ok(_) => panic!("{root} compiled ({way})"),
+            }
         }
     }
     // A recursive function nothing compiled calls is not in the graph, and its neighbour, which
@@ -463,7 +473,7 @@ fn the_order_of_compilation_puts_every_callee_before_its_callers() {
         (4, &[3]),
         (5, &[]),
     ]);
-    let order = callees_first(&calls);
+    let order = callees_first(&calls).expect("acyclic");
     assert_eq!(order.len(), calls.len());
     let at = |f: u32| order.iter().position(|x| *x == FnId(f)).unwrap();
     for (f, cs) in &calls {
@@ -471,6 +481,18 @@ fn the_order_of_compilation_puts_every_callee_before_its_callers() {
             assert!(at(c.0) < at(f.0), "{c:?} before {f:?}: {order:?}");
         }
     }
+    // A cycle (which the recursion check refuses before this runs) is an error naming the call
+    // that closes it, not an order: a self call, a cycle of three under a root, and one that a
+    // second root reaches after the first root's search finished part of the graph.
+    assert_eq!(callees_first(&g(&[(0, &[0])])), Err((FnId(0), FnId(0))));
+    assert_eq!(
+        callees_first(&g(&[(0, &[1]), (1, &[2]), (2, &[3]), (3, &[1])])),
+        Err((FnId(3), FnId(1)))
+    );
+    assert_eq!(
+        callees_first(&g(&[(0, &[2]), (1, &[3]), (2, &[]), (3, &[4]), (4, &[3])])),
+        Err((FnId(4), FnId(3)))
+    );
 }
 
 // ---- the fault record ----

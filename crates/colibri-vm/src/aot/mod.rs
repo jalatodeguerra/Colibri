@@ -1004,7 +1004,14 @@ pub fn compile_with<M: Module>(
     let mut calls_left: BTreeMap<FnId, BTreeSet<FnId>> = BTreeMap::new();
     let mut table_use: BTreeMap<FnId, bool> = BTreeMap::new();
     let mut inlined: Vec<(FnId, FnId)> = Vec::new();
-    for f in inline::callees_first(&graph) {
+    let order = inline::callees_first(&graph).map_err(|(f, g)| {
+        Error::Backend(format!(
+            "{} calls {} on a cycle of the call graph, which the compiler should have refused \
+             (compiler defect)",
+            ans[&f].name, ans[&g].name
+        ))
+    })?;
+    for f in order {
         let an = &ans[&f];
         cctx.clear();
         cctx.func.signature = signature(module, an);

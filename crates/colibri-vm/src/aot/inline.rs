@@ -105,32 +105,43 @@ pub(super) fn calls_of(f: &Function) -> BTreeSet<FuncId> {
 }
 
 /// The functions of `calls` (every function's callees) in post-order: each before everything that
-/// calls it. The graph is acyclic.
-pub(super) fn callees_first(calls: &BTreeMap<FnId, BTreeSet<FnId>>) -> Vec<FnId> {
-    let mut done: BTreeSet<FnId> = BTreeSet::new();
+/// calls it.
+///
+/// The graph is acyclic because [`super::refuse_recursion`] ran first; a cycle is `Err` with a
+/// function on it (`(caller, callee)` of the call that closes it), a defect of the compiler, so
+/// that a broken recursion check is a build error here and not a stack bound that never ends.
+pub(super) fn callees_first(
+    calls: &BTreeMap<FnId, BTreeSet<FnId>>,
+) -> Result<Vec<FnId>, (FnId, FnId)> {
+    // `seen`: on the path or finished; `finished`: in `order`. A callee that is seen and not
+    // finished is on the path: the call closes a cycle.
+    let mut seen: BTreeSet<FnId> = BTreeSet::new();
+    let mut finished: BTreeSet<FnId> = BTreeSet::new();
     let mut order = Vec::new();
     for root in calls.keys() {
-        if done.contains(root) {
+        if !seen.insert(*root) {
             continue;
         }
-        done.insert(*root);
         let mut path = vec![(*root, calls[root].iter().copied().collect::<Vec<_>>())];
         while let Some((f, rest)) = path.last_mut() {
             let f = *f;
             match rest.pop() {
                 Some(g) => {
-                    if done.insert(g) {
+                    if seen.insert(g) {
                         path.push((g, calls[&g].iter().copied().collect()));
+                    } else if !finished.contains(&g) {
+                        return Err((f, g));
                     }
                 }
                 None => {
+                    finished.insert(f);
                     order.push(f);
                     path.pop();
                 }
             }
         }
     }
-    order
+    Ok(order)
 }
 
 /// The finished functions the inliner takes its callees from, and what it decided for one
