@@ -54,7 +54,7 @@ use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlagsData, Value};
 
 use super::super::host::{self, Conv, IntrinsicCall, Lowering, MathHost};
 use super::super::kinds::{FnInfo, Kind, Reg, Slot};
-use super::{Em, elem_flags};
+use super::Em;
 use crate::bytecode::{BufKind, Op};
 
 /// Elements per step of the vector loop.
@@ -617,7 +617,7 @@ impl Em<'_, '_> {
         i: Value,
         vals: &mut [Option<Pair>],
     ) {
-        let fl = elem_flags();
+        let fl = self.elem_flags();
         let get = |vals: &[Option<Pair>], n: usize| vals[n].expect("a value made before its use");
         match *op {
             VOp::Load { dst, view } => {

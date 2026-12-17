@@ -325,7 +325,7 @@ fn bench_vectorizer() {
 
 // ---- inlining: the per-sample method and the call chain ----
 
-const CALLS_SRC: &str = r#"
+pub(super) const CALLS_SRC: &str = r#"
 class Biquad {
     b0: float = 0.2
     b1: float = 0.4
@@ -801,6 +801,103 @@ fn bench_inlining() {
             calls / rust,
             inl / rust,
             inl / rcall
+        );
+    }
+}
+
+/// Row 17, promotion of loop-carried fields: shapes (a) to (d) compiled with the pass off and
+/// on (inlining on in both), against the Rust kernel with the methods inlined by rustc. The same
+/// harness as `bench_inlining`; `the_call_shapes_agree_with_rust` (every test run) checks that the
+/// two builds give the same bits as Rust.
+///
+/// ```sh
+/// cargo test --release -p colibri-vm --features aot --lib bench_promotion -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a benchmark: cargo test --release ... bench_promotion -- --ignored --nocapture"]
+fn bench_promotion() {
+    const N: usize = 48_000;
+    let build = |promote: bool| {
+        let setup = Setup {
+            options: Options {
+                promote,
+                ..Options::default()
+            },
+            ..Setup::default()
+        };
+        Harness::build(&setup, CALLS_SRC, &CALL_NAMES).expect("the build")
+    };
+    let (mut off, mut on) = (build(false), build(true));
+    assert!(off.compiled.promoted.is_empty());
+    eprintln!("promoted: {:?}", on.compiled.promoted);
+    let d = Data::new(N);
+    let (runs, reps) = (15, 40);
+    let timed = |mut reload: Box<dyn FnMut() + '_>, mut run: Box<dyn FnMut() + '_>| -> f64 {
+        let mut t: Vec<f64> = Vec::new();
+        for _ in 0..runs {
+            let mut total = 0.0;
+            for _ in 0..reps {
+                reload();
+                let t0 = Instant::now();
+                run();
+                total += t0.elapsed().as_nanos() as f64;
+            }
+            t.push(total / reps as f64);
+        }
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2] / N as f64
+    };
+    let mut rows = Vec::new();
+    for (name, shape) in [
+        ("(a) state in locals", "bq_locals"),
+        ("(b) class fields in the loop", "bq_fields"),
+        ("(c) per-sample method", "bq_tick"),
+        ("(d) chain process->render->next+tick", "bq_chain"),
+        ("(e) pure per-sample helper", "bq_helper"),
+    ] {
+        let mut compiled = [0.0; 2];
+        for (i, h) in [&mut off, &mut on].into_iter().enumerate() {
+            let st = CallState::new(h, &d);
+            let h: &Harness = h;
+            let args = st.args(shape);
+            let call = h.prepare(shape, &args);
+            let mut io = h.new_io();
+            compiled[i] = timed(
+                Box::new(|| st.reload(h)),
+                Box::new(|| {
+                    h.run_prepared(&call, &mut io);
+                }),
+            );
+        }
+        let state = std::cell::RefCell::new((Bq::new(), Voice::new(), d.f64s[0].clone()));
+        let rust = timed(
+            Box::new(|| {
+                let (f, v, work) = &mut *state.borrow_mut();
+                work.copy_from_slice(&d.f64s[0]);
+                *f = Bq::new();
+                *v = Voice::new();
+            }),
+            Box::new(|| {
+                let (f, v, work) = &mut *state.borrow_mut();
+                match shape {
+                    "bq_chain" => rust_chain(std::hint::black_box(v), work),
+                    "bq_helper" => rust_helper(std::hint::black_box(f), work),
+                    _ => rust_tick(std::hint::black_box(f), work),
+                }
+            }),
+        );
+        rows.push((name, compiled[0], compiled[1], rust));
+    }
+    eprintln!("ns per sample over {N} samples (median of {runs} runs of {reps} calls)");
+    eprintln!(
+        "{:<38} {:>9} {:>9} {:>8}   {:>9} {:>9}",
+        "shape", "no promo", "promoted", "rust", "off/rust", "on/rust"
+    );
+    for (name, off, on, rust) in rows {
+        eprintln!(
+            "{name:<38} {off:>9.3} {on:>9.3} {rust:>8.3}   {:>8.2}x {:>8.2}x",
+            off / rust,
+            on / rust
         );
     }
 }

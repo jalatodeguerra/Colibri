@@ -53,6 +53,13 @@
 //! store-to-load latency of those fields (design 7.5, shapes (b) to (d)), which a call does not
 //! add and inlining does not remove.
 //!
+//! **Promotion of loop-carried fields** (row 17, [`promote`]): in a loop with no call, atomic or
+//! other barrier, a class field that the loop reads is loaded once before the loop and carried in a
+//! register (the stores stay, write-through, so a fault, a `break`, a `return` and a frozen object
+//! see the memory the unpromoted code leaves), when every access to that field in the loop is
+//! through one loop-invariant object. Off with [`Options::promote`] and in hook mode; the flag is
+//! in the program hash ([`Options::build_options`]).
+//!
 //! The loop budget (row 9, design 7.4.4): every `while` (and `loop`) back edge subtracts one from
 //! `io.budget`, a counted `for` subtracts its trip count once, at its entry (before the vector plan
 //! is consulted, so the vector and the scalar loop charge alike), and a budget that cannot pay is
@@ -208,6 +215,7 @@ mod host;
 mod inline;
 mod kinds;
 mod lower;
+mod promote;
 mod roots;
 // The harness of the differential tests, and what runs through it outside the unit tests: the
 // generated programs of the `aot-fuzz` feature (the fuzz target and the seeded test).
@@ -259,6 +267,8 @@ mod tests_forlist;
 mod tests_hints;
 #[cfg(test)]
 mod tests_inline;
+#[cfg(test)]
+mod tests_promote;
 #[cfg(all(test, feature = "aot-run"))]
 mod tests_inproc;
 #[cfg(test)]
@@ -438,6 +448,10 @@ pub struct Compiled {
     /// The size of each function's body in Cranelift instructions, after the calls that were
     /// inlined into it: the number the inliner compares with [`Options::inline`].
     pub body_sizes: BTreeMap<FnId, usize>,
+    /// What the promotion of loop-carried fields did ([`promote`]): per function that had a loop
+    /// promoted, the loops, the fields and the loads replaced. Empty when [`Options::promote`] is
+    /// off and in hook mode.
+    pub promoted: BTreeMap<FnId, promote::Stats>,
 }
 
 impl Compiled {
@@ -559,6 +573,12 @@ pub struct Options {
     /// do to have the calls to compare with. A build option: the bytes of the object differ with
     /// it, so it is in the program hash ([`Options::build_options`]).
     pub inline: u16,
+    /// Whether the compiler promotes loop-carried class fields to registers (plan row 17,
+    /// [`promote`]). On by default; the tests switch it off to have the unpromoted code to
+    /// compare with, and `colibri build-rt --no-promote` does. A build option: the bytes of the
+    /// object differ with it, so it is in the program hash ([`Options::build_options`]). Hook
+    /// mode ([`Options::tsan`]) never promotes, whatever this says.
+    pub promote: bool,
     /// Hook mode for ThreadSanitizer (design 7.6, row 14): every compiled function calls
     /// `__tsan_func_entry` (with its return address) first and `__tsan_func_exit` before every
     /// return, and every load and store of heap memory is preceded by `__tsan_read<N>` or
@@ -605,6 +625,7 @@ impl Options {
             budget: self.budget,
             vectorize: self.vectorize,
             inline: self.inline,
+            promote: self.promote,
             tsan: self.tsan,
             rt_audit: self.rt_audit,
             runtime_stack: self.runtime_stack,
@@ -641,6 +662,7 @@ impl Default for Options {
             budget: true,
             vectorize: true,
             inline: INLINE_MAX,
+            promote: true,
             tsan: false,
             budget_policy: BudgetPolicy::default(),
             rt_audit: false,
@@ -1057,6 +1079,7 @@ pub fn compile_with<M: Module>(
             em.vectorize = options.vectorize;
             em.budget = options.budget;
             em.tsan = options.tsan;
+            em.promote = options.promote && !options.tsan;
             em.tsan_entry();
             if roots.contains(&f) {
                 for (t, v) in narrow {
@@ -1108,9 +1131,20 @@ pub fn compile_with<M: Module>(
     }
     let mut frames: BTreeMap<FnId, u64> = BTreeMap::new();
     let mut code: Vec<CodeInfo> = Vec::new();
+    let mut promoted: BTreeMap<FnId, promote::Stats> = BTreeMap::new();
     for (f, an) in &ans {
         cctx.clear();
         cctx.func = bodies.remove(f).expect("every function was built");
+        // Promotion runs over the finished body, after the callees were inlined into it (the
+        // bodies kept for the inliner are the unpromoted ones, so the sizes and the inlining do
+        // not depend on it).
+        if options.promote && !options.tsan {
+            let stats = promote::run(&mut cctx, module.isa())
+                .map_err(|e| Error::Backend(format!("{}: promotion: {e:?}", an.name)))?;
+            if stats != promote::Stats::default() {
+                promoted.insert(*f, stats);
+            }
+        }
         module
             .define_function(ids[f], &mut cctx)
             .map_err(|e| Error::Backend(format!("{}: {e:?}", an.name)))?;
@@ -1178,5 +1212,6 @@ pub fn compile_with<M: Module>(
         budget_capped,
         inlined,
         body_sizes: sizes,
+        promoted,
     })
 }

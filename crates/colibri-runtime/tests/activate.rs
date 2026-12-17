@@ -166,6 +166,7 @@ mod activation {
             budget: true,
             vectorize: true,
             inline: 0,
+            promote: false,
             tsan: false,
             rt_audit: false,
             runtime_stack: 65536,

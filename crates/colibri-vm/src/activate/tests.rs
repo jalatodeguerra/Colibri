@@ -140,6 +140,7 @@ fn options() -> BuildOptions {
         budget: true,
         vectorize: true,
         inline: 0,
+        promote: false,
         tsan: false,
         rt_audit: false,
         runtime_stack: 64 * 1024,
@@ -784,6 +785,7 @@ fn a_stale_object_another_colibri_and_other_options_are_refused_with_their_own_r
     let off = BuildOptions {
         vectorize: false,
         inline: 0,
+        promote: false,
         ..options()
     };
     let mixed = record_for(&off, Some(id().hash(&options().encode(), &NO_SHIMS)));

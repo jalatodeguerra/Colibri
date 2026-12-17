@@ -68,6 +68,10 @@ pub struct RtArgs {
     /// differs
     #[arg(long)]
     pub no_inline: bool,
+    /// Do not promote loop-carried class fields to registers (the loads and stores of the source
+    /// are the reference). The hash differs
+    #[arg(long)]
+    pub no_promote: bool,
     /// ThreadSanitizer hook mode: a test configuration, never for a production runner, which
     /// refuses the object (the hash differs)
     #[arg(long)]
@@ -358,6 +362,7 @@ mod imp {
             } else {
                 aot::Options::default().inline
             },
+            promote: !args.no_promote,
             tsan: args.tsan,
             rt_audit: args.rt_audit,
             budget_policy: policy,
@@ -444,6 +449,15 @@ mod imp {
                 c.inlined.len(),
                 if c.inlined.len() == 1 { "" } else { "s" },
                 spec.options.inline,
+            );
+        }
+        if !c.promoted.is_empty() {
+            let fields: u32 = c.promoted.values().map(|s| s.fields).sum();
+            eprintln!(
+                "  {fields} class field{} promoted to registers in {} function{}",
+                if fields == 1 { "" } else { "s" },
+                c.promoted.len(),
+                if c.promoted.len() == 1 { "" } else { "s" },
             );
         }
         // The host slots of the table, which a host that is not `colibri` fills by name (the
@@ -643,6 +657,7 @@ mod tests {
             no_budget: false,
             no_vectorize: false,
             no_inline: false,
+            no_promote: false,
             tsan: false,
             rt_audit: false,
             stack_limit: None,
