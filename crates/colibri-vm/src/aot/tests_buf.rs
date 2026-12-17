@@ -1309,12 +1309,8 @@ fn what_buffers_still_cannot_do_compiled_is_refused() {
     let r = |src: &str| super::tests::refusal(src, "f").to_string();
     let m = r("fn f() -> int {\n    let b = Buffer[float](8)\n    return b.len()\n}\n");
     assert!(m.contains("f: line 2"), "{m}");
-    let m = r("fn f(x: f32) -> int { return 1 }\n");
-    assert!(m.contains("f32"), "{m}");
     let m = r("fn f(b: Buffer[float]) -> Buffer[float] { return b }\n");
     assert!(m.contains("as a result"), "{m}");
-    let m = r("fn f(x: float) -> int {\n    let y = u64(x)\n    return 1\n}\n");
-    assert!(m.contains("f: line 2") && m.contains("u64"), "{m}");
 }
 
 /// The buffer's offsets and the kernels' slots come from the layout, and a layout that numbers

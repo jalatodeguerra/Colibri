@@ -106,6 +106,94 @@ pub(super) const DIFF_FLOATS: [f64; 24] = [
     -8.0,
 ];
 
+/// The `f32`s of the runner: both zeros, the infinities, two NaNs (two signs, two payloads), the
+/// smallest normal and a subnormal, the last integer an `f32` holds exactly and the next two, a
+/// third, ties, `f32::MAX` and a value that is not an `f32` in `f64` (`0.1`).
+pub(super) const DIFF_F32: [u32; 20] = [
+    0x0000_0000, // 0.0
+    0x8000_0000, // -0.0
+    0x3f80_0000, // 1.0
+    0x3f00_0000, // 0.5
+    0xc020_0000, // -2.5
+    0x4040_0000, // 3.0
+    0x7f80_0000, // inf
+    0xff80_0000, // -inf
+    0x7fc0_0000, // nan
+    0xffa0_0005, // a negative signaling nan
+    0x0080_0000, // the smallest normal
+    0x0000_0001, // a subnormal
+    0x4b80_0000, // 2^24
+    0x4b80_0001, // 2^24 + 2
+    0x3eaa_aaab, // 1/3
+    0x7f7f_ffff, // f32::MAX
+    0x3dcc_cccd, // 0.1
+    0x40e0_0000, // 7.0
+    0xc100_0000, // -8.0
+    0x4c00_0000, // 2^25
+];
+
+/// The values of a parameter of integer type `ty` other than `int`: the edges of the type and of
+/// the types narrower than it that matter to a conversion or a shift, zero, the signs, the small
+/// indices around the length 8 of the buffers the runner makes, and the powers. A `u64` is its
+/// bits.
+pub(super) fn narrow_edges(ty: IntTy) -> Vec<i128> {
+    let mut v: Vec<i128> = vec![
+        ty.min(),
+        ty.min() + 1,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        7,
+        8,
+        9,
+        10,
+        63,
+        64,
+        100,
+        127,
+        128,
+        255,
+        256,
+        1000,
+        32_767,
+        32_768,
+        65_535,
+        65_536,
+        2_147_483_647,
+        2_147_483_648,
+        4_294_967_295,
+        4_294_967_296,
+        ty.max() / 2,
+        ty.max() - 1,
+        ty.max(),
+        -2,
+        -7,
+        -100,
+        -128,
+        -129,
+        -32_768,
+        -32_769,
+        -2_147_483_648,
+    ];
+    v.retain(|x| ty.fits(*x));
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// An argument of integer type `ty` with value `v` (which fits).
+pub(super) fn narrow_arg(ty: IntTy, v: i128) -> Arg {
+    if ty == IntTy::U64 {
+        Arg::U64(v as u64)
+    } else {
+        Arg::Int(v as i64)
+    }
+}
+
 /// The loop bounds of a parameter whose name starts with `trips`.
 pub(super) const TRIPS: [i64; 9] = [0, 1, 2, 3, 7, 8, 50, 100, -1];
 
@@ -448,6 +536,10 @@ enum Kind {
     Int,
     Trips,
     Float,
+    /// An `f32`: the values of [`DIFF_F32`].
+    F32,
+    /// An integer type other than `int`: the values of [`narrow_edges`].
+    Narrow(IntTy),
     Bool,
     /// An object, list or handle made by the constructor of this index in `makers`.
     Made(usize),
@@ -463,6 +555,16 @@ fn elem_of(ty: &Ty) -> Option<ElemKind> {
         Ty::Int(IntTy::I64) => Some(ElemKind::I64),
         Ty::Int(IntTy::U8) => Some(ElemKind::U8),
         _ => None,
+    }
+}
+
+impl Kind {
+    /// Whether the runner makes the value of a parameter of this kind itself, as a scalar.
+    fn is_scalar(&self) -> bool {
+        matches!(
+            self,
+            Kind::Int | Kind::Trips | Kind::Float | Kind::F32 | Kind::Narrow(_) | Kind::Bool
+        )
     }
 }
 
@@ -486,7 +588,9 @@ fn kinds_of(h: &Harness, name: &str, makers: &[&str]) -> Vec<Kind> {
                 Kind::Trips
             }
             Ty::Int(IntTy::I64) => Kind::Int,
+            Ty::Int(ty) => Kind::Narrow(*ty),
             Ty::Float => Kind::Float,
+            Ty::F32 => Kind::F32,
             Ty::Bool => Kind::Bool,
             Ty::Adt(t, args)
                 if (*t == BUFFER_TYPE || *t == SLICE_TYPE || *t == SLICE_MUT_TYPE)
@@ -626,10 +730,13 @@ fn new_session(
             None
         };
         let (a, b) = match k {
-            Kind::Int | Kind::Trips | Kind::Float | Kind::Bool => (None, None),
+            _ if k.is_scalar() => (None, None),
             _ if alias.is_some() => {
                 let j = alias.expect("an alias");
                 (s.a[j].clone(), s.b[j].clone())
+            }
+            Kind::Int | Kind::Trips | Kind::Float | Kind::F32 | Kind::Narrow(_) | Kind::Bool => {
+                unreachable!("a scalar is handled above")
             }
             Kind::Buf(e) => {
                 let len = if variant == Variant::Empty { 0 } else { 8 };
@@ -658,7 +765,7 @@ fn new_session(
                 (Some(Arg::Ref(x)), Some(Arg::Ref(y)))
             }
         };
-        if !matches!(k, Kind::Int | Kind::Trips | Kind::Float | Kind::Bool) {
+        if !k.is_scalar() {
             first_of.push((k.clone(), i));
         }
         s.a.push(a);
@@ -703,6 +810,8 @@ fn describe(args: &[Arg]) -> String {
     for a in args {
         match a {
             Arg::Int(i) => write!(s, " {i}"),
+            Arg::U64(u) => write!(s, " {u}u64"),
+            Arg::F32(f) => write!(s, " {f:?}f32[{:#010x}]", f.to_bits()),
             Arg::Float(f) => write!(s, " {f:?}[{:#018x}]", f.to_bits()),
             Arg::Bool(b) => write!(s, " {b}"),
             Arg::Ref(_) => write!(s, " <ref>"),
@@ -717,8 +826,15 @@ fn describe(args: &[Arg]) -> String {
 fn same_outcome(a: &Outcome, b: &Outcome, loose: bool) -> bool {
     a == b
         || (loose
-            && matches!((a, b), (Outcome::Float(x), Outcome::Float(y))
-                if f64::from_bits(*x).is_nan() && f64::from_bits(*y).is_nan()))
+            && match (a, b) {
+                (Outcome::Float(x), Outcome::Float(y)) => {
+                    f64::from_bits(*x).is_nan() && f64::from_bits(*y).is_nan()
+                }
+                (Outcome::F32(x), Outcome::F32(y)) => {
+                    f32::from_bits(*x).is_nan() && f32::from_bits(*y).is_nan()
+                }
+                _ => false,
+            })
 }
 
 fn state_of(args: &[Option<Arg>], loose: bool) -> Vec<u64> {
@@ -750,7 +866,7 @@ fn one_call(
             .iter()
             .zip(side)
             .map(|(k, a)| match (k, a) {
-                (Kind::Int | Kind::Trips | Kind::Float | Kind::Bool, _) => next
+                (k, _) if k.is_scalar() => next
                     .next()
                     .expect("a scalar for each scalar parameter")
                     .clone(),
@@ -846,6 +962,18 @@ fn combos(kinds: &[Kind], cap: usize, seed: u64) -> Vec<Vec<Arg>> {
             Kind::Int => Some(DIFF_INTS.iter().map(|&i| Arg::Int(i)).collect()),
             Kind::Trips => Some(TRIPS.iter().map(|&i| Arg::Int(i)).collect()),
             Kind::Float => Some(DIFF_FLOATS.iter().map(|&f| Arg::Float(f)).collect()),
+            Kind::F32 => Some(
+                DIFF_F32
+                    .iter()
+                    .map(|&b| Arg::F32(f32::from_bits(b)))
+                    .collect(),
+            ),
+            Kind::Narrow(ty) => Some(
+                narrow_edges(*ty)
+                    .into_iter()
+                    .map(|v| narrow_arg(*ty, v))
+                    .collect(),
+            ),
             Kind::Bool => Some(vec![Arg::Bool(false), Arg::Bool(true)]),
             _ => None,
         })
@@ -915,7 +1043,7 @@ pub(super) fn run_in(h: &mut Harness, spec: &Spec<'_>) -> Report {
         // A root that gives a reference is compiled (a callee, a root of the object) but not called:
         // the harness compares what a call returns, and a reference is not a value of it.
         let ret = &h.program.fns[h.fn_id(name).0 as usize].sig.ret;
-        if !matches!(ret, Ty::Unit | Ty::Int(IntTy::I64) | Ty::Float | Ty::Bool) {
+        if !matches!(ret, Ty::Unit | Ty::Int(_) | Ty::Float | Ty::F32 | Ty::Bool) {
             r.not_called.push(name.to_string());
             continue;
         }

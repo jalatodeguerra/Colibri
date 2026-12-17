@@ -80,7 +80,7 @@
 //!
 //! This module has no `unsafe`: the walk holds `Rc` clones, not pointers, and accounts for them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
@@ -100,7 +100,7 @@ use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_PARAMS};
 use colibri_core::value::Value;
 pub use colibri_rt_abi::ConstEntry;
 use colibri_rt_abi::object::ObjectView;
-use colibri_rt_abi::{CONST_BOOL, CONST_FLOAT, CONST_INT, CONST_OBJ};
+use colibri_rt_abi::{CONST_BOOL, CONST_F32, CONST_FLOAT, CONST_INT, CONST_OBJ, CONST_U64};
 
 use crate::{Machine, QuiesceError, VmFiber};
 
@@ -176,9 +176,6 @@ pub struct ActivateOptions<'a> {
     /// of the compiler, in the table's order), for the program path: `activate` reads each from
     /// the machine's globals and copies it. The record path takes them from the record.
     pub const_globals: Vec<colibri_check::hir::GlobalId>,
-    /// The classes that have compiled entries. When given, an interface field must hold a class
-    /// of this set (design 8.3, tag check).
-    pub compiled_classes: Option<&'a BTreeSet<TypeId>>,
     /// Test hook: runs once the copies exist and before any check, with the copies. A test uses
     /// it to hold an outside reference to one (a stale register).
     #[cfg(test)]
@@ -257,7 +254,7 @@ pub enum Reason {
         found: &'static str,
     },
     /// An interface value whose implementation is not for the field's interface, for the class
-    /// it holds, or whose class has no compiled entries.
+    /// it holds.
     Dyn(String),
     /// An object with another number of fields than its class declares.
     FieldCount { declared: usize, found: usize },
@@ -697,7 +694,6 @@ struct Walk<'a> {
     plan: &'a Plan,
     /// The machine's dispatch tables: which classes have a `Drop` hook.
     drops: &'a Tables,
-    compiled: Option<&'a BTreeSet<TypeId>>,
     copier: FrozenCopier,
     nodes: Vec<Node>,
     index: HashMap<usize, usize>,
@@ -1239,17 +1235,6 @@ impl<'a> Walk<'a> {
                     "the implementation is for `{}`, the value is a `{}`",
                     imp.target_name,
                     self.plan.type_name(o.ty())
-                )),
-            ));
-        }
-        if let Some(set) = self.compiled
-            && !set.contains(&cls)
-        {
-            return Err(self.err(
-                at,
-                Reason::Dyn(format!(
-                    "class `{}` has no compiled entries",
-                    self.plan.type_name(cls)
                 )),
             ));
         }
@@ -2008,7 +1993,6 @@ fn try_activate(
     let mut walk = Walk {
         plan,
         drops: &machine.core.dispatch,
-        compiled: opts.compiled_classes,
         copier: FrozenCopier::new(),
         nodes: Vec::new(),
         index: HashMap::new(),
@@ -2039,13 +2023,15 @@ fn try_activate(
     }
 }
 
-/// The entry of a const table value, or `None` for one the table cannot carry (a string, an
-/// `f32`, a `none`): compiled code has no form for those, and the compiler never puts one in the
-/// table of an object, so such an entry is left unreadable (`kind` `u32::MAX`, no payload).
+/// The entry of a const table value, or `None` for one the table cannot carry (a string, a
+/// `none`): compiled code has no form for those, and the compiler never puts one in the table of
+/// an object, so such an entry is left unreadable (`kind` `u32::MAX`, no payload).
 fn const_entry(v: &Value) -> ConstEntry {
     let (kind, payload) = match v {
         Value::Int(i) => (CONST_INT, *i as u64),
+        Value::U64(u) => (CONST_U64, *u),
         Value::Float(f) => (CONST_FLOAT, f.to_bits()),
+        Value::F32(f) => (CONST_F32, u64::from(f.to_bits())),
         Value::Bool(b) => (CONST_BOOL, u64::from(*b)),
         Value::Obj(o) | Value::SomeObj(o) => (CONST_OBJ, addr(o) as u64),
         Value::List(l) => (CONST_OBJ, addr(l) as u64),

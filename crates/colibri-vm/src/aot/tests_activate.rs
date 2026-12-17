@@ -1252,51 +1252,15 @@ fn a_dropped_token_leaks_the_graph_and_runs_no_hook() {
 
 #[test]
 fn an_interface_field_holds_an_implementation_for_its_class() {
-    use std::collections::BTreeSet;
     let mut h = proc_harness();
-    let half = h
-        .program
-        .types
-        .iter()
-        .position(|t| t.name == "Half")
-        .unwrap();
-    let other = h
-        .program
-        .types
-        .iter()
-        .position(|t| t.name == "Other")
-        .unwrap();
-    let ty = |i: usize| colibri_check::types::TypeId(i as u32);
-    let root = build(&mut h, "make_chainer");
-    let compiled: BTreeSet<_> = [ty(half)].into();
-    let opts = ActivateOptions {
-        compiled_classes: Some(&compiled),
-        ..Default::default()
-    };
-    act_with(&mut h, root, opts)
-        .expect("Half has compiled entries")
-        .deactivate(&mut h.machine);
-    // A class with no compiled entries.
-    let root = build(&mut h, "make_chainer_other");
-    let opts = ActivateOptions {
-        compiled_classes: Some(&compiled),
-        ..Default::default()
-    };
-    let e = act_with(&mut h, root, opts).expect_err("Other has none");
-    assert_eq!(e.path, "root.g");
-    assert!(
-        matches!(&e.reason, Reason::Dyn(w) if w.contains("no compiled entries")),
-        "{e}"
-    );
-    let root = build(&mut h, "make_chainer_other");
-    let compiled: BTreeSet<_> = [ty(half), ty(other)].into();
-    let opts = ActivateOptions {
-        compiled_classes: Some(&compiled),
-        ..Default::default()
-    };
-    act_with(&mut h, root, opts)
-        .expect("both")
-        .deactivate(&mut h.machine);
+    // Every class that implements the interface is reached by `dyn_targets`, so a field of a
+    // class without compiled entries never gets here: the walk checks the class only.
+    for maker in ["make_chainer", "make_chainer_other"] {
+        let root = build(&mut h, maker);
+        go(&mut h, root)
+            .expect("an implementation for its class")
+            .deactivate(&mut h.machine);
+    }
     // An implementation of another interface.
     let root = build(&mut h, "make_chainer");
     let mix = call(&mut h, "mix_of", Vec::new());

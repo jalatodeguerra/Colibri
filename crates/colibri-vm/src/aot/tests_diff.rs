@@ -18,7 +18,7 @@ use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
 use super::{
     tests, tests_activate, tests_buf, tests_const, tests_defer, tests_dyn, tests_forlist,
-    tests_num, tests_sync, tests_vec,
+    tests_narrow, tests_num, tests_sync, tests_vec,
 };
 
 /// A program of the corpus.
@@ -501,6 +501,27 @@ fn corpus() -> Vec<Prog> {
         .makers(&["make", "mk_floats"])
         .activated("make"),
         Prog::new(
+            "f32 and the narrow integers",
+            &[
+                "f32_and_i32_arithmetic",
+                "f32_widens_to_float",
+                "class_field_read_and_scalar_write",
+                "list_index_read_and_scalar_write",
+                "for_in_list_of_scalars",
+            ],
+            tests_narrow::SHAPES,
+            &tests_narrow::SHAPE_ROOTS,
+        )
+        .makers(&tests_narrow::SHAPE_MAKERS),
+        Prog::new(
+            "f32 and the narrow integers through the const table",
+            &[],
+            tests_narrow::CONSTS,
+            &tests_narrow::CONST_ROOTS,
+        )
+        .makers(&["make"])
+        .activated("make"),
+        Prog::new(
             "calls through interface values",
             &[
                 "call_dyn_interface_method",
@@ -680,19 +701,7 @@ fn table_rows() -> Vec<(String, String)> {
 /// source with the state passed in), the function to compile, and the text of the refusal. The
 /// test fails when one compiles, and says to move it to a program of [`corpus`]: a waiting row
 /// and a covered row are never the same row.
-const WAITING: [(&str, &str, &str, &str); 4] = [
-    (
-        "f32_and_i32_arithmetic",
-        "fn f(i: int) -> float {\n let y = f32(float(i) * 0.5)\n let z = y * y\n return float(z)\n}",
-        "f",
-        "F32",
-    ),
-    (
-        "f32_widens_to_float",
-        "fn f(x: f32) -> float {\n let mut a = 0.0\n for i in 0..10 { a = a + x }\n return a\n}",
-        "f",
-        "`f32` has no compiled form",
-    ),
+const WAITING: [(&str, &str, &str, &str); 2] = [
     (
         "string_literal_and_const_compared",
         "const NAME = \"abc\"\nfn is_abc(s: str) -> bool => s == \"abc\"\nfn f(i: int) -> int {\n let mut a = 0\n if NAME == \"abc\" { a += 1 }\n if is_abc(NAME) { a += 1 }\n return a + i\n}",
@@ -1227,6 +1236,11 @@ fn the_generated_programs_cover_the_allow_list() {
         "f32(",
         "i32(",
         "u8(",
+        "u64(",
+        "u16(",
+        ".wrapping_add(",
+        " << (",
+        "f32(float(",
         ".sqrt()",
         ".sin()",
         ".pow(",

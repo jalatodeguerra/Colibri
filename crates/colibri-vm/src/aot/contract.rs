@@ -23,6 +23,8 @@ pub struct Contract {
     pub value_word: i32,
     /// `value.byte`: the payload of a `Bool`.
     pub value_byte: i32,
+    /// `value.narrow`: the 4 bytes of the payload of an `F32`.
+    pub value_narrow: i32,
     /// `rc.data`: from the pointer a `Value` holds to the object.
     pub rc_data: i32,
     /// `class.fields`: where the fields (inline) or the pointer to their block are.
@@ -113,6 +115,8 @@ pub struct Slots {
     pub round: u32,
     pub fmin: u32,
     pub fmax: u32,
+    /// `x % y` of two `float`s (an `f32` pair is widened).
+    pub fmod: u32,
     pub log: u32,
     pub gcd: u32,
     /// The buffer kernels (`rt.slot.buf_*`).
@@ -250,6 +254,7 @@ impl Contract {
             round: slot_of("round")?,
             fmin: slot_of("fmin")?,
             fmax: slot_of("fmax")?,
+            fmod: slot_of("fmod")?,
             log: slot_of("log")?,
             gcd: slot_of("gcd")?,
             buf_fill: slot_of("buf_fill")?,
@@ -281,6 +286,7 @@ impl Contract {
             value_size: off("value.size")?,
             value_word: off("value.word")?,
             value_byte: off("value.byte")?,
+            value_narrow: off("value.narrow")?,
             rc_data: off("rc.data")?,
             class_fields: off("class.fields")?,
             class_inline: u32::try_from(get("class.inline")?)

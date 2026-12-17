@@ -2480,6 +2480,14 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         ),
         ("call_of_a_class_method", "row_call_of_a_class_method"),
         (
+            "f32_and_i32_arithmetic",
+            "f32_operations_are_the_interpreters_bit_for_bit",
+        ),
+        (
+            "f32_widens_to_float",
+            "f32_operations_are_the_interpreters_bit_for_bit",
+        ),
+        (
             "num_method_wrapping",
             "int_methods_and_their_faults_are_the_interpreters",
         ),
@@ -2587,6 +2595,7 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         include_str!("tests.rs"),
         include_str!("tests_buf.rs"),
         include_str!("tests_num.rs"),
+        include_str!("tests_narrow.rs"),
         include_str!("tests_sync.rs"),
         include_str!("tests_ring.rs"),
         include_str!("tests_slot.rs"),
@@ -2607,7 +2616,6 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         // name, which only the runtime's program has).
         "math_module_functions",
         "math_module_functions_that_check_their_arguments",
-        "f32_widens_to_float",
     ];
     let mut want = m1_rows();
     want.sort();

@@ -236,6 +236,8 @@ mod tests_hints;
 #[cfg(all(test, feature = "aot-run"))]
 mod tests_inproc;
 #[cfg(test)]
+mod tests_narrow;
+#[cfg(test)]
 mod tests_num;
 #[cfg(test)]
 #[allow(unsafe_code)]

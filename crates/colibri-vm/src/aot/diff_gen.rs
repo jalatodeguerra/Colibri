@@ -98,6 +98,9 @@ impl Rng {
     }
 }
 
+/// The integer types other than `int`, by their names.
+const NARROW_TYPES: [&str; 7] = ["i8", "i16", "i32", "u8", "u16", "u32", "u64"];
+
 /// A scalar type of the language.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum T {
@@ -416,7 +419,124 @@ impl Gen {
                     None => self.int_leaf(),
                 }
             }
+            // The narrow integer types and `f32` as values of the computation (row 9 part 3).
+            19 | 20 => {
+                let t = *self.rng.pick(&NARROW_TYPES);
+                format!("int({})", self.narrow(t, d - 1))
+            }
+            21 => format!("int({})", self.single(d - 1)),
             _ => self.int_leaf(),
+        }
+    }
+
+    /// An expression of the integer type `t` (`i8`, ..., `u64`): conversions of integers (a
+    /// value out of range is the conversion's fault, which the interpreter makes too) under the
+    /// operators, shifts, methods and a conversion between two types.
+    fn narrow(&mut self, t: &'static str, d: u32) -> String {
+        if d == 0 || self.rng.chance(25) {
+            let e = self.int(d.min(1));
+            return match self.rng.below(4) {
+                // Mostly in range, sometimes not.
+                0 => format!("{t}({e} + 0)"),
+                _ => {
+                    let m = match t {
+                        "i8" => 100,
+                        "u8" => 200,
+                        "i16" => 30000,
+                        "u16" => 60000,
+                        "i32" => 2_000_000_000,
+                        "u32" => 4_000_000_000_u64,
+                        _ => 1 << 40,
+                    };
+                    if t.starts_with('i') {
+                        format!("{t}({e} % {m})")
+                    } else {
+                        format!("{t}(({e} % {m}).abs())")
+                    }
+                }
+            };
+        }
+        let signed = t.starts_with('i');
+        let a = |g: &mut Gen| g.narrow(t, d - 1);
+        match self.rng.below(16) {
+            0..=4 => format!(
+                "({} {} {})",
+                a(self),
+                self.rng.pick(&["+", "-", "*", "/", "%", "&", "|", "^"]),
+                a(self)
+            ),
+            5 | 6 => {
+                let n = self.int(d - 1);
+                format!("({} {} ({n} % 70))", a(self), self.rng.pick(&["<<", ">>"]))
+            }
+            7 => format!("(~{})", a(self)),
+            8 if signed => format!("(-{})", a(self)),
+            9 if signed => format!("{}.abs()", a(self)),
+            8..=10 => format!(
+                "{}.{}({})",
+                a(self),
+                self.rng.pick(&["min", "max"]),
+                a(self)
+            ),
+            11 => format!(
+                "{}.{}({})",
+                a(self),
+                self.rng.pick(&[
+                    "wrapping_add",
+                    "wrapping_sub",
+                    "wrapping_mul",
+                    "saturating_add",
+                    "saturating_sub",
+                    "saturating_mul",
+                ]),
+                a(self)
+            ),
+            12 => format!("{}.clamp({}, {})", a(self), a(self), a(self)),
+            13 => format!("{}.pow({})", a(self), self.rng.below(6)),
+            // From another type, from a float, from an `f32`.
+            14 => {
+                let o = *self.rng.pick(&NARROW_TYPES);
+                format!("{t}({})", self.narrow(o, d - 1))
+            }
+            _ => format!("{t}({})", self.single(d - 1)),
+        }
+    }
+
+    /// An expression of type `f32`.
+    fn single(&mut self, d: u32) -> String {
+        if d == 0 || self.rng.chance(25) {
+            return match self.rng.below(3) {
+                0 => format!("f32({})", self.float_leaf()),
+                1 => format!("f32({})", self.float(d.min(1))),
+                _ => format!("f32({})", self.int(d.min(1))),
+            };
+        }
+        let e = |g: &mut Gen| g.single(d - 1);
+        match self.rng.below(14) {
+            0..=3 => format!(
+                "({} {} {})",
+                e(self),
+                self.rng.pick(&["+", "-", "*", "/", "%"]),
+                e(self)
+            ),
+            4 => format!("(-{})", e(self)),
+            5 | 6 => format!(
+                "{}.{}()",
+                e(self),
+                self.rng.pick(&["abs", "sqrt", "floor", "ceil", "round"])
+            ),
+            7 | 8 => format!(
+                "{}.{}({})",
+                e(self),
+                self.rng.pick(&["min", "max"]),
+                e(self)
+            ),
+            9 => format!("{}.clamp({}, {})", e(self), e(self), e(self)),
+            10 => {
+                let t = *self.rng.pick(&NARROW_TYPES);
+                format!("f32({})", self.narrow(t, d - 1))
+            }
+            _ => format!("f32(float({}))", e(self)),
         }
     }
 
@@ -531,6 +651,11 @@ impl Gen {
                     None => self.float_leaf(),
                 }
             }
+            19 | 20 => format!("float({})", self.single(d - 1)),
+            21 => {
+                let t = *self.rng.pick(&NARROW_TYPES);
+                format!("float({})", self.narrow(t, d - 1))
+            }
             _ => self.float_leaf(),
         }
     }
@@ -618,7 +743,24 @@ impl Gen {
             6 => format!("({} && {})", self.boolean(d - 1), self.boolean(d - 1)),
             7 => format!("({} || {})", self.boolean(d - 1), self.boolean(d - 1)),
             8 => format!("(!{})", self.boolean(d - 1)),
-            9 => format!("{}.is_nan()", self.float(d - 1)),
+            9 => match self.rng.below(3) {
+                0 => format!("{}.is_nan()", self.float(d - 1)),
+                1 => format!(
+                    "({} {} {})",
+                    self.single(d - 1),
+                    self.rng.pick(&cmp),
+                    self.single(d - 1)
+                ),
+                _ => {
+                    let t = *self.rng.pick(&NARROW_TYPES);
+                    format!(
+                        "({} {} {})",
+                        self.narrow(t, d - 1),
+                        self.rng.pick(&cmp),
+                        self.narrow(t, d - 1)
+                    )
+                }
+            },
             10 => {
                 let cells = self.refs_of(|r| r == R::Cell);
                 match cells.first() {
