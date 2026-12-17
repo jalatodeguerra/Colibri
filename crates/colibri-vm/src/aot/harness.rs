@@ -36,7 +36,12 @@ use crate::machine::{Machine, NativeMode};
 #[derive(Clone, Debug)]
 pub(super) enum Arg {
     Int(i64),
+    /// A `u64`: the interpreter gets a `Value::U64`, compiled code its 64 bits.
+    U64(u64),
     Float(f64),
+    /// An `f32`: compiled code gets it through the trampoline of the function (the direct shapes
+    /// of `invoke` have no `f32`).
+    F32(f32),
     Bool(bool),
     /// A class object or a list: the compiled function gets the address of the object.
     Ref(CoValue),
@@ -60,8 +65,11 @@ enum Raw {
 #[derive(Clone, Debug)]
 pub(super) enum Outcome {
     Unit,
+    /// An integer of any type: a `u64` as its bits.
     Int(i64),
     Float(u64),
+    /// The bits of an `f32`.
+    F32(u32),
     Bool(bool),
     Fault(Observed),
 }
@@ -80,6 +88,7 @@ impl PartialEq for Outcome {
             (Outcome::Unit, Outcome::Unit) => true,
             (Outcome::Int(a), Outcome::Int(b)) => a == b,
             (Outcome::Float(a), Outcome::Float(b)) => a == b,
+            (Outcome::F32(a), Outcome::F32(b)) => a == b,
             (Outcome::Bool(a), Outcome::Bool(b)) => a == b,
             (Outcome::Fault(a), Outcome::Fault(b)) => a == b,
             _ => false,
@@ -269,7 +278,10 @@ impl Harness {
                 matches!(p, colibri_check::types::Ty::Adt(id, _)
                     if colibri_check::types::is_buffer_family(*id))
             });
-            if views || sig.params.len() > 3 {
+            // An `f32` has no direct shape in `invoke` (a trampoline loads it from its word).
+            let single = sig.ret == colibri_check::types::Ty::F32
+                || sig.params.contains(&colibri_check::types::Ty::F32);
+            if views || sig.params.len() > 3 || single {
                 trampolines.insert(l.fn_id, define_trampoline(&mut module, l.func, &l.symbol));
             }
         }
@@ -325,7 +337,9 @@ impl Harness {
             .iter()
             .map(|a| match a {
                 Arg::Int(i) => CoValue::Int(*i),
+                Arg::U64(u) => CoValue::U64(*u),
                 Arg::Float(f) => CoValue::Float(*f),
+                Arg::F32(f) => CoValue::F32(*f),
                 Arg::Bool(b) => CoValue::Bool(*b),
                 other => panic!("an argument the message tests do not use: {other:?}"),
             })
@@ -353,7 +367,9 @@ impl Harness {
             .iter()
             .map(|a| match a {
                 Arg::Int(i) => CoValue::Int(*i),
+                Arg::U64(u) => CoValue::U64(*u),
                 Arg::Float(f) => CoValue::Float(*f),
+                Arg::F32(f) => CoValue::F32(*f),
                 Arg::Bool(b) => CoValue::Bool(*b),
                 Arg::Ref(v) => v.clone(),
                 Arg::Buf(b) => CoValue::Buf(Rc::clone(b)),
@@ -363,7 +379,9 @@ impl Harness {
         match self.machine.call(&mut self.fiber, id, vals) {
             Ok(CoValue::Unit) => (Outcome::Unit, None),
             Ok(CoValue::Int(i)) => (Outcome::Int(i), None),
+            Ok(CoValue::U64(u)) => (Outcome::Int(u as i64), None),
             Ok(CoValue::Float(f)) => (Outcome::Float(f.to_bits()), None),
+            Ok(CoValue::F32(f)) => (Outcome::F32(f.to_bits()), None),
             Ok(CoValue::Bool(b)) => (Outcome::Bool(b), None),
             Ok(other) => panic!("a result the tests do not compare: {other:?}"),
             Err(p) => {
@@ -446,7 +464,10 @@ impl Harness {
             .iter()
             .flat_map(|a| match a {
                 Arg::Int(i) => vec![Raw::I(*i as u64)],
+                Arg::U64(u) => vec![Raw::I(*u)],
                 Arg::Float(f) => vec![Raw::F(*f)],
+                // The trampoline loads the low 4 bytes of the word as an `f32`.
+                Arg::F32(f) => vec![Raw::I(u64::from(f.to_bits()))],
                 Arg::Bool(b) => vec![Raw::I(u64::from(*b))],
                 Arg::Ref(CoValue::Obj(o)) => vec![Raw::I(Rc::as_ptr(o) as usize as u64)],
                 // An interface value: compiled code gets the class object it wraps.
@@ -501,10 +522,9 @@ impl Harness {
             }
             match ret_ty {
                 colibri_check::types::Ty::Unit => Outcome::Unit,
-                colibri_check::types::Ty::Int(colibri_check::types::IntTy::I64) => {
-                    Outcome::Int(ret[0] as i64)
-                }
+                colibri_check::types::Ty::Int(_) => Outcome::Int(ret[0] as i64),
                 colibri_check::types::Ty::Float => Outcome::Float(ret[0]),
+                colibri_check::types::Ty::F32 => Outcome::F32(ret[0] as u32),
                 colibri_check::types::Ty::Bool => Outcome::Bool(ret[0] & 0xff != 0),
                 other => panic!("a result the tests do not compare: {other:?}"),
             }
@@ -640,6 +660,7 @@ pub(super) fn fault_code(message: &str) -> Option<u32> {
     } else if message.contains("is empty")
         || message.contains("must have the same length")
         || message.contains("negative exponent")
+        || (message.starts_with("shift by ") && message.contains("is out of range for"))
     {
         FAULT_INTRINSIC
     } else if message.contains("does not fit in") || message.contains("cannot convert `nan`") {
@@ -665,7 +686,7 @@ unsafe fn invoke(
     ret: &colibri_check::types::Ty,
 ) -> Outcome {
     use Raw::{F, I};
-    use colibri_check::types::{IntTy, Ty};
+    use colibri_check::types::Ty;
     macro_rules! shapes {
         ($r:ty) => {
             match args {
@@ -740,7 +761,7 @@ unsafe fn invoke(
                 shapes!(());
                 Outcome::Unit
             }
-            Ty::Int(IntTy::I64) => Outcome::Int(shapes!(u64) as i64),
+            Ty::Int(_) => Outcome::Int(shapes!(u64) as i64),
             Ty::Float => Outcome::Float(shapes!(f64).to_bits()),
             // Only the low byte of the register is the value.
             Ty::Bool => Outcome::Bool(shapes!(u64) & 0xff != 0),

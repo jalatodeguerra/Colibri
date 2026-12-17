@@ -152,11 +152,15 @@ const SRC: &str = r#"
 class Small { x: float, n: int }
 class Big { a: float, n: int, ok: bool, xs: List[float], b: Buffer[float], s: Atomic[int], p: ParamValues }
 class Mut { a: float, b: float, c: float }
+class Wide { f: f32, n: i32, d: u64, ok: bool }
 fn make_small() -> Small { return Small { x: 1.5, n: 2 } }
 fn make_big() -> Big {
     return Big { a: 1.5, n: 2, ok: true, xs: [1.0, 2.0, 3.0], b: Buffer[float](4), s: Atomic[int](1), p: ParamValues(3) }
 }
 fn make_list() -> List[float] { return [1.0, 2.0, 3.0] }
+fn make_wide() -> Wide { return Wide { f: f32(1.5), n: i32(-3), d: u64(9), ok: true } }
+fn make_flist() -> List[f32] { return [f32(1.0), f32(2.5), f32(3.0)] }
+fn make_ulist() -> List[u64] { return [u64(4), u64(5), u64(6)] }
 fn make_mut() -> Mut { return Mut { a: 1.0, b: 2.0, c: 3.0 } }
 fn make_atomic() -> Atomic[int] { return Atomic[int](5) }
 fn make_params() -> ParamValues { return ParamValues(3) }
@@ -182,6 +186,14 @@ fn buf_set(b: Buffer[float], i: int, v: float) { b[i] = v }
 fn f32_get(b: Buffer[f32], i: int) -> float { return float(b[i]) }
 fn f32_set(b: Buffer[f32], i: int, v: float) { b[i] = f32(v) }
 fn u8_get(b: Buffer[u8], i: int) -> int { return b[i] }
+fn wide_f(c: Wide) -> f32 { return c.f }
+fn wide_f_set(c: Wide, v: f32) { c.f = v }
+fn wide_n(c: Wide) -> i32 { return c.n }
+fn wide_d_set(c: Wide, v: u64) { c.d = v }
+fn wide_ok(c: Wide) -> bool { return c.ok }
+fn flist_get(l: List[f32], i: int) -> f32 { return l[i] }
+fn flist_set(l: List[f32], i: int, v: f32) { l[i] = v }
+fn ulist_get(l: List[u64], i: int) -> u64 { return l[i] }
 fn leaf(c: Small) -> float { return c.x }
 fn middle(c: Small) -> float { return leaf(c) + 1.0 }
 fn top(c: Small) -> float { return middle(c) + leaf(c) }
@@ -327,6 +339,102 @@ fn a_list_element_read_is_the_length_the_pointer_and_the_payload() {
             w(8, el),
             Ev::Exit
         ]
+    );
+}
+
+/// A field (of a class with a block) or an element of `f32` is a four-byte payload at
+/// `value.narrow`, a `bool` one byte, and every other scalar (the integer types included: they
+/// are an `i64` register, and `u64` its bits) the eight bytes of `value.word`: the hook of each
+/// is the width of its access.
+#[test]
+fn a_four_byte_field_or_element_is_hooked_at_four_bytes_and_a_byte_at_one() {
+    let mut h = build();
+    let c = ct();
+    let o = made(&mut h, "make_wide");
+    let base = addr_of(&o);
+    // The class has a block: the pointer to it is read first, then the payload.
+    let ptr_at = base + c.class_fields as usize;
+    let at = |i: i32, off: i32| word(ptr_at) + (i * c.value_size + off) as usize;
+    let frozen = base + c.class_frozen as usize;
+    let (out, log, _) = record(&h, "wide_f", &[Arg::Ref(o.clone())]);
+    assert_eq!(out, Outcome::F32(1.5f32.to_bits()));
+    assert_eq!(
+        shape(&log),
+        [entry(), r(8, ptr_at), r(4, at(0, c.value_narrow)), Ev::Exit]
+    );
+    let (_, log, _) = record(&h, "wide_f_set", &[Arg::Ref(o.clone()), Arg::F32(2.0)]);
+    assert_eq!(
+        shape(&log),
+        [
+            entry(),
+            r(1, frozen),
+            r(8, ptr_at),
+            w(4, at(0, c.value_narrow)),
+            Ev::Exit
+        ]
+    );
+    let (out, log, _) = record(&h, "wide_n", &[Arg::Ref(o.clone())]);
+    assert_eq!(out, Outcome::Int(-3));
+    assert_eq!(
+        shape(&log),
+        [entry(), r(8, ptr_at), r(8, at(1, c.value_word)), Ev::Exit]
+    );
+    let (_, log, _) = record(&h, "wide_d_set", &[Arg::Ref(o.clone()), Arg::U64(u64::MAX)]);
+    assert_eq!(
+        shape(&log),
+        [
+            entry(),
+            r(1, frozen),
+            r(8, ptr_at),
+            w(8, at(2, c.value_word)),
+            Ev::Exit
+        ]
+    );
+    let (out, log, _) = record(&h, "wide_ok", &[Arg::Ref(o.clone())]);
+    assert_eq!(out, Outcome::Bool(true));
+    assert_eq!(
+        shape(&log),
+        [entry(), r(8, ptr_at), r(1, at(3, c.value_byte)), Ev::Exit]
+    );
+    // The elements of a list: the length, the pointer, the payload at its own width.
+    let l = made(&mut h, "make_flist");
+    let base = addr_of(&l);
+    let (len_at, ptr_at) = (base + c.list_len as usize, base + c.list_ptr as usize);
+    let el = word(ptr_at) + (c.value_size + c.value_narrow) as usize;
+    let (out, log, _) = record(&h, "flist_get", &[Arg::Ref(l.clone()), Arg::Int(1)]);
+    assert_eq!(out, Outcome::F32(2.5f32.to_bits()));
+    assert_eq!(
+        shape(&log),
+        [entry(), r(8, len_at), r(8, ptr_at), r(4, el), Ev::Exit]
+    );
+    let guard_at = base + c.list_guard as usize;
+    let counters = word(guard_at) + (c.rc_data + c.guard_iterations) as usize;
+    let (_, log, _) = record(
+        &h,
+        "flist_set",
+        &[Arg::Ref(l.clone()), Arg::Int(1), Arg::F32(7.0)],
+    );
+    assert_eq!(
+        shape(&log),
+        [
+            entry(),
+            r(8, guard_at),
+            r(8, counters),
+            r(8, len_at),
+            r(8, ptr_at),
+            w(4, el),
+            Ev::Exit
+        ]
+    );
+    let l = made(&mut h, "make_ulist");
+    let ptr_at = addr_of(&l) + c.list_ptr as usize;
+    let el = word(ptr_at) + (2 * c.value_size + c.value_word) as usize;
+    let (out, log, _) = record(&h, "ulist_get", &[Arg::Ref(l.clone()), Arg::Int(2)]);
+    assert_eq!(out, Outcome::Int(6));
+    assert_eq!(log.last(), Some(&Ev::Exit));
+    assert!(
+        log.contains(&r(8, el)),
+        "a u64 element is read at 8 bytes: {log:?}"
     );
 }
 

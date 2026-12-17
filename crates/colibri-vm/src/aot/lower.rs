@@ -15,7 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use colibri_check::hir::{
-    Builtin, CmpOp, FnId, GlobalId, HostFnId, Lit, MathFn, Num, NumMethod, TypeDefKind,
+    ArithOp, BinOp, Builtin, CmpOp, FnId, GlobalId, HostFnId, Lit, MathFn, Num, NumMethod, Operand,
+    TypeDefKind, UnOp,
 };
 use colibri_check::types::{IntTy, TypeId};
 use colibri_core::buf::ElemKind;
@@ -34,6 +35,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
 
+mod int;
 mod vector;
 
 use super::ConstSite;
@@ -124,6 +126,30 @@ fn el_size(el: ElemKind) -> i64 {
 /// `u64`).
 fn int_range(ty: IntTy) -> (i64, i64) {
     (ty.min() as i64, ty.max() as i64)
+}
+
+/// The signed condition of a comparison.
+fn signed_cc(c: CmpOp) -> IntCC {
+    match c {
+        CmpOp::Eq => IntCC::Equal,
+        CmpOp::Ne => IntCC::NotEqual,
+        CmpOp::Lt => IntCC::SignedLessThan,
+        CmpOp::Le => IntCC::SignedLessThanOrEqual,
+        CmpOp::Gt => IntCC::SignedGreaterThan,
+        CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
+    }
+}
+
+/// The unsigned condition of a comparison (of `bool`s and `u64`s).
+fn unsigned_cc(c: CmpOp) -> IntCC {
+    match c {
+        CmpOp::Eq => IntCC::Equal,
+        CmpOp::Ne => IntCC::NotEqual,
+        CmpOp::Lt => IntCC::UnsignedLessThan,
+        CmpOp::Le => IntCC::UnsignedLessThanOrEqual,
+        CmpOp::Gt => IntCC::UnsignedGreaterThan,
+        CmpOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
+    }
 }
 
 /// The kind of the value an `Atomic[T]` holds.
@@ -938,6 +964,11 @@ impl<'a, 'b> Em<'a, 'b> {
     fn num_method(&mut self, m: NumMethod, num: Num, args: &[Value], pc: usize) -> Value {
         let sl = self.ct.slots;
         let a = args[0];
+        match num {
+            Num::F32 => return self.f32_method(m, args, pc),
+            Num::Int(ty) if ty != IntTy::I64 => return self.int_method(m, ty, args, pc),
+            _ => {}
+        }
         if num == Num::Float {
             return match m {
                 NumMethod::Abs => self.b.ins().fabs(a),
@@ -1066,6 +1097,7 @@ impl<'a, 'b> Em<'a, 'b> {
         let v = match k {
             Kind::Float => self.ld(F64, flags(), base, off + ct.value_word),
             Kind::Int => self.ld(I64, flags(), base, off + ct.value_word),
+            Kind::F32 => self.ld(F32, flags(), base, off + ct.value_narrow),
             Kind::Bool => self.ld(I8, flags(), base, off + ct.value_byte),
             Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) | Kind::Slot(_) => {
                 let w = self.ld(I64, flags(), base, off + ct.value_word);
@@ -1092,7 +1124,6 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.set_parts(d, k, &[ptr, len, frozen]);
                 return;
             }
-            Kind::F32 => unreachable!("an `f32` is never a field or an element"),
             Kind::Unit | Kind::Lit(_) => return,
         };
         self.set(d, k, v);
@@ -1104,6 +1135,7 @@ impl<'a, 'b> Em<'a, 'b> {
         let ct = self.ct;
         let at = match k {
             Kind::Float | Kind::Int => off + ct.value_word,
+            Kind::F32 => off + ct.value_narrow,
             Kind::Bool => off + ct.value_byte,
             _ => unreachable!("only scalars are written"),
         };
@@ -1746,6 +1778,19 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.fault_if(bad, FAULT_CONVERT, pc, &[]);
                 x
             }
+            Conv::IntToU64 => {
+                let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, x, 0);
+                self.fault_if(neg, FAULT_CONVERT, pc, &[]);
+                x
+            }
+            Conv::U64ToInt(ty) => {
+                let (_, max) = int_range(ty);
+                let over = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, x, max);
+                self.fault_if(over, FAULT_CONVERT, pc, &[]);
+                x
+            }
+            Conv::U64ToFloat => self.b.ins().fcvt_from_uint(F64, x),
+            Conv::U64ToF32 => self.b.ins().fcvt_from_uint(F32, x),
             Conv::FloatToInt(ty) => self.float_to_int(x, ty, pc),
             Conv::F32ToInt(ty) => {
                 let wide = self.b.ins().fpromote(F64, x);
@@ -1777,7 +1822,11 @@ impl<'a, 'b> Em<'a, 'b> {
         let ok = self.b.ins().band(low, high);
         let bad = self.b.ins().bxor_imm_s(ok, 1);
         self.fault_if(bad, FAULT_CONVERT, pc, &[]);
-        self.b.ins().fcvt_to_sint_sat(I64, x)
+        if ty == IntTy::U64 {
+            self.b.ins().fcvt_to_uint_sat(I64, x)
+        } else {
+            self.b.ins().fcvt_to_sint_sat(I64, x)
+        }
     }
 
     // ---- the blocks ----
@@ -1901,6 +1950,10 @@ impl<'a, 'b> Em<'a, 'b> {
                     let v = self.b.ins().iconst(I64, *i);
                     self.set(d, &Kind::Int, v);
                 }
+                CoValue::U64(u) => {
+                    let v = self.b.ins().iconst(I64, *u as i64);
+                    self.set(d, &Kind::Int, v);
+                }
                 CoValue::Float(f) => {
                     let v = self.b.ins().f64const(*f);
                     self.set(d, &Kind::Float, v);
@@ -2002,20 +2055,84 @@ impl<'a, 'b> Em<'a, 'b> {
             Op::LeI { d, a, b } => icmp!(d, a, b, IntCC::SignedLessThanOrEqual),
             Op::EqI { d, a, b } => icmp!(d, a, b, IntCC::Equal),
             Op::NeI { d, a, b } => icmp!(d, a, b, IntCC::NotEqual),
-            // A comparison of two `bool`s (0 or 1: `false < true`), which the bytecode compiler
-            // leaves to the generic operator.
+            // The operators the bytecode compiler leaves to the generic instruction: a comparison
+            // of two `bool`s (0 or 1: `false < true`), of two `f32`s or two `u64`s, the arithmetic
+            // of every type but `int` and `float` (and a `float`'s `%`), and the bit operations.
             Op::Binary { d, a, b } => {
-                let cc = match self.an.bool_compare(pc)? {
-                    CmpOp::Eq => IntCC::Equal,
-                    CmpOp::Ne => IntCC::NotEqual,
-                    CmpOp::Lt => IntCC::UnsignedLessThan,
-                    CmpOp::Le => IntCC::UnsignedLessThanOrEqual,
-                    CmpOp::Gt => IntCC::UnsignedGreaterThan,
-                    CmpOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
-                };
                 let (x, y) = (self.get(st, a), self.get(st, b));
-                let v = self.b.ins().icmp(cc, x, y);
-                self.set(d, &Kind::Bool, v);
+                match self.an.binary_op(pc)? {
+                    BinOp::Cmp(c, Operand::Bool) => {
+                        let v = self.b.ins().icmp(unsigned_cc(c), x, y);
+                        self.set(d, &Kind::Bool, v);
+                    }
+                    BinOp::Cmp(c, Operand::Int(ty)) => {
+                        let cc = if ty.is_signed() || ty.bits() < 64 {
+                            signed_cc(c)
+                        } else {
+                            unsigned_cc(c)
+                        };
+                        let v = self.b.ins().icmp(cc, x, y);
+                        self.set(d, &Kind::Bool, v);
+                    }
+                    BinOp::Cmp(c, Operand::F32) => {
+                        // Rust's operators on `f32`: false for every compare with a `nan`, but `!=`.
+                        let cc = match c {
+                            CmpOp::Eq => FloatCC::Equal,
+                            CmpOp::Ne => FloatCC::NotEqual,
+                            CmpOp::Lt => FloatCC::LessThan,
+                            CmpOp::Le => FloatCC::LessThanOrEqual,
+                            CmpOp::Gt => FloatCC::GreaterThan,
+                            CmpOp::Ge => FloatCC::GreaterThanOrEqual,
+                        };
+                        let v = self.b.ins().fcmp(cc, x, y);
+                        self.set(d, &Kind::Bool, v);
+                    }
+                    BinOp::Arith(op, Num::Int(ty)) => {
+                        let v = self.int_arith(op, ty, x, y, pc);
+                        self.set(d, &Kind::Int, v);
+                    }
+                    BinOp::Arith(op, Num::F32) => {
+                        let v = match op {
+                            ArithOp::Add => self.b.ins().fadd(x, y),
+                            ArithOp::Sub => self.b.ins().fsub(x, y),
+                            ArithOp::Mul => self.b.ins().fmul(x, y),
+                            ArithOp::Div => self.b.ins().fdiv(x, y),
+                            ArithOp::Rem => self.float_rem(x, y, true),
+                        };
+                        self.set(d, &Kind::F32, v);
+                    }
+                    BinOp::Arith(ArithOp::Rem, Num::Float) => {
+                        let v = self.float_rem(x, y, false);
+                        self.set(d, &Kind::Float, v);
+                    }
+                    BinOp::Bit(op, ty) => {
+                        let v = self.int_bit(op, ty, x, y, pc);
+                        self.set(d, &Kind::Int, v);
+                    }
+                    other => return Err(format!("the operator {other:?}")),
+                }
+            }
+            Op::Unary { d, a, site } => {
+                let x = self.get(st, a);
+                match self.an.unary_op(site)? {
+                    UnOp::Neg(Num::Int(ty)) => {
+                        let v = self.int_neg(ty, x, pc);
+                        self.set(d, &Kind::Int, v);
+                    }
+                    UnOp::BitNot(ty) => {
+                        let v = self.int_not(ty, x);
+                        self.set(d, &Kind::Int, v);
+                    }
+                    UnOp::Neg(Num::F32) => {
+                        let v = self.b.ins().fneg(x);
+                        self.set(d, &Kind::F32, v);
+                    }
+                    UnOp::Neg(Num::Float) => {
+                        let v = self.b.ins().fneg(x);
+                        self.set(d, &Kind::Float, v);
+                    }
+                    other => return Err(format!("the operator {other:?}")),
+                }
             }
             Op::AddF { d, a, b } => fbin!(d, a, b, fadd),
             Op::SubF { d, a, b } => {
@@ -2185,6 +2302,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 let c = match self.an.test_lit(site)? {
                     Lit::Bool(b) => self.b.ins().icmp_imm_s(IntCC::Equal, x, i64::from(*b)),
                     Lit::Int(i) => self.b.ins().icmp_imm_s(IntCC::Equal, x, *i),
+                    Lit::U64(u) => self.b.ins().icmp_imm_s(IntCC::Equal, x, *u as i64),
                     other => return Err(format!("a pattern on the literal {other:?}")),
                 };
                 let (pass, fail) = (self.block(eff.succs[0]), self.block(eff.succs[1]));

@@ -14,7 +14,7 @@ use super::tests::{Arg, Harness, Outcome};
 
 // ---- conversions ----
 
-/// The integer types a register holds (`u64` has no kind of its own yet).
+/// The integer types a register holds (`u64` is its 64 bits).
 const TYPES: [(&str, IntTy); 7] = [
     ("i8", IntTy::I8),
     ("i16", IntTy::I16),
@@ -255,17 +255,23 @@ fn float_to_int_truncates_toward_zero_and_faults_at_the_edges() {
     assert_eq!(run("s2u8", 255.999_999_99), Err(FAULT_CONVERT));
 }
 
-/// A conversion to or from `u64` has no compiled form yet (a `u64` is a `Value::U64`, M2): the
-/// refusal names the function and the line.
+/// A conversion to or from `u64` is compiled: the interpreter's value is the same 64 bits.
 #[test]
-fn a_conversion_with_u64_is_refused() {
-    let src = "fn f(x: float) -> int {\n    let y = u64(x)\n    return 1\n}\n";
-    match Harness::try_new(src, &["f"]) {
-        Err(Error::Refused(r)) => {
-            assert_eq!((r.function.as_str(), r.line), ("f", 2));
-            assert!(r.reason.contains("u64"), "{}", r.reason);
-        }
-        other => panic!("{:?}", other.map(|_| ())),
+fn a_conversion_with_u64_is_compiled() {
+    let src = "fn f(x: float) -> float {\n    let y = u64(x)\n    return float(y)\n}\n";
+    let mut h = Harness::new(src, &["f"]);
+    for x in [
+        0.0,
+        1.5,
+        -3.0,
+        9.3e18,
+        1.0e19,
+        18_446_744_073_709_549_568.0,
+        1.8446744073709552e19,
+        1e30,
+        f64::NAN,
+    ] {
+        h.check("f", &[Arg::Float(x)]);
     }
 }
 

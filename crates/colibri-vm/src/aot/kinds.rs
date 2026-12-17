@@ -15,7 +15,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use colibri_check::hir::{
-    BinOp, Builtin, CmpOp, FnId, GlobalId, HostFnId, Lit, Operand, Program, TypeDefKind,
+    BinOp, Builtin, FnId, GlobalId, HostFnId, Lit, Num, Operand, Program, TypeDefKind, UnOp,
 };
 use colibri_check::types::{IntTy, Ty, TypeId};
 use colibri_core::buf::ElemKind;
@@ -30,14 +30,17 @@ pub(super) type Reg = u16;
 pub(super) enum Kind {
     /// `()`: no value, no machine representation.
     Unit,
-    /// `int`: an `i64`.
+    /// `int`: an `i64`. Every integer type has this kind (design 6.2, `NarrowNum`): a narrow one
+    /// (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`) is its value sign- or zero-extended to an `i64`
+    /// (the same bits as the interpreter's `Value::Int`), and a `u64` is its 64 bits (the
+    /// interpreter's `Value::U64`). The width and the signedness are not in the register but in
+    /// the instruction: every operation of the bytecode that is not an `int`'s own carries its
+    /// type in a [`Site`], and the range checks are made there.
     Int,
     /// `float`: an `f64`.
     Float,
-    /// `f32`: an `f32`. Only a register has it, between the load of an element of an `f32`
-    /// buffer (or a constant, or a conversion) and its store or its widening: there are no
-    /// operations on it, and no parameter, field, list element or result of this kind (the
-    /// `f32` of M2).
+    /// `f32`: an `f32`, in a register, a parameter, a result, a field (the 4 bytes at
+    /// `value.narrow` of its `Value`) and a list element.
     F32,
     /// `bool`: one byte, 0 or 1.
     Bool,
@@ -215,8 +218,9 @@ pub(super) fn ring_fields(p: &Program, id: TypeId) -> Result<Vec<Kind>, String> 
 
 pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
     Ok(match ty {
-        Ty::Int(IntTy::I64) => Kind::Int,
+        Ty::Int(_) => Kind::Int,
         Ty::Float => Kind::Float,
+        Ty::F32 => Kind::F32,
         Ty::Bool => Kind::Bool,
         Ty::Unit => Kind::Unit,
         Ty::Adt(id, args) if colibri_check::types::is_buffer_family(*id) => {
@@ -234,14 +238,6 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
                     ));
                 }
             }
-        }
-        Ty::F32 => {
-            return Err(
-                "`f32` has no compiled form as a value of its own yet: it exists in \
-                 compiled code only between the load of an element of an `f32` buffer and its \
-                 store or its widening to `float` (M2 of the plan)"
-                    .to_string(),
-            );
         }
         // A `Value::Sync` handle, not a class object: `ParamValues` has no type arguments and
         // would otherwise pass as `Kind::Obj`, a `ClassObj` that it is not.
@@ -554,6 +550,8 @@ pub(super) struct FnInfo<'a> {
     pub uses_table: bool,
     /// The line of each instruction (0: none).
     pub lines: Vec<u32>,
+    /// The line of the declaration (where a fault at the entry is reported).
+    pub decl_line: u32,
 }
 
 fn rd(st: &[Slot], r: Reg) -> Result<&Kind, String> {
@@ -661,6 +659,7 @@ impl<'a> FnInfo<'a> {
             shims: BTreeSet::new(),
             uses_table: false,
             lines,
+            decl_line: line_of(def.span),
         })
     }
 
@@ -723,7 +722,7 @@ impl<'a> FnInfo<'a> {
         }
         let k = kind_of(self.prog, &def.ty)
             .map_err(|e| format!("the module value `{}`: {e}", def.name))?;
-        let scalar = matches!(k, Kind::Int | Kind::Float | Kind::Bool);
+        let scalar = matches!(k, Kind::Int | Kind::Float | Kind::F32 | Kind::Bool);
         let ok = match &k {
             _ if scalar => true,
             Kind::Obj(_) => def.constant,
@@ -731,7 +730,12 @@ impl<'a> FnInfo<'a> {
                 def.constant
                     && matches!(
                         **inner,
-                        Kind::Int | Kind::Float | Kind::Bool | Kind::Obj(_) | Kind::List(_)
+                        Kind::Int
+                            | Kind::Float
+                            | Kind::F32
+                            | Kind::Bool
+                            | Kind::Obj(_)
+                            | Kind::List(_)
                     )
             }
             _ => false,
@@ -749,15 +753,24 @@ impl<'a> FnInfo<'a> {
         }
     }
 
-    /// The comparison of the `Binary` at `pc`, which must be one of two `bool`s: the bytecode
-    /// compiler emits a typed instruction for every comparison of `int`s and `float`s
-    /// (`binary_regs`), and the other operators and operand kinds (strings, bit operations,
-    /// narrow integers, user operators) have no compiled form.
-    pub fn bool_compare(&self, pc: usize) -> Result<CmpOp, String> {
+    /// The operator of the `Binary` at `pc`: the bytecode compiler emits a typed instruction for
+    /// the arithmetic and the comparisons of `int`s and `float`s (`binary_regs`), and this
+    /// generic one for the rest. Compiled code has a form for the arithmetic of the other integer
+    /// types and of `f32` (and a `float`'s `%`), the bit operations, and the comparisons of two
+    /// `bool`s, two `f32`s and two `u64`s; the others (strings, user operators, `is`,
+    /// structural comparisons) have none.
+    pub fn binary_op(&self, pc: usize) -> Result<BinOp, String> {
         match self.site_after(pc)? {
-            Site::Binary(BinOp::Cmp(op, Operand::Bool)) => Ok(*op),
-            Site::Binary(other) => Err(format!("the operator {other:?}")),
+            Site::Binary(op) => Ok(*op),
             _ => Err("an operator instruction without its operator".into()),
+        }
+    }
+
+    /// The operator of the `Unary` at `site`.
+    pub fn unary_op(&self, site: u16) -> Result<UnOp, String> {
+        match self.chunk.sites.get(usize::from(site)) {
+            Some(Site::Unary(op)) => Ok(*op),
+            _ => Err("a unary operation without its operator".into()),
         }
     }
 
@@ -1098,7 +1111,7 @@ impl<'a> FnInfo<'a> {
             Op::LoadBool { d, .. } => defs.push((d, Bool)),
             Op::LoadInt { d, .. } => defs.push((d, Int)),
             Op::LoadK { d, k } => match self.chunk.consts.get(k as usize) {
-                Some(CoValue::Int(_)) => defs.push((d, Int)),
+                Some(CoValue::Int(_) | CoValue::U64(_)) => defs.push((d, Int)),
                 Some(CoValue::Float(_)) => defs.push((d, Float)),
                 Some(CoValue::F32(_)) => defs.push((d, Kind::F32)),
                 Some(CoValue::Bool(_)) => defs.push((d, Bool)),
@@ -1164,11 +1177,31 @@ impl<'a> FnInfo<'a> {
                 defs.push((d, Bool));
             }
             Op::Binary { d, a, b } => {
-                self.bool_compare(pc)?;
-                need(st, a, &Bool)?;
-                need(st, b, &Bool)?;
-                defs.push((d, Bool));
+                let (ka, kb, out) = match self.binary_op(pc)? {
+                    BinOp::Cmp(_, Operand::Bool) => (Bool, Bool, Bool),
+                    BinOp::Cmp(_, Operand::F32) => (Kind::F32, Kind::F32, Bool),
+                    BinOp::Cmp(_, Operand::Int(_)) => (Int, Int, Bool),
+                    BinOp::Arith(_, Num::Int(_)) => (Int, Int, Int),
+                    BinOp::Arith(_, Num::F32) => (Kind::F32, Kind::F32, Kind::F32),
+                    BinOp::Arith(_, Num::Float) => (Float, Float, Float),
+                    // The count of a shift is an integer of any type.
+                    BinOp::Bit(..) => (Int, Int, Int),
+                    other => return Err(format!("the operator {other:?}")),
+                };
+                need(st, a, &ka)?;
+                need(st, b, &kb)?;
+                defs.push((d, out));
                 succs = vec![pc + 2];
+            }
+            Op::Unary { d, a, site } => {
+                let (ka, out) = match self.unary_op(site)? {
+                    UnOp::Neg(Num::Int(_)) | UnOp::BitNot(_) => (Int, Int),
+                    UnOp::Neg(Num::F32) => (Kind::F32, Kind::F32),
+                    UnOp::Neg(Num::Float) => (Float, Float),
+                    other => return Err(format!("the operator {other:?}")),
+                };
+                need(st, a, &ka)?;
+                defs.push((d, out));
             }
             Op::Jmp { off } => succs = vec![jt(i64::from(off))],
             Op::JmpIf { r, off } | Op::JmpIfNot { r, off } => {
@@ -1216,7 +1249,7 @@ impl<'a> FnInfo<'a> {
                         }
                     };
                 }
-                Lit::Int(_) => {
+                Lit::Int(_) | Lit::U64(_) => {
                     need(st, r, &Int)?;
                     succs = vec![pc + 2, next];
                 }
@@ -1478,7 +1511,7 @@ impl<'a> FnInfo<'a> {
             Op::ListSetAt { l, i, v } => {
                 need(st, i, &Int)?;
                 let el = Self::element(st, l)?;
-                if !matches!(el, Int | Float | Bool) {
+                if !matches!(el, Int | Float | Kind::F32 | Bool) {
                     return Err(format!(
                         "a write of {el} into a list (a reference write may free)"
                     ));
@@ -1506,7 +1539,7 @@ impl<'a> FnInfo<'a> {
                     return Err(format!("a field write of {}", rd(st, a)?));
                 };
                 let want = field_kind(self.prog, *t, idx)?;
-                if !matches!(want, Int | Float | Bool) {
+                if !matches!(want, Int | Float | Kind::F32 | Bool) {
                     return Err(format!(
                         "a write of a {want} field (a reference write may free)"
                     ));

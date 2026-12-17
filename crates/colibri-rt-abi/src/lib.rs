@@ -47,7 +47,11 @@ use core::mem::{offset_of, size_of};
 /// release and acquire annotations (`__tsan_release(addr)`, `__tsan_acquire(addr)`) that a
 /// hook-mode object calls around the index accesses of a `Ring`, which are atomic instructions
 /// TSan cannot see. The Rust side of the ring uses real atomics, so the annotations pair with them.
-pub const IOBLOCK_ABI: u32 = 6;
+///
+/// 7: one more math slot (`slot::FMOD`, row 9 part 3): `x % y` of two `float`s and of two `f32`s
+/// (widened), the `libm` crate's `fmod`. The integer types other than `int` and `f32` as values of
+/// compiled code add no field and no other slot.
+pub const IOBLOCK_ABI: u32 = 7;
 
 /// The loop budget of one call, as the compiler derives it for an entry (design 7.4.4):
 /// `base + per_frame * frames + per_event * events`, at most `max`. The object record holds one
@@ -238,7 +242,8 @@ pub struct TransportBlock {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConstEntry {
-    /// [`CONST_INT`], [`CONST_FLOAT`], [`CONST_BOOL`] or [`CONST_OBJ`].
+    /// [`CONST_INT`], [`CONST_FLOAT`], [`CONST_BOOL`], [`CONST_OBJ`], [`CONST_F32`] or
+    /// [`CONST_U64`].
     pub kind: u32,
     /// The value's bits (`int`: the `i64`; `float`: `f64::to_bits`; `bool`: 0 or 1), or the
     /// address of an object or list of the instance's private frozen copies (which the instance
@@ -254,6 +259,10 @@ pub const CONST_FLOAT: u32 = 1;
 pub const CONST_BOOL: u32 = 2;
 /// [`ConstEntry::kind`] of a class object or a list (a private frozen copy).
 pub const CONST_OBJ: u32 = 3;
+/// [`ConstEntry::kind`] of an `f32`: its bits in the low 4 bytes of the payload.
+pub const CONST_F32: u32 = 4;
+/// [`ConstEntry::kind`] of a `u64`: its 64 bits (the other integer types are [`CONST_INT`]).
+pub const CONST_U64: u32 = 5;
 
 /// The function-pointer table of the runtime functions compiled code may call (7.4.5): `fns[slot]`
 /// for the slot numbers of [`slot`], which [`IOBLOCK_ABI`] fixes, and `n` entries in all. Compiled
@@ -407,8 +416,11 @@ pub mod slot {
     pub const LOG: u32 = 25;
     /// `math.gcd(a, b)`: may fault with `OVERFLOW` (`extern "C" fn(io, i64, i64) -> i64`).
     pub const GCD: u32 = 26;
+    /// `x % y` of two `float`s, the remainder of the division truncated toward zero (binary):
+    /// exact, with the sign of `x`; an `f32` operator widens both operands and narrows the result.
+    pub const FMOD: u32 = 27;
     /// One past the last slot the math range uses.
-    pub const MATH_END: u32 = 27;
+    pub const MATH_END: u32 = 28;
 
     /// The first slot of the buffer kernels (row 8), and of each range after it.
     pub const BUFFER: u32 = 64;
@@ -473,7 +485,7 @@ pub mod slot {
 
     /// Every named slot, `(layout name without the `io.` prefix, number)`, in slot order; the
     /// range starts follow. The names are what the layout contract records.
-    pub const NAMED: [(&str, u32); 48] = [
+    pub const NAMED: [(&str, u32); 49] = [
         ("rt.slot.sin", SIN),
         ("rt.slot.cos", COS),
         ("rt.slot.tan", TAN),
@@ -501,6 +513,7 @@ pub mod slot {
         ("rt.slot.fmax", FMAX),
         ("rt.slot.log", LOG),
         ("rt.slot.gcd", GCD),
+        ("rt.slot.fmod", FMOD),
         ("rt.slot.buf_fill", BUF_FILL),
         ("rt.slot.buf_copy", BUF_COPY),
         ("rt.slot.buf_scale", BUF_SCALE),
@@ -679,9 +692,10 @@ mod tests {
                 slot::FMIN,
                 slot::FMAX,
                 slot::LOG,
-                slot::GCD
+                slot::GCD,
+                slot::FMOD
             ],
-            [0, 18, 19, 22, 23, 24, 25, 26]
+            [0, 18, 19, 22, 23, 24, 25, 26, 27]
         );
         assert_eq!(
             [
@@ -713,7 +727,7 @@ mod tests {
             [192, 193, 194, 197, 198, 199, 202, 203, 204, 205, 206]
         );
         const { assert!(slot::TSAN_END <= 224) };
-        assert_eq!(IOBLOCK_ABI, 6);
+        assert_eq!(IOBLOCK_ABI, 7);
         assert_eq!(slot::name(slot::POW), Some("pow"));
         assert_eq!(slot::name(slot::HOST), None);
     }

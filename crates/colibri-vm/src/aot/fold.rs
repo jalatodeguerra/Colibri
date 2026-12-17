@@ -71,6 +71,41 @@ pub fn fold(prog: &Program, g: GlobalId) -> Option<Folded> {
     fold_global(prog, g, 0)
 }
 
+/// The length of module value `g` if it is a `const` list written as a literal (`[a, b, c]`, or
+/// another `const` that is one): known at build time because a `const` is never written, and a
+/// list has the length its literal gives. `None` for any other initialiser (a call, a `push`ed
+/// list) and for a `let`.
+pub fn list_len(prog: &Program, g: GlobalId) -> Option<u64> {
+    let mut g = g;
+    for _ in 0..MAX_DEPTH {
+        let def = prog.globals.get(g.0 as usize)?;
+        if !def.constant || def.mutable {
+            return None;
+        }
+        let b = &def.init.block;
+        if !b.stmts.is_empty() || !b.locals.is_empty() {
+            return None;
+        }
+        let mut e = b.tail.as_deref()?;
+        // Blocks that are only a tail expression.
+        while let ExprKind::Block(inner) = &e.kind {
+            if !inner.stmts.is_empty() || !inner.locals.is_empty() {
+                return None;
+            }
+            e = inner.tail.as_deref()?;
+        }
+        match &e.kind {
+            ExprKind::ListLit(elems) => return Some(elems.len() as u64),
+            ExprKind::Read(p) => match (&p.anchor, p.path.is_empty()) {
+                (Anchor::Global(next), true) => g = *next,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn fold_global(prog: &Program, g: GlobalId, depth: usize) -> Option<Folded> {
     let def = prog.globals.get(g.0 as usize)?;
     if !def.constant || def.mutable || depth > MAX_DEPTH {

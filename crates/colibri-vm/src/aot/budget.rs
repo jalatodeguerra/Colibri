@@ -18,6 +18,9 @@
 //! traced back to where they were made ([`Ctx::trace`]), in the function itself:
 //!
 //! * a literal (`0..4`, `while i < 8`, `let mut i = -50`) is a **constant**;
+//! * the length of a module `const` list written as a literal (`for x in TABLE`, with
+//!   `const TABLE = [0.5, 0.25]`; also a `const` that is another such `const`) is a **constant**:
+//!   a `const` is never written and a literal has the length it shows;
 //! * the result of a host function that the embedder named a source of frames or of events
 //!   ([`BudgetPolicy::frames_fns`], [`BudgetPolicy::events_fns`]: `module.name`), or the length of
 //!   a buffer when the policy says buffers are frame-long ([`BudgetPolicy::buffer_len`]), is that
@@ -25,8 +28,8 @@
 //!   negative, and the literal part is kept (`0..frames() + 2` runs twice when there are no
 //!   frames);
 //! * anything else (a parameter, a field, a `while true` with a `break`, a value that two paths
-//!   made differently, an operation the tracer does not know, a `for x in list`, whose length is
-//!   not known at build time) is **unknown**, and an unknown loop runs
+//!   made differently, an operation the tracer does not know, a `for x in list` whose list is
+//!   not a module `const` written as a literal) is **unknown**, and an unknown loop runs
 //!   [`BudgetPolicy::unknown_trip`] iterations in the estimate.
 //!
 //! The **start** must be known as well as the end: `for i in a..b` is charged `b - a`, which is
@@ -77,7 +80,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use colibri_check::hir::{FnId, Program};
+use colibri_check::hir::{FnId, GlobalId, Program};
 use colibri_rt_abi::BudgetHint;
 use colibri_rt_abi::hash::Sha256;
 
@@ -660,6 +663,31 @@ impl Ctx<'_, '_> {
                     }
                 }
                 None
+            }
+            // A `for x in list`: one step per item, so the count is the length, known when the
+            // list is a module `const` written as a literal. The compiler makes the list in a
+            // register of its own, holds it (`HoldIter`) and nothing writes it until the loop is
+            // left, so the three instructions before the head are the whole story: a straight
+            // line that nothing jumps into.
+            Op::Jmp { .. } => {
+                let Op::ForListNext { a, .. } = *self.an.code.get(head)? else {
+                    return None;
+                };
+                let pre = head.checked_sub(3)?;
+                let (Op::GetGlobal { d, g }, Op::LoadInt { d: pos, .. }, Op::HoldIter { r }) = (
+                    self.an.code[pre],
+                    self.an.code[pre + 1],
+                    self.an.code[pre + 2],
+                ) else {
+                    return None;
+                };
+                if d != a || r != a || pos != a + 1 {
+                    return None;
+                }
+                if self.jumps.iter().any(|&(_, to)| to > pre && to < head) {
+                    return None;
+                }
+                super::fold::list_len(self.prog, GlobalId(g)).map(Trip::constant)
             }
             _ => None,
         }

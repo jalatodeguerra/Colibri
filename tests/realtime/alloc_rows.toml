@@ -301,7 +301,7 @@ fn row() {
 id = "f32_and_i32_arithmetic"
 form = "f32 and i32 locals and arithmetic"
 status = "ok"
-since = "M2"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {

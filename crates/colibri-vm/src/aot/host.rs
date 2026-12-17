@@ -219,13 +219,19 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
             Lowering::Math(m)
         }
         None => {
-            if params
-                .iter()
-                .any(|k| !matches!(k, Kind::Int | Kind::Float | Kind::Bool))
+            // A shim takes `int`, `float` and `bool` and returns those or `()`: the host's
+            // binding has no `f32`, and no integer type narrower than `int` (nothing there would
+            // check the range of what it is given or gives back).
+            let plain = |t: &Ty| matches!(t, Ty::Int(IntTy::I64) | Ty::Float | Ty::Bool);
+            if !def.sig.params.iter().all(plain)
+                || !(plain(&def.sig.ret) || def.sig.ret == Ty::Unit)
+                || params
+                    .iter()
+                    .any(|k| !matches!(k, Kind::Int | Kind::Float | Kind::Bool))
                 || !matches!(ret, Kind::Unit | Kind::Int | Kind::Float | Kind::Bool)
             {
                 return Err(format!(
-                    "`{name}` takes or returns a kind a shim cannot: a shim has `int`, `float` \
+                    "`{name}` takes or returns a type a shim cannot: a shim has `int`, `float` \
                      and `bool` parameters and an `int`, `float`, `bool` or `()` result (a buffer \
                      or a view is three machine values, whose C signature comes with the \
                      bindings of a plug-in host package, not yet built)"
@@ -252,9 +258,9 @@ pub(super) fn math_fn_index(f: MathFn) -> usize {
 }
 
 /// A numeric method (`x.floor()`, `a.min(b)`) that compiled code lowers, with the kinds of its
-/// operands (the receiver first) and of its result: every method of a `float` and of an `int` that
-/// the `@realtime` pass admits (design 6.2: all but `checked_*`, whose success is a boxed
-/// `Option`). The narrow integer types and `f32` as values of their own are M2.
+/// operands (the receiver first) and of its result: every method of a `float`, an `f32` and an
+/// integer type that the `@realtime` pass admits (design 6.2: all but `checked_*`, whose success
+/// is a boxed `Option`).
 #[derive(Clone, Debug)]
 pub(super) struct NumCall {
     pub m: NumMethod,
@@ -279,20 +285,24 @@ pub(super) fn num_call(chunk: &Chunk, site: u16) -> Result<NumCall, String> {
         (Num::Float, M::IsNan) => (vec![Float], Bool),
         (Num::Float, M::Min | M::Max) => (vec![Float, Float], Float),
         (Num::Float, M::Clamp) => (vec![Float, Float, Float], Float),
-        (Num::Int(IntTy::I64), M::Abs) => (vec![Int], Int),
-        (
-            Num::Int(IntTy::I64),
-            M::Min | M::Max | M::WrappingAdd | M::WrappingSub | M::WrappingMul,
-        ) => (vec![Int, Int], Int),
-        (Num::Int(IntTy::I64), M::Clamp) => (vec![Int, Int, Int], Int),
-        (Num::Int(IntTy::I64), M::SaturatingAdd | M::SaturatingSub | M::SaturatingMul | M::Pow) => {
+        (Num::F32, M::Abs | M::Sqrt | M::Floor | M::Ceil | M::Round) => {
+            (vec![Kind::F32], Kind::F32)
+        }
+        (Num::F32, M::IsNan) => (vec![Kind::F32], Bool),
+        (Num::F32, M::Min | M::Max) => (vec![Kind::F32, Kind::F32], Kind::F32),
+        (Num::F32, M::Clamp) => (vec![Kind::F32, Kind::F32, Kind::F32], Kind::F32),
+        (Num::Int(_), M::Abs) => (vec![Int], Int),
+        (Num::Int(_), M::Min | M::Max | M::WrappingAdd | M::WrappingSub | M::WrappingMul) => {
+            (vec![Int, Int], Int)
+        }
+        (Num::Int(_), M::Clamp) => (vec![Int, Int, Int], Int),
+        (Num::Int(_), M::SaturatingAdd | M::SaturatingSub | M::SaturatingMul | M::Pow) => {
             (vec![Int, Int], Int)
         }
         _ => {
             return Err(format!(
                 "the method {m:?} on {num:?} has no compiled form: `checked_*` is refused by the \
-                 `@realtime` pass, and `f32` and the narrow integer types as values of their own \
-                 are M2"
+                 `@realtime` pass"
             ));
         }
     };
@@ -365,11 +375,10 @@ pub(super) fn intrinsic_call(chunk: &Chunk, site: u16) -> Result<IntrinsicCall, 
 }
 
 /// How a conversion `to(x)` is lowered: every one the allow-list admits (design 6.2: `Convert`),
-/// between `int`, `float`, `f32` and the integer types that are not `u64`. Every integer is an
-/// `i64` in a register (a narrow one holds its value, sign- or zero-extended: the element of a
-/// buffer of `i32` or `u8`), so a conversion to an integer type is a range check and no
-/// instruction. `u64` has its own `Value` and no kind of its own: it waits for the narrow types
-/// as values (M2).
+/// between `int`, `float`, `f32` and every integer type. Every integer is an `i64` in a register
+/// (a narrow one holds its value, sign- or zero-extended: the element of a buffer of `i32` or
+/// `u8`; a `u64` its 64 bits), so a conversion to an integer type is a range check and no
+/// instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Conv {
     /// The same value (`int(x)` of an `int`, `float(x)` of a `float`, `f32(x)` of an `f32`, an
@@ -386,6 +395,16 @@ pub(super) enum Conv {
     /// An integer is checked to fit the type (the value stays an `i64` in a register): the
     /// `CONVERT` fault otherwise.
     IntToInt(IntTy),
+    /// A signed integer of a type that has negative values becomes a `u64`: negative is the
+    /// `CONVERT` fault.
+    IntToU64,
+    /// A `u64` becomes an integer type that does not hold all of it (as an unsigned number it
+    /// must not exceed the type's maximum): the `CONVERT` fault otherwise.
+    U64ToInt(IntTy),
+    /// A `u64` becomes the nearest `float` (`fcvt_from_uint`).
+    U64ToFloat,
+    /// A `u64` becomes the nearest `f32` (one rounding).
+    U64ToF32,
     /// A `float` is truncated toward zero into the type; `nan` and a value outside it are the
     /// `CONVERT` fault.
     FloatToInt(IntTy),
@@ -401,11 +420,6 @@ pub(super) struct ConvCall {
     pub ret: Kind,
 }
 
-/// Whether integer type `ty` has a value in a register (every one but `u64`).
-fn int_in_register(ty: IntTy) -> bool {
-    ty != IntTy::U64
-}
-
 fn convert_call(from: Num, to: Num) -> Result<ConvCall, String> {
     use Kind::{Float, Int};
     let (how, param, ret) = match (from, to) {
@@ -413,27 +427,25 @@ fn convert_call(from: Num, to: Num) -> Result<ConvCall, String> {
         (Num::F32, Num::F32) => (Conv::Same, Kind::F32, Kind::F32),
         (Num::F32, Num::Float) => (Conv::F32ToFloat, Kind::F32, Float),
         (Num::Float, Num::F32) => (Conv::FloatToF32, Float, Kind::F32),
-        (Num::Int(a), Num::Float) if int_in_register(a) => (Conv::IntToFloat, Int, Float),
-        (Num::Int(a), Num::F32) if int_in_register(a) => (Conv::IntToF32, Int, Kind::F32),
-        (Num::Int(a), Num::Int(b)) if int_in_register(a) && int_in_register(b) => {
+        (Num::Int(IntTy::U64), Num::Float) => (Conv::U64ToFloat, Int, Float),
+        (Num::Int(IntTy::U64), Num::F32) => (Conv::U64ToF32, Int, Kind::F32),
+        (Num::Int(_), Num::Float) => (Conv::IntToFloat, Int, Float),
+        (Num::Int(_), Num::F32) => (Conv::IntToF32, Int, Kind::F32),
+        (Num::Int(a), Num::Int(b)) => {
             // Every value of `a` is a value of `b`: nothing to check.
             let how = if a.min() >= b.min() && a.max() <= b.max() {
                 Conv::Same
+            } else if b == IntTy::U64 {
+                Conv::IntToU64
+            } else if a == IntTy::U64 {
+                Conv::U64ToInt(b)
             } else {
                 Conv::IntToInt(b)
             };
             (how, Int, Int)
         }
-        (Num::Float, Num::Int(b)) if int_in_register(b) => (Conv::FloatToInt(b), Float, Int),
-        (Num::F32, Num::Int(b)) if int_in_register(b) => (Conv::F32ToInt(b), Kind::F32, Int),
-        _ => {
-            return Err(format!(
-                "the conversion from `{}` to `{}` has no compiled form: `u64` has no kind of its \
-                 own yet (M2)",
-                from.name(),
-                to.name()
-            ));
-        }
+        (Num::Float, Num::Int(b)) => (Conv::FloatToInt(b), Float, Int),
+        (Num::F32, Num::Int(b)) => (Conv::F32ToInt(b), Kind::F32, Int),
     };
     Ok(ConvCall { how, param, ret })
 }
