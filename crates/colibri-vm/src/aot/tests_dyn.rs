@@ -328,6 +328,59 @@ fn a_default_body_is_one_compiled_function_that_dispatches_on_the_class() {
     }
 }
 
+/// `Self` beyond the receiver: a parameter and a result of type `Self` are objects of the
+/// receiver's class, so the one body serves every class as a body per class would (design 6.5):
+/// a class object passed as a `Self` parameter, a `Self` value passed to the class's own method
+/// that takes its class, and a `Self` result read as an object of the caller's class.
+const SELF_TYPES: &str = r#"
+interface Mix {
+    fn level(self) -> float
+    fn blend(self, o: Self) -> float => self.level() + o.level() * 0.5
+    fn pick(self, o: Self) -> Self => o
+    fn mine(self, o: Self) -> float => self.pick(o).level() - self.weigh(o)
+    fn weigh(self, o: Self) -> float
+}
+class A { g: float }
+class B { g: float, n: int }
+impl Mix for A {
+    fn level(self) -> float => self.g
+    fn weigh(self, o: A) -> float => o.g * 2.0
+}
+impl Mix for B {
+    fn level(self) -> float => self.g + float(self.n)
+    fn pick(self, o: B) -> B { return self }
+    fn weigh(self, o: B) -> float => float(o.n)
+}
+class Pair { a: A, a2: A, b: B, b2: B, m: Mix, m2: Mix }
+fn make_pair() -> Pair {
+    return Pair { a: A { g: 1.5 }, a2: A { g: -4.0 }, b: B { g: 0.25, n: 3 }, b2: B { g: 2.0, n: -7 }, m: A { g: 8.0 }, m2: B { g: 1.0, n: 2 } }
+}
+fn direct(p: Pair, x: float) -> float {
+    return p.a.blend(p.a2) + p.b.blend(p.b2) * x + p.a.pick(p.a2).g + p.b.pick(p.b2).g
+}
+fn through_dyn(p: Pair, x: float) -> float { return p.m.level() * x + p.m2.level() }
+fn bound(p: Pair) -> float { return p.a.mine(p.a2) + p.b.mine(p.b2) }
+"#;
+
+#[test]
+fn self_parameters_and_results_of_a_default_body_are_objects_of_the_receivers_class() {
+    let mut h = Harness::new(SELF_TYPES, &["direct", "through_dyn", "bound"]);
+    for &x in &FLOATS {
+        for name in ["direct", "through_dyn"] {
+            let (a, b) = (h.make("make_pair"), h.make("make_pair"));
+            h.check_state(name, &Arg::Ref(a), &Arg::Ref(b), &[Arg::Float(x)]);
+        }
+    }
+    let (a, b) = (h.make("make_pair"), h.make("make_pair"));
+    let got = h.check_state("bound", &Arg::Ref(a), &Arg::Ref(b), &[]);
+    // `A.mine`: pick is the default (`a2`, -4.0) minus `a2.g * 2`; `B.mine`: B's pick (`self`,
+    // 0.25 + 3) minus `b2.n`.
+    assert_eq!(
+        got,
+        Outcome::Float(((-4.0 - -8.0) + (3.25 - -7.0f64)).to_bits())
+    );
+}
+
 // ---- hook mode ----
 
 /// In hook mode (design 7.6) every load of the graph is hooked, the loads of a `Dyn` call

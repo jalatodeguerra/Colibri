@@ -345,12 +345,30 @@ pub(super) fn default_iface(p: &Program, f: FnId) -> Option<TypeId> {
     })
 }
 
+/// Whether `ty` is `Self`, the type parameter of an interface's default body.
+pub(super) fn is_self(ty: &Ty) -> bool {
+    matches!(ty, Ty::Param(_, name) if &**name == "Self")
+}
+
 /// [`kind_of`] for a type in the signature of a function that is the default body of interface
-/// `self_iface`: the `Self` of the body is a [`Kind::Dyn`] of the interface.
+/// `self_iface`: the `Self` of the body is a [`Kind::Dyn`] of the interface. Every value of type
+/// `Self` (the receiver, a parameter, the result) is an object of the receiver's class.
 pub(super) fn kind_in(p: &Program, ty: &Ty, self_iface: Option<TypeId>) -> Result<Kind, String> {
-    match (ty, self_iface) {
-        (Ty::Param(_, name), Some(i)) if &**name == "Self" => Ok(Kind::Dyn(i)),
+    match self_iface {
+        Some(i) if is_self(ty) => Ok(Kind::Dyn(i)),
         _ => kind_of(p, ty),
+    }
+}
+
+/// [`ret_kind_of`] for the result of a function that may be the default body of `self_iface`.
+pub(super) fn ret_kind_in(
+    p: &Program,
+    ty: &Ty,
+    self_iface: Option<TypeId>,
+) -> Result<Kind, String> {
+    match self_iface {
+        Some(i) if is_self(ty) => Ok(Kind::Dyn(i)),
+        _ => ret_kind_of(p, ty),
     }
 }
 
@@ -621,8 +639,8 @@ impl<'a> FnInfo<'a> {
                 kind_in(prog, p, self_iface).map_err(|e| refuse(format!("parameter {i}: {e}")))?,
             );
         }
-        let ret =
-            ret_kind_of(prog, &def.sig.ret).map_err(|e| refuse(format!("return type: {e}")))?;
+        let ret = ret_kind_in(prog, &def.sig.ret, self_iface)
+            .map_err(|e| refuse(format!("return type: {e}")))?;
         let code: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
         let lines = (0..code.len())
             .map(|pc| chunk.spans.get(pc).map_or(0, |s| line_of(*s)))
@@ -1226,11 +1244,9 @@ impl<'a> FnInfo<'a> {
                         .map_err(|e| format!("{}: {e}", callee.name))?;
                     let got = rd(st, base + k as u16)?;
                     // A class object is a fine `Self` for a default body (one body for every
-                    // class, dispatching on the class id).
-                    let dyn_self =
-                        matches!((got, &want), (Kind::Obj(_) | Kind::Dyn(_), Kind::Dyn(_)))
-                            && k == 0
-                            && default_iface(self.prog, f).is_some();
+                    // class, dispatching on the class id): the receiver, or any other value of
+                    // type `Self`, which the checker made an object of the receiver's class.
+                    let dyn_self = own.is_some() && is_self(pty) && matches!(got, Kind::Obj(_));
                     if *got != want && !dyn_self {
                         return Err(format!(
                             "argument {k} of the call to {} is {got}, {want} is needed",
@@ -1241,10 +1257,17 @@ impl<'a> FnInfo<'a> {
                 // The call window and every register above it belong to the callee: none of
                 // them holds a value of this function afterwards (the native tier's analysis
                 // says the same, `defs_from`).
+                // A result of type `Self` is an object of the receiver's class: the caller's
+                // kind of the receiver (as a body compiled for that class would return it).
+                let ret = if own.is_some() && is_self(&callee.sig.ret) {
+                    rd(st, base)?.clone()
+                } else {
+                    ret_kind_of(self.prog, &callee.sig.ret)?
+                };
                 for r in base..self.chunk.nregs {
                     defs.push((r, Unit));
                 }
-                defs.push((d, ret_kind_of(self.prog, &callee.sig.ret)?));
+                defs.push((d, ret));
             }
             Op::CallDyn { d, base, site } | Op::CallBound { d, base, site } => {
                 let (iface, method, argc) = self.iface_site(site)?;
@@ -1258,8 +1281,10 @@ impl<'a> FnInfo<'a> {
                         ));
                     }
                 }
-                let mut ret: Option<Kind> = None;
-                for (_, f) in dyn_targets(self.prog, iface, method)? {
+                let the_iface = Kind::Dyn(iface);
+                // Each implementation's result kind, with its class.
+                let mut rets: Vec<(TypeId, Kind)> = Vec::new();
+                for (cls, f) in dyn_targets(self.prog, iface, method)? {
                     let callee = &self.prog.fns[f.0 as usize];
                     if callee.host.is_some() || callee.sig.params.len() != usize::from(argc) {
                         return Err(format!(
@@ -1272,28 +1297,43 @@ impl<'a> FnInfo<'a> {
                         let want = kind_in(self.prog, pty, own)
                             .map_err(|e| format!("{}: {e}", callee.name))?;
                         let got = rd(st, base + k as u16)?;
-                        if *got != want {
+                        // A value of type `Self` in a default body (an interface value of the
+                        // interface here) is an object of the receiver's class, so of this arm's:
+                        // what the class's own method takes for a `Self` of the interface.
+                        let self_arg = *got == the_iface && want == Kind::Obj(cls);
+                        if *got != want && !self_arg {
                             return Err(format!(
                                 "argument {k} of the call to {} is {got}, {want} is needed",
                                 callee.name
                             ));
                         }
                     }
-                    let r = ret_kind_of(self.prog, &callee.sig.ret)
+                    let r = ret_kind_in(self.prog, &callee.sig.ret, own)
                         .map_err(|e| format!("{}: {e}", callee.name))?;
-                    match &ret {
-                        Some(x) if *x != r => {
-                            return Err(format!(
-                                "the implementations return {x} and {r}: one result kind"
-                            ));
-                        }
-                        _ => ret = Some(r),
-                    }
+                    rets.push((cls, r));
                 }
+                // One result kind: the same for every implementation, or a result of type `Self`
+                // (the default body's, or an object of each arm's own class), which is an object
+                // of the receiver's class, an interface value of the interface.
+                let first = rets.first().expect("at least one target").1.clone();
+                let ret = if rets.iter().all(|(_, r)| *r == first) {
+                    first
+                } else if rets
+                    .iter()
+                    .all(|(cls, r)| *r == the_iface || *r == Kind::Obj(*cls))
+                {
+                    the_iface
+                } else {
+                    let other = rets.iter().map(|(_, r)| r).find(|r| **r != first);
+                    return Err(format!(
+                        "the implementations return {first} and {}: one result kind",
+                        other.expect("two kinds")
+                    ));
+                };
                 for r in base..self.chunk.nregs {
                     defs.push((r, Unit));
                 }
-                defs.push((d, ret.expect("at least one target")));
+                defs.push((d, ret));
             }
             Op::Math { f, d, a, b } => {
                 need(st, a, &Float)?;

@@ -137,7 +137,10 @@
 //! plan's impl table already says which class each implementation is for). A default body is one
 //! compiled function whose `Self` is a [`kinds::Kind::Dyn`] of its interface: a call through
 //! `Self` dispatches like any other, so the body is shared by every class that does not override it
-//! (design 6.5 says "compiled per class"; the behaviour is the same and the object is smaller). A
+//! (design 6.5 says "compiled per class"; the behaviour is the same and the object is smaller).
+//! Every other value of type `Self` (a parameter, the result) is an object of the receiver's class
+//! too: a caller that knows the class passes and gets back a class object of it, and in a dispatch
+//! from the body the arm of a class passes it to that class's method as one of its own. A
 //! budget hint takes the largest of the implementations' costs. `mut self` interface methods
 //! (`CallIfaceInout`) and generic interfaces stay refused.
 //!
