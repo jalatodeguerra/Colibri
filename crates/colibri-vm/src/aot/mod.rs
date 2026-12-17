@@ -51,7 +51,7 @@
 //! and the size is in the program hash ([`Options::build_options`]). What inlining does not do:
 //! the per-sample cost of a method that reads and writes the fields of its receiver is the
 //! store-to-load latency of those fields (design 7.5, shapes (b) to (d)), which a call does not
-//! add and inlining does not remove.
+//! add and inlining does not remove; the promotion below does.
 //!
 //! **Promotion of loop-carried fields** (row 17, [`promote`]): in a loop with no call, atomic or
 //! other barrier, a class field that the loop reads is loaded once before the loop and carried in a
