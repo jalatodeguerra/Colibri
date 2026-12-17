@@ -828,7 +828,7 @@ impl Gen {
     }
 
     fn stmt(&mut self, d: u32) {
-        match self.rng.below(30) {
+        match self.rng.below(33) {
             0..=3 => {
                 let ty = *self
                     .rng
@@ -964,6 +964,7 @@ impl Gen {
                 }
             }
             24 => self.defer_stmt(),
+            30..=32 => self.field_loop(d),
             _ => self.write_stmt(),
         }
     }
@@ -1061,6 +1062,45 @@ impl Gen {
                 self.indexed_write();
             } else {
                 self.stmt(d - 1);
+            }
+        }
+        self.loops -= 1;
+        self.scopes.pop();
+        self.line("}");
+    }
+
+    /// A loop that reads and writes the fields of one or two cells: the shape the promotion of
+    /// loop-carried fields (row 17) turns into register arithmetic. The two cells may be the
+    /// same object (the aliasing variant of the harness), and the body may leave the loop early.
+    fn field_loop(&mut self, d: u32) {
+        let cells = self.refs_of(|r| r == R::Cell);
+        let Some(c) = cells.first().cloned() else {
+            return self.write_stmt();
+        };
+        let o = if cells.len() > 1 && self.rng.chance(60) {
+            cells[1].clone()
+        } else {
+            c.clone()
+        };
+        let i = self.name("i");
+        line!(self, "for {i} in 0..{} {{", 1 + self.rng.below(6));
+        self.scopes.push(vec![Var {
+            name: i,
+            ty: T::Int,
+            mutable: false,
+        }]);
+        self.loops += 1;
+        for _ in 0..1 + self.rng.below(3) {
+            match self.rng.below(9) {
+                0 => line!(self, "{c}.v = {c}.v * 0.5 + {}", self.float_leaf()),
+                1 => line!(self, "{c}.n = {c}.n + {}", 1 + self.rng.below(3)),
+                2 => line!(self, "{c}.on = !{c}.on"),
+                3 => line!(self, "{o}.v = {o}.v + {c}.v"),
+                4 => line!(self, "{c}.n = {c}.n + {o}.n"),
+                5 => line!(self, "if {c}.n > {} {{ break }}", self.rng.below(6)),
+                6 => line!(self, "if {c}.on {{ {o}.v = {o}.v - 1.0 }}"),
+                7 if d > 0 => self.stmt(d - 1),
+                _ => line!(self, "{c}.v = {c}.v + {}", self.float(1)),
             }
         }
         self.loops -= 1;
