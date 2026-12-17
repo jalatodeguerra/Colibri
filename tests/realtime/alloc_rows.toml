@@ -249,7 +249,7 @@ fn row() {
 id = "for_in_list_of_scalars"
 form = "for x in list over a List of scalars"
 status = "ok"
-since = "M2"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0.0
@@ -532,7 +532,7 @@ fn row() {
 id = "call_dyn_interface_method"
 form = "Callee::Dyn call of an interface method"
 status = "ok"
-since = "M2"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -546,7 +546,7 @@ fn row() {
 id = "call_dyn_second_impl_at_one_site"
 form = "Callee::Dyn call at a site that sees a second implementation after the warm-up"
 status = "ok"
-since = "M2"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -766,7 +766,7 @@ fn row() {
 id = "defer"
 form = "defer, if its statement is allowed"
 status = "ok"
-since = "M2"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {

@@ -22,8 +22,8 @@ use colibri_core::buf::ElemKind;
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{
     ELEM_F32, ELEM_F64, ELEM_I32, ELEM_I64, ELEM_U8, FAULT_ASSERT, FAULT_BOUNDS, FAULT_BUDGET,
-    FAULT_CONVERT, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC,
-    FAULT_OVERFLOW, FAULT_PANIC,
+    FAULT_CONVERT, FAULT_DISPATCH, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST,
+    FAULT_INTRINSIC, FAULT_OVERFLOW, FAULT_PANIC,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
@@ -50,6 +50,7 @@ pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
         Kind::Unit | Kind::Lit(_) => vec![],
         Kind::Int
         | Kind::Obj(_)
+        | Kind::Dyn(_)
         | Kind::List(_)
         | Kind::Sync(_)
         | Kind::Ring(_)
@@ -429,6 +430,9 @@ impl<'a, 'b> Em<'a, 'b> {
         if code == FAULT_BOUNDS {
             self.b.append_block_param(b, I64);
             self.b.append_block_param(b, I64);
+        } else if code == FAULT_DISPATCH {
+            // The class id of the receiver is the `aux`.
+            self.b.append_block_param(b, I64);
         }
         self.b.set_cold_block(b);
         self.fault_blocks.insert((code, line, aux), b);
@@ -488,6 +492,7 @@ impl<'a, 'b> Em<'a, 'b> {
             self.b.switch_to_block(blk);
             let aux = match *self.b.block_params(blk) {
                 [index, len] => self.bounds_aux(index, len),
+                [class] => class,
                 _ => self.b.ins().iconst(I64, i64::from(aux_const)),
             };
             #[cfg(test)]
@@ -538,6 +543,72 @@ impl<'a, 'b> Em<'a, 'b> {
             .map(|(_, line, _)| *line)
             .chain(late.iter().map(|(line, _)| *line))
             .collect()
+    }
+
+    // ---- calls through an interface ----
+
+    /// A call of an interface method on a receiver whose class is known at run time (design 7.3):
+    /// the class id of the receiver's object, compared with each class that implements the
+    /// interface in turn (a chain, in `TypeId` order), and a direct call of that class's function.
+    /// An id that none of them has is the `DISPATCH` fault, with the id as `aux`: compiled code
+    /// has no fallback and no lookup. Every arm jumps to one join with the result, which checks
+    /// `io.fault` once, like the direct call.
+    fn dyn_call(
+        &mut self,
+        pc: usize,
+        st: &[Slot],
+        eff: &Eff,
+        d: Reg,
+        base: Reg,
+        site: u16,
+    ) -> Result<(), String> {
+        let (iface, method, argc) = self.an.iface_site(site)?;
+        let targets = super::kinds::dyn_targets(self.an.prog, iface, method)?;
+        let ret = eff.defs.last().expect("the result's kind").1.clone();
+        let recv = self.get(st, base);
+        let ct = self.ct;
+        let class = self.ld(I32, flags(), recv, ct.class_ty);
+        let mut args = vec![self.io, recv];
+        for k in 1..argc {
+            args.extend(self.get_parts(st, base + k));
+        }
+        let join = self.b.create_block();
+        for t in cl_types(&ret) {
+            self.b.append_block_param(join, t);
+        }
+        for (cls, f) in targets {
+            let hit = self
+                .b
+                .ins()
+                .icmp_imm_u(IntCC::Equal, class, i64::from(cls.0));
+            let (arm, next) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(hit, arm, &[], next, &[]);
+            self.b.switch_to_block(arm);
+            let fr = self.funcs[&f];
+            let inst = self.b.ins().call(fr, &args);
+            let res: Vec<_> = self
+                .b
+                .inst_results(inst)
+                .iter()
+                .map(|&v| v.into())
+                .collect();
+            self.b.ins().jump(join, &res);
+            self.b.switch_to_block(next);
+        }
+        let id = self.b.ins().uextend(I64, class);
+        let blk = self.fault_block(FAULT_DISPATCH, self.an.lines[pc]);
+        self.b.ins().jump(blk, &[id.into()]);
+        self.b.switch_to_block(join);
+        let res = self.b.block_params(join).to_vec();
+        self.set_parts(d, &ret, &res);
+        let code = self
+            .b
+            .ins()
+            .load(I32, flags(), self.io, ct.io_fault + ct.io_fault_code);
+        let cont = self.b.create_block();
+        self.b.ins().brif(code, self.fault_ret, &[], cont, &[]);
+        self.b.switch_to_block(cont);
+        Ok(())
     }
 
     // ---- module values ----
@@ -1000,6 +1071,15 @@ impl<'a, 'b> Em<'a, 'b> {
                 let w = self.ld(I64, flags(), base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
             }
+            // An interface value: the object of its `DynVal`, then the class object that its
+            // `val` holds (the walk checked that it is one, of a class that implements the
+            // interface, 8.3); the register holds the class object's address.
+            Kind::Dyn(_) => {
+                let w = self.ld(I64, flags(), base, off + ct.value_word);
+                let dynv = self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data));
+                let inner = self.ld(I64, flags(), dynv, ct.dyn_val + ct.value_word);
+                self.b.ins().iadd_imm_s(inner, i64::from(ct.rc_data))
+            }
             // A buffer: the object the `Value` holds, and its address, length and frozen byte
             // at the published offsets. A buffer of the graph cannot change them while it is
             // live (design 3.6), so one read serves every access through the register.
@@ -1059,6 +1139,18 @@ impl<'a, 'b> Em<'a, 'b> {
         let held = self.fault_block(FAULT_HELD_LIST, self.an.lines[pc]);
         self.b.ins().brif(frozen, fz, &[], held, &[]);
         self.b.switch_to_block(cont);
+    }
+
+    /// Adds `by` (1 or -1) to the iteration count of the list's guard: the low half of the word
+    /// `check_list_writable` reads, whose top bit is the frozen mark.
+    fn guard_count(&mut self, list: Value, by: i64) {
+        let ct = self.ct;
+        let g = self.ld(I64, flags(), list, ct.list_guard);
+        let at = ct.rc_data + ct.guard_iterations;
+        let n = self.ld(I32, flags(), g, at);
+        let k = self.b.ins().iconst(I32, by);
+        let n = self.b.ins().iadd(n, k);
+        self.st(flags(), n, g, at);
     }
 
     // ---- the `Atomic` and `ParamValues` handles ----
@@ -1781,6 +1873,7 @@ impl<'a, 'b> Em<'a, 'b> {
             | Op::Mark
             | Op::CheckHooks
             | Op::FoldHooks
+            | Op::SkipIfDead { .. }
             | Op::DropCheck { .. }
             | Op::Drop { .. }
             | Op::DropInert { .. }
@@ -2119,6 +2212,9 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.b.ins().brif(code, self.fault_ret, &[], cont, &[]);
                 self.b.switch_to_block(cont);
             }
+            Op::CallDyn { d, base, site } | Op::CallBound { d, base, site } => {
+                self.dyn_call(pc, st, eff, d, base, site)?;
+            }
             Op::Return { s } | Op::ReturnCopy { s } => {
                 let vals = if cl_types(&self.an.ret).is_empty() {
                     vec![]
@@ -2130,6 +2226,48 @@ impl<'a, 'b> Em<'a, 'b> {
             }
             Op::ReturnUnit => {
                 self.ret(&[]);
+                return Ok(true);
+            }
+            // `for x in list`: the guard's iteration count goes up for the whole loop, so a write
+            // to the list in the body is the held-list fault (`check_list_writable`); the frozen
+            // bit above the count is left alone, as `GuardToken` does (a frozen list may be
+            // iterated). The count cannot reach the interpreter's "too many concurrent
+            // iterations" (2^31 holds of one list) in compiled code: every hold is a live frame
+            // or a loop of one.
+            Op::HoldIter { r } => {
+                let p = self.get(st, r);
+                self.guard_count(p, 1);
+            }
+            Op::Unhold => {
+                let r = self.an.unholds[&pc];
+                let p = self.get(st, r);
+                self.guard_count(p, -1);
+            }
+            // The next item: in range, one step of the budget and the element (as `ListGetAt`,
+            // the index is in range by the compare), the position up by one, and the jump over
+            // the `Jmp` that leaves the loop; out of range, that `Jmp`.
+            Op::ForListNext { d, a } => {
+                let p = self.get(st, a);
+                let pos = self.get(st, a + 1);
+                let len = self.ld(I64, flags(), p, self.ct.list_len);
+                let more = self.b.ins().icmp(IntCC::UnsignedLessThan, pos, len);
+                let (item, done) = (self.block(pc + 2), self.block(pc + 1));
+                let take = self.b.create_block();
+                self.b.ins().brif(more, take, &[], done, &[]);
+                self.b.switch_to_block(take);
+                if self.budget {
+                    let one = self.b.ins().iconst(I64, 1);
+                    self.charge(one, pc);
+                }
+                let buf = self.ld(I64, flags(), p, self.ct.list_ptr);
+                let off = self.b.ins().imul_imm_s(pos, i64::from(self.ct.value_size));
+                let addr = self.b.ins().iadd(buf, off);
+                let k = eff.defs[0].1.clone();
+                self.load_payload(d, &k, addr, 0);
+                let one = self.b.ins().iconst(I64, 1);
+                let next = self.b.ins().iadd(pos, one);
+                self.set(a + 1, &Kind::Int, next);
+                self.b.ins().jump(item, &[]);
                 return Ok(true);
             }
             Op::ListLen { d, l } => {

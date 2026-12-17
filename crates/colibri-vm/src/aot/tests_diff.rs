@@ -16,7 +16,10 @@ use super::Options;
 use super::diff::{Miss, Report, Spec, run_generated, run_generated_with, run_program};
 use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
-use super::{tests, tests_activate, tests_buf, tests_const, tests_num, tests_sync, tests_vec};
+use super::{
+    tests, tests_activate, tests_buf, tests_const, tests_defer, tests_dyn, tests_forlist,
+    tests_num, tests_sync, tests_vec,
+};
 
 /// A program of the corpus.
 struct Prog {
@@ -498,6 +501,34 @@ fn corpus() -> Vec<Prog> {
         .makers(&["make", "mk_floats"])
         .activated("make"),
         Prog::new(
+            "calls through interface values",
+            &[
+                "call_dyn_interface_method",
+                "call_dyn_second_impl_at_one_site",
+            ],
+            tests_dyn::SRC,
+            &tests_dyn::ROOTS,
+        )
+        .makers(&tests_dyn::MAKERS),
+        Prog::new(
+            "calls through interface values of an activated graph",
+            &[],
+            tests_dyn::SRC,
+            &tests_dyn::ROOTS,
+        )
+        .makers(&["seeded_chain", "seeded_tick", "make_many", "make_nest"])
+        .activated("seeded_chain"),
+        Prog::new("defer", &["defer"], tests_defer::SRC, &tests_defer::ROOTS).makers(&["make_log"]),
+        Prog::new(
+            "for over a list",
+            &["for_in_list_of_scalars"],
+            tests_forlist::SRC,
+            &tests_forlist::ROOTS,
+        )
+        .makers(&[
+            "ints", "floats", "flags", "cells", "weighs", "make_bag", "nothing",
+        ]),
+        Prog::new(
             "an activated processor",
             &[],
             tests_activate::PROC,
@@ -649,13 +680,7 @@ fn table_rows() -> Vec<(String, String)> {
 /// source with the state passed in), the function to compile, and the text of the refusal. The
 /// test fails when one compiles, and says to move it to a program of [`corpus`]: a waiting row
 /// and a covered row are never the same row.
-const WAITING: [(&str, &str, &str, &str); 8] = [
-    (
-        "for_in_list_of_scalars",
-        "fn f(xs: List[float]) -> float {\n let mut a = 0.0\n for x in xs { a += x }\n return a\n}",
-        "f",
-        "HoldIter",
-    ),
+const WAITING: [(&str, &str, &str, &str); 4] = [
     (
         "f32_and_i32_arithmetic",
         "fn f(i: int) -> float {\n let y = f32(float(i) * 0.5)\n let z = y * y\n return float(z)\n}",
@@ -667,24 +692,6 @@ const WAITING: [(&str, &str, &str, &str); 8] = [
         "fn f(x: f32) -> float {\n let mut a = 0.0\n for i in 0..10 { a = a + x }\n return a\n}",
         "f",
         "`f32` has no compiled form",
-    ),
-    (
-        "call_dyn_interface_method",
-        "interface Tick { fn tick(self, x: float) -> float }\nclass G { g: float }\nimpl Tick for G { fn tick(self, x: float) -> float => x * self.g }\nfn f(t: Tick, x: float) -> float { return t.tick(x) }",
-        "f",
-        "no compiled form for the type Tick",
-    ),
-    (
-        "call_dyn_second_impl_at_one_site",
-        "interface Tick { fn tick(self, x: float) -> float }\nclass G { g: float }\nclass H { g: float }\nimpl Tick for G { fn tick(self, x: float) -> float => x * self.g }\nimpl Tick for H { fn tick(self, x: float) -> float => x + self.g }\nfn f(a: Tick, b: Tick, c: bool) -> float {\n let t = if c { a } else { b }\n return t.tick(1.0)\n}",
-        "f",
-        "no compiled form for the type Tick",
-    ),
-    (
-        "defer",
-        "class H { n: int }\nfn f(h: H) {\n defer h.n += 1\n h.n += 2\n}",
-        "f",
-        "`defer`",
     ),
     (
         "string_literal_and_const_compared",
@@ -1166,9 +1173,12 @@ fn generated_programs_run_the_same_compiled() {
 fn the_generated_programs_cover_the_allow_list() {
     let wanted = [
         "for i",
+        ".xs {",
+        ".ns {",
         "while w",
         "{ break }",
         "{ continue }",
+        "defer ",
         "match ",
         "{ return ",
         "} else {",
@@ -1205,6 +1215,7 @@ fn the_generated_programs_cover_the_allow_list() {
         ".pv.get(",
         ".pv.set(",
         ".pv.len()",
+        ".area(",
         "GAIN",
         "STEPS",
         "TABLE[",

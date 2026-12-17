@@ -123,8 +123,12 @@ pub const FAULT_CONVERT: u32 = 9;
 pub const FAULT_INTRINSIC: u32 = 10;
 /// A panic caught inside a runtime shim.
 pub const FAULT_SHIM_PANIC: u32 = 11;
+/// A `Dyn` call whose receiver's class is none of the implementations compiled into the object (design 7.3,
+/// 8.3): `aux` is the receiver's class id. The activate-time walk makes it unreachable for a graph
+/// it accepted; it is the defined answer where an interpreter would have looked the method up.
+pub const FAULT_DISPATCH: u32 = 12;
 /// One past the last code of this version of the block.
-pub const FAULT_CODES: u32 = 12;
+pub const FAULT_CODES: u32 = 13;
 
 /// The name of a fault code, for logs and tests.
 pub const fn fault_name(code: u32) -> &'static str {
@@ -141,6 +145,7 @@ pub const fn fault_name(code: u32) -> &'static str {
         FAULT_CONVERT => "convert",
         FAULT_INTRINSIC => "intrinsic",
         FAULT_SHIM_PANIC => "shim panic",
+        FAULT_DISPATCH => "dispatch",
         _ => "unknown",
     }
 }

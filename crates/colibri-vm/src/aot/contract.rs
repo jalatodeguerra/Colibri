@@ -31,6 +31,11 @@ pub struct Contract {
     pub class_inline: u32,
     /// `class.frozen`: the byte that is set on an object of a `Shared` copy or a `const`.
     pub class_frozen: i32,
+    /// `class.ty`: the object's `TypeId` (a `u32`), what a `Dyn` call dispatches on.
+    pub class_ty: i32,
+    /// `dyn.val`: the `Value` an interface value (a `DynVal`) wraps, at this offset of the
+    /// object its `Rc` points to.
+    pub dyn_val: i32,
     pub list_len: i32,
     pub list_ptr: i32,
     /// `list.guard`: the word of the list that points at its guard (an `Rc<Guard>`).
@@ -281,6 +286,8 @@ impl Contract {
             class_inline: u32::try_from(get("class.inline")?)
                 .map_err(|_| "`class.inline` does not fit".to_string())?,
             class_frozen: off("class.frozen")?,
+            class_ty: off("class.ty")?,
+            dyn_val: off("dyn.val")?,
             list_len: off("list.len")?,
             list_ptr: off("list.ptr")?,
             list_guard: off("list.guard")?,

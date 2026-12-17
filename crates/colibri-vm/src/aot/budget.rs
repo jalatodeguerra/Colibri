@@ -5,7 +5,8 @@
 //! # What is charged, and what the estimate counts
 //!
 //! Compiled loops charge one step for every back edge of a `while`, a `loop`, a `for` that is not
-//! a counted range, and the trip count of a counted `for` once, as it is entered (the lowering,
+//! a counted range, one step for every item of a `for x in list` (at the item, its back edge being
+//! a plain jump), and the trip count of a counted `for` once, as it is entered (the lowering,
 //! [`super::lower`]). Either way a loop pays one step for each iteration it runs. The estimate is
 //! therefore the worst number of iterations a call can run, summed over every loop of the entry
 //! and everything it calls, as a linear form in two scales: the frames of the call and its
@@ -24,8 +25,9 @@
 //!   negative, and the literal part is kept (`0..frames() + 2` runs twice when there are no
 //!   frames);
 //! * anything else (a parameter, a field, a `while true` with a `break`, a value that two paths
-//!   made differently, an operation the tracer does not know) is **unknown**, and an unknown loop
-//!   runs [`BudgetPolicy::unknown_trip`] iterations in the estimate.
+//!   made differently, an operation the tracer does not know, a `for x in list`, whose length is
+//!   not known at build time) is **unknown**, and an unknown loop runs
+//!   [`BudgetPolicy::unknown_trip`] iterations in the estimate.
 //!
 //! The **start** must be known as well as the end: `for i in a..b` is charged `b - a`, which is
 //! more than `b` when `a` is negative, so a start that is not a constant (or the same multiple of
@@ -196,6 +198,16 @@ impl Cost {
             c: self.c.saturating_add(o.c),
             f: self.f.saturating_add(o.f),
             e: self.e.saturating_add(o.e),
+        }
+    }
+
+    /// The larger of each of the three: what a call that may run either of two functions costs
+    /// at most.
+    fn max(self, o: Cost) -> Cost {
+        Cost {
+            c: self.c.max(o.c),
+            f: self.f.max(o.f),
+            e: self.e.max(o.e),
         }
     }
 
@@ -556,6 +568,28 @@ impl Ctx<'_, '_> {
                 total = total.add(*cost);
                 consider(*cost, note);
             }
+            // A call through an interface runs one implementation: at most the costliest
+            // (each of the three numbers at its largest), with the note of the costliest one.
+            if let Op::CallDyn { site, .. } | Op::CallBound { site, .. } = self.an.code[pc]
+                && let Ok((iface, method, _)) = self.an.iface_site(site)
+                && let Ok(targets) = super::kinds::dyn_targets(self.an.prog, iface, method)
+            {
+                let mut worst = Cost::default();
+                let mut note: Option<(u64, LoopNote)> = None;
+                for (_, g) in targets {
+                    if let Some((cost, n)) = callee_costs.get(&g) {
+                        worst = worst.max(*cost);
+                        let w = cost.at_max(self.policy);
+                        if let Some(n) = n
+                            && note.as_ref().is_none_or(|(best, _)| w > *best)
+                        {
+                            note = Some((w, n.clone()));
+                        }
+                    }
+                }
+                total = total.add(worst);
+                consider(worst, &note.map(|(_, n)| n));
+            }
         }
         (total, largest.map(|(_, n)| n))
     }
@@ -855,9 +889,14 @@ impl Ctx<'_, '_> {
             | Op::NeI { d, .. }
             | Op::Math { d, .. }
             | Op::CallHost { d, .. }
+            | Op::CallDyn { d, .. }
+            | Op::CallBound { d, .. }
             | Op::Call { d, .. } => {
                 // A call's argument window is clobbered too: every register from its base up.
-                if let Op::CallHost { base, .. } | Op::Call { base, .. } = *op
+                if let Op::CallHost { base, .. }
+                | Op::Call { base, .. }
+                | Op::CallDyn { base, .. }
+                | Op::CallBound { base, .. } = *op
                     && r >= base
                     && r != d
                 {

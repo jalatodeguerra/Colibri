@@ -44,10 +44,12 @@
 //! The numbers the Rust layer puts in `io.budget` (`base + kf * frames + ke * events`, never below
 //! `base`) are the entry's [`BudgetHint`](colibri_rt_abi::BudgetHint) in the object's record,
 //! derived by [`budget`] from the loop structure of the entry's call graph (row 15) and replaceable
-//! by [`BudgetPolicy::overrides`]. A `for` that is not a counted range (`for x in list`, anything
-//! but `for i in a..b`) charges one per back edge, as a `while` does: that is one per iteration, the
-//! exact count, so the guarantee is unchanged (a finite budget stops every runaway loop) and no
-//! hint can weaken it; what the hint decides is only how many iterations the entry is allowed.
+//! by [`BudgetPolicy::overrides`]. A `for` that is not a counted range (anything but
+//! `for i in a..b`) and is not a `for x in list` charges one per back edge, as a `while` does; a
+//! `for x in list` charges one per item, at the item (the interpreter's `ForListNext`). Either is one
+//! per iteration, the exact count, so the guarantee is unchanged (a finite budget stops every
+//! runaway loop) and no hint can weaken it; what the hint decides is only how many iterations the
+//! entry is allowed.
 //! Row 9
 //! also lowers every conversion of the allow-list (`int`, `float`, `f32` and the integer types but
 //! `u64`; `float` to an integer is the `CONVERT` fault for `nan` and out of range), every numeric
@@ -120,7 +122,56 @@
 //! where `@realtime` code reads it. [`Compiled::consts`] is the table the object's plan lists, in
 //! ascending id order.
 //!
-//! Not yet (M2 and later): `Dyn` calls, `defer`, `for x in list` holds, `f32` and the narrow
+//! **Interface values and `Dyn` calls** (row 9, part 2; design 7.3). An interface value in a field,
+//! a list element or a parameter is a [`kinds::Kind::Dyn`]: one machine word, the address of the
+//! class object its `DynVal` wraps (the field's `Value` payload, the `DynVal`'s `val` payload, each
+//! plus `rc.data`; the walk of `activate` checked that it is an object of a class that implements
+//! the interface). A call of one of its methods compares the object's class id (`class.ty`)
+//! with each class that has an `impl` of the interface, in `TypeId` order, and calls the function
+//! of the arm that matches (the class's own method, or the interface's default body); every arm
+//! joins in one place that tests `io.fault`. An id that none of them has is the `DISPATCH` fault
+//! with the id as `aux`, never a lookup and never the interpreter. The classes are **every
+//! non-generic class with an `impl` of the interface** ([`kinds::dyn_targets`]), not only the ones
+//! the program builds: the program is known at build time, an implementation that does not compile
+//! is a build error at its own line, and the walk needs nothing else in the object record (the
+//! plan's impl table already says which class each implementation is for). A default body is one
+//! compiled function whose `Self` is a [`kinds::Kind::Dyn`] of its interface: a call through
+//! `Self` dispatches like any other, so the body is shared by every class that does not override it
+//! (design 6.5 says "compiled per class"; the behaviour is the same and the object is smaller).
+//! Every other value of type `Self` (a parameter, the result) is an object of the receiver's class
+//! too: a caller that knows the class passes and gets back a class object of it, and in a dispatch
+//! from the body the arm of a class passes it to that class's method as one of its own. A
+//! budget hint takes the largest of the implementations' costs. `mut self` interface methods
+//! (`CallIfaceInout`) and generic interfaces stay refused.
+//!
+//! **`defer`** (row 9, part 2; design 7.3, open question 19). The bytecode compiler puts the
+//! deferred statement inline at every normal exit of its scope (the end of the block, a `return`,
+//! a `break` or `continue` out of it), guarded by `SkipIfDead`, which is the interpreter's
+//! "cancelled coroutine with its budget grace used up" and never holds in compiled code: so the
+//! statement is ordinary code, analysed and lowered as any other, and a refusal inside it names
+//! its own line. What a panic runs (the landing pads) is not reachable from the entry: a fault
+//! returns at once through every frame and runs no `defer`, so the state of a faulted graph
+//! differs from the interpreter's, which is why the differential runner does not compare it and
+//! why the graph is not reused after a fault (design 8.3).
+//!
+//! **`for x in list`** (row 9, part 2; design 7.3). The interpreter's `for` holds the list's guard
+//! for the whole loop (`HoldIter` takes a `GuardToken`, `Unhold` lets go of it), so that a write to
+//! the list from the body, or from anything the body calls, is a panic. Compiled code does the same
+//! on the guard's words, which are in the object: `HoldIter` adds one to the guard's iteration count
+//! (the low half of the first word, the frozen bit above it is left alone, so a frozen list can be
+//! iterated), `Unhold` takes it off, and the one load of that word that every write to a list makes
+//! (`check_list_writable`) is the `HELD_LIST` fault of the line of the write, the interpreter's
+//! `FROZEN_WRITE` check coming first. The bytecode nests the holds of a function, so every `Unhold`
+//! (the ends of the loop, and the `break`, `continue` and `return` that leave it) is paired with its
+//! `HoldIter` at build time ([`kinds::FnInfo::unholds`]); code where two paths meet holding
+//! different lists is a build error. `ForListNext` compares the position register with the length
+//! (the length is read again every trip, as the interpreter does), pays one step of the budget,
+//! loads the element as `ListGetAt` does and goes on. A fault leaves the hold set, as it leaves
+//! every other state (design 8.3): `Activation::restore_guards` stores the recorded words back. The
+//! interpreter's "too many concurrent iterations" (2^31 holds of one list) cannot happen in compiled
+//! code. `for mut` (the place holds, the element written back) has no compiled form.
+//!
+//! Not yet (M2 and later): `f32` and the narrow
 //! integer types (and `u64`) as values of their own, string values (the messages of a `panic`
 //! and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
 
@@ -169,7 +220,16 @@ mod tests_buf;
 mod tests_const;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_defer;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_diff;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_dyn;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_forlist;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_hints;

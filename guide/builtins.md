@@ -1133,8 +1133,10 @@ The rule is an allow-list: a form is allowed only if it is listed, and everythin
 there is no "probably fine". What a `@realtime` function can use is, in short:
 
 - `int`, `float` and `bool` values and their operators, `if`, `while`, `match` on integers and
-  bools, `for i in a..b`, `return`, `break`, `continue`, `panic("text")` and `assert(cond, "text")`
-  with a literal message (a fault, which the host reports from another thread);
+  bools, `for i in a..b`, `for x in list` over a list of numbers or bools (the list cannot be
+  written while the loop runs: a write is a fault, as it is a panic elsewhere), `defer`, `return`,
+  `break`, `continue`, `panic("text")` and `assert(cond, "text")` with a literal message (a fault,
+  which the host reports from another thread; a fault runs no `defer`);
 - `Buffer`, `Slice` and `SliceMut`: `[i]`, `len`, `fill`, `copy_from`, `scale`, `add_from`,
   `scale_from`;
 - `Atomic[T]` and `ParamValues` that already exist (in a field): `load`, `store`, `swap`,
@@ -1180,9 +1182,9 @@ A Rust host marks the functions that `@realtime` code may call, with `#[colibri:
 (see [embedding](embedding.md#rust-functions-for-realtime-code)).
 
 Some forms are allowed by the design but not yet by the compiler that will lower them
-(`for x in list`, `f32` and narrow integers, interface calls, `defer`, `Option` of an object,
-strings). Until it does, the check says "not yet supported by the compiler" with the milestone,
-and never accepts a program that it could not compile.
+(`f32` and narrow integers, `Option` of an object, strings). Until it does, the check says "not
+yet supported by the compiler" with the milestone, and never accepts a program that it could not
+compile.
 
 ## Optionals, `Result` and `Error`
 

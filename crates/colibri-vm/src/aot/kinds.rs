@@ -51,6 +51,12 @@ pub(super) enum Kind {
     Obj(TypeId),
     /// A reference to a list of this element kind: the address of the `ListObj`.
     List(Box<Kind>),
+    /// An interface value of this (user, non-generic) interface: the address of the class object
+    /// it wraps, read through the `DynVal` where a field or an element holds one (`Value::Dyn`),
+    /// so that its class is known only at run time. A call of one of its methods dispatches on the
+    /// class id of that object ([`FnInfo::dyn_targets`], design 7.3). The `Self` of the body of a
+    /// default method is one too: a class object of any class that implements the interface.
+    Dyn(TypeId),
     /// A reference to a `Value::Sync` handle (`Atomic[T]` or `ParamValues`): the address of the
     /// `SyncHandle`, read from a field or an element like the address of a class object. It is a
     /// leaf of the graph: the only things compiled code does with it are the atomic accesses of
@@ -146,6 +152,7 @@ impl fmt::Display for Kind {
             Kind::Buf(e) => write!(f, "a buffer of {}", e.name()),
             Kind::Obj(t) => write!(f, "a class object (type {})", t.0),
             Kind::List(e) => write!(f, "a list of {e}"),
+            Kind::Dyn(t) => write!(f, "an interface value (type {})", t.0),
             Kind::Lit(_) => f.write_str("a string literal"),
             Kind::Sync(Handle::Bool) => f.write_str("an `Atomic[bool]`"),
             Kind::Sync(Handle::Int) => f.write_str("an `Atomic[int]`"),
@@ -309,6 +316,16 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
             }
         },
         Ty::List(inner) => Kind::List(Box::new(kind_of(p, inner)?)),
+        Ty::Dyn(id, args)
+            if args.is_empty()
+                && id.0 >= colibri_check::types::FIRST_USER_TYPE
+                && matches!(
+                    p.types.get(id.0 as usize).map(|d| &d.kind),
+                    Some(TypeDefKind::Interface { .. })
+                ) =>
+        {
+            Kind::Dyn(*id)
+        }
         other => {
             return Err(format!(
                 "no compiled form for the type {}",
@@ -316,6 +333,94 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
             ));
         }
     })
+}
+
+/// The interface that `f` is the default body of (`default` of a method of an interface), if any.
+pub(super) fn default_iface(p: &Program, f: FnId) -> Option<TypeId> {
+    p.types.iter().enumerate().find_map(|(i, t)| {
+        t.iface_methods()
+            .iter()
+            .any(|m| m.default == Some(f))
+            .then_some(TypeId(i as u32))
+    })
+}
+
+/// Whether `ty` is `Self`, the type parameter of an interface's default body.
+pub(super) fn is_self(ty: &Ty) -> bool {
+    matches!(ty, Ty::Param(_, name) if &**name == "Self")
+}
+
+/// [`kind_of`] for a type in the signature of a function that is the default body of interface
+/// `self_iface`: the `Self` of the body is a [`Kind::Dyn`] of the interface. Every value of type
+/// `Self` (the receiver, a parameter, the result) is an object of the receiver's class.
+pub(super) fn kind_in(p: &Program, ty: &Ty, self_iface: Option<TypeId>) -> Result<Kind, String> {
+    match self_iface {
+        Some(i) if is_self(ty) => Ok(Kind::Dyn(i)),
+        _ => kind_of(p, ty),
+    }
+}
+
+/// [`ret_kind_of`] for the result of a function that may be the default body of `self_iface`.
+pub(super) fn ret_kind_in(
+    p: &Program,
+    ty: &Ty,
+    self_iface: Option<TypeId>,
+) -> Result<Kind, String> {
+    match self_iface {
+        Some(i) if is_self(ty) => Ok(Kind::Dyn(i)),
+        _ => ret_kind_of(p, ty),
+    }
+}
+
+/// The implementations a call of method `method` of interface `iface` can run, by class: every
+/// non-generic user class with an `impl` of the interface, and the function that `impl` has for
+/// the method (the class's own, or the interface's default body). The whole program is known at
+/// build time, so these are the classes the compiled dispatch tests for (design 7.3); an object
+/// of any other class makes the call the `DISPATCH` fault.
+pub(super) fn dyn_targets(
+    p: &Program,
+    iface: TypeId,
+    method: u32,
+) -> Result<Vec<(TypeId, FnId)>, String> {
+    let mut by_class: std::collections::BTreeMap<TypeId, FnId> = Default::default();
+    let name = |i: TypeId| p.types[i.0 as usize].name.clone();
+    for imp in p.impls.iter().filter(|i| i.iface == iface) {
+        if !imp.iface_args.is_empty() {
+            return Err(format!("the generic interface `{}`", name(iface)));
+        }
+        let Ty::Adt(cid, args) = &imp.target else {
+            // A struct, an enum or a built-in type implementing it: no object of a class is one,
+            // and the pass refuses such an impl of a `@realtime` method (6.5).
+            continue;
+        };
+        let def = &p.types[cid.0 as usize];
+        if !args.is_empty()
+            || !def.params.is_empty()
+            || cid.0 < colibri_check::types::FIRST_USER_TYPE
+            || !matches!(def.kind, TypeDefKind::Class { .. })
+        {
+            continue;
+        }
+        match imp.methods.get(method as usize) {
+            Some(Some(f)) => {
+                by_class.insert(*cid, *f);
+            }
+            _ => {
+                return Err(format!(
+                    "`{}` has no function for method {method} of `{}`",
+                    def.name,
+                    name(iface)
+                ));
+            }
+        }
+    }
+    if by_class.is_empty() {
+        return Err(format!(
+            "no class implements `{}`: nothing for a call of its method to run",
+            name(iface)
+        ));
+    }
+    Ok(by_class.into_iter().collect())
 }
 
 /// The kind of field `idx` of class `t`.
@@ -435,6 +540,9 @@ pub(super) struct FnInfo<'a> {
     pub effs: Vec<Option<Eff>>,
     /// The functions it calls.
     pub calls: BTreeSet<FnId>,
+    /// For each `Unhold` that can be reached, the register of the list whose `HoldIter` it
+    /// pairs with (the compiler nests the holds of a function, so the pairing is static).
+    pub unholds: std::collections::BTreeMap<usize, Reg>,
     /// The module values it reads (`GetGlobal` of a reachable pc): each is folded into the code or
     /// read through the const table, which `compile_with` decides for the whole call graph.
     pub globals: BTreeSet<GlobalId>,
@@ -511,7 +619,8 @@ impl<'a> FnInfo<'a> {
         if def.host.is_some() {
             return Err(refuse("a host function has no compiled form".into()));
         }
-        if def.type_params > 0 {
+        let self_iface = default_iface(prog, id);
+        if def.type_params > 1 || (def.type_params == 1 && self_iface.is_none()) {
             return Err(refuse(
                 "a generic function (no `Bound` calls or generic code in phase 1)".into(),
             ));
@@ -524,17 +633,14 @@ impl<'a> FnInfo<'a> {
         if !def.body.captures.is_empty() {
             return Err(refuse("a closure body".into()));
         }
-        if !chunk.defers.is_empty() {
-            return Err(refuse(
-                "`defer` (not yet supported by the compiler, since M2)".into(),
-            ));
-        }
         let mut params = Vec::new();
         for (i, p) in def.sig.params.iter().enumerate() {
-            params.push(kind_of(prog, p).map_err(|e| refuse(format!("parameter {i}: {e}")))?);
+            params.push(
+                kind_in(prog, p, self_iface).map_err(|e| refuse(format!("parameter {i}: {e}")))?,
+            );
         }
-        let ret =
-            ret_kind_of(prog, &def.sig.ret).map_err(|e| refuse(format!("return type: {e}")))?;
+        let ret = ret_kind_in(prog, &def.sig.ret, self_iface)
+            .map_err(|e| refuse(format!("return type: {e}")))?;
         let code: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
         let lines = (0..code.len())
             .map(|pc| chunk.spans.get(pc).map_or(0, |s| line_of(*s)))
@@ -550,6 +656,7 @@ impl<'a> FnInfo<'a> {
             states: Vec::new(),
             effs: Vec::new(),
             calls: BTreeSet::new(),
+            unholds: std::collections::BTreeMap::new(),
             globals: BTreeSet::new(),
             shims: BTreeSet::new(),
             uses_table: false,
@@ -654,6 +761,15 @@ impl<'a> FnInfo<'a> {
         }
     }
 
+    /// The interface, the method and the number of values (receiver included) of the interface
+    /// call site `site`.
+    pub fn iface_site(&self, site: u16) -> Result<(TypeId, u32, u16), String> {
+        match self.chunk.sites.get(usize::from(site)) {
+            Some(Site::Iface(s)) => Ok((s.iface, s.method, s.argc)),
+            _ => Err("an interface call without its site".into()),
+        }
+    }
+
     pub fn call_site(&self, site: u16) -> Result<FnId, String> {
         match self.chunk.sites.get(usize::from(site)) {
             Some(Site::Call(f)) => Ok(*f),
@@ -670,8 +786,15 @@ impl<'a> FnInfo<'a> {
         (0..self.code.len())
             .find(|&pc| {
                 self.states[pc].is_some()
-                    && matches!(self.code[pc], Op::Call { site, .. }
-                        if self.call_site(site).ok() == Some(callee))
+                    && match self.code[pc] {
+                        Op::Call { site, .. } => self.call_site(site).ok() == Some(callee),
+                        // A call through an interface can run any implementation of the method.
+                        Op::CallDyn { site, .. } | Op::CallBound { site, .. } => self
+                            .iface_site(site)
+                            .and_then(|(i, m, _)| dyn_targets(self.prog, i, m))
+                            .is_ok_and(|ts| ts.iter().any(|&(_, f)| f == callee)),
+                        _ => false,
+                    }
             })
             .unwrap_or(0)
     }
@@ -731,6 +854,57 @@ impl<'a> FnInfo<'a> {
             Some(Site::Lit(l)) => Ok(l),
             _ => Err("a literal test without its literal".into()),
         }
+    }
+
+    /// Pairs every reachable `Unhold` with the `HoldIter` it lets go of: the holds of a function
+    /// are a stack (`break`, `continue` and `return` let go of the ones they leave, in order), so
+    /// a forward pass over the reached code with the list registers held at each point finds it.
+    /// Two paths that arrive with different holds, or an `Unhold` with none, are refused.
+    fn pair_holds(&mut self) -> Result<(), Refusal> {
+        let mut at: Vec<Option<Vec<Reg>>> = vec![None; self.code.len()];
+        at[0] = Some(Vec::new());
+        let mut work = vec![0usize];
+        while let Some(pc) = work.pop() {
+            let mut held = at[pc].clone().expect("a reached pc has its holds");
+            match self.code[pc] {
+                Op::HoldIter { r } => held.push(r),
+                Op::Unhold => {
+                    let Some(r) = held.pop() else {
+                        return Err(self.refusal(pc, "a release of a hold that is not held".into()));
+                    };
+                    if !matches!(
+                        self.states[pc].as_ref().map(|s| &s[usize::from(r)]),
+                        Some(Slot::Is(Kind::List(_)))
+                    ) {
+                        return Err(self.refusal(
+                            pc,
+                            "a hold released after its list register was reused".into(),
+                        ));
+                    }
+                    self.unholds.insert(pc, r);
+                }
+                _ => {}
+            }
+            let succs = self.effs[pc]
+                .as_ref()
+                .map(|e| e.succs.clone())
+                .unwrap_or_default();
+            for s in succs {
+                match &at[s] {
+                    None => {
+                        at[s] = Some(held.clone());
+                        work.push(s);
+                    }
+                    Some(old) if *old != held => {
+                        return Err(
+                            self.refusal(s, "paths that meet holding different lists".into())
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The element kind of a list register, for `ListGetAt` and `ListSetAt`.
@@ -905,6 +1079,13 @@ impl<'a> FnInfo<'a> {
         }
         match op {
             Op::Step { .. } | Op::Mark | Op::CheckHooks | Op::FoldHooks => {}
+            // The deferred statement of a `defer`, which the bytecode compiler put inline at every
+            // normal exit of its scope: its code is ordinary code of the function. What guards it
+            // is the interpreter's budget grace (`SkipIfDead`, a coroutine that was cancelled):
+            // compiled code has none, so the statement always runs and there is nothing to skip.
+            // The landing pads (what a panic runs) are not reachable from the entry: a fault
+            // returns at once and no `defer` runs on it (design 7.3, open question 19).
+            Op::SkipIfDead { .. } => {}
             // A back edge: the lowering charges the budget (`Em::charge`).
             Op::Loop { off, .. } => succs = vec![jt(i64::from(off))],
             Op::DropCheck { r } | Op::Drop { r } | Op::DropInert { r } => defs.push((r, Unit)),
@@ -1057,11 +1238,16 @@ impl<'a> FnInfo<'a> {
                 if callee.host.is_some() {
                     return Err(format!("a call of the host function {}", callee.name));
                 }
+                let own = default_iface(self.prog, f);
                 for (k, pty) in callee.sig.params.iter().enumerate() {
-                    let want =
-                        kind_of(self.prog, pty).map_err(|e| format!("{}: {e}", callee.name))?;
+                    let want = kind_in(self.prog, pty, own)
+                        .map_err(|e| format!("{}: {e}", callee.name))?;
                     let got = rd(st, base + k as u16)?;
-                    if *got != want {
+                    // A class object is a fine `Self` for a default body (one body for every
+                    // class, dispatching on the class id): the receiver, or any other value of
+                    // type `Self`, which the checker made an object of the receiver's class.
+                    let dyn_self = own.is_some() && is_self(pty) && matches!(got, Kind::Obj(_));
+                    if *got != want && !dyn_self {
                         return Err(format!(
                             "argument {k} of the call to {} is {got}, {want} is needed",
                             callee.name
@@ -1071,10 +1257,83 @@ impl<'a> FnInfo<'a> {
                 // The call window and every register above it belong to the callee: none of
                 // them holds a value of this function afterwards (the native tier's analysis
                 // says the same, `defs_from`).
+                // A result of type `Self` is an object of the receiver's class: the caller's
+                // kind of the receiver (as a body compiled for that class would return it).
+                let ret = if own.is_some() && is_self(&callee.sig.ret) {
+                    rd(st, base)?.clone()
+                } else {
+                    ret_kind_of(self.prog, &callee.sig.ret)?
+                };
                 for r in base..self.chunk.nregs {
                     defs.push((r, Unit));
                 }
-                defs.push((d, ret_kind_of(self.prog, &callee.sig.ret)?));
+                defs.push((d, ret));
+            }
+            Op::CallDyn { d, base, site } | Op::CallBound { d, base, site } => {
+                let (iface, method, argc) = self.iface_site(site)?;
+                match rd(st, base)? {
+                    Kind::Dyn(i) if *i == iface => {}
+                    other => {
+                        return Err(format!(
+                            "a call of an interface method on {other}: only a value of the \
+                             interface itself (a field or an element of an interface type, or \
+                             the `Self` of a default body) is dispatched"
+                        ));
+                    }
+                }
+                let the_iface = Kind::Dyn(iface);
+                // Each implementation's result kind, with its class.
+                let mut rets: Vec<(TypeId, Kind)> = Vec::new();
+                for (cls, f) in dyn_targets(self.prog, iface, method)? {
+                    let callee = &self.prog.fns[f.0 as usize];
+                    if callee.host.is_some() || callee.sig.params.len() != usize::from(argc) {
+                        return Err(format!(
+                            "{} does not take the {argc} values of the call",
+                            callee.name
+                        ));
+                    }
+                    let own = default_iface(self.prog, f);
+                    for (k, pty) in callee.sig.params.iter().enumerate().skip(1) {
+                        let want = kind_in(self.prog, pty, own)
+                            .map_err(|e| format!("{}: {e}", callee.name))?;
+                        let got = rd(st, base + k as u16)?;
+                        // A value of type `Self` in a default body (an interface value of the
+                        // interface here) is an object of the receiver's class, so of this arm's:
+                        // what the class's own method takes for a `Self` of the interface.
+                        let self_arg = *got == the_iface && want == Kind::Obj(cls);
+                        if *got != want && !self_arg {
+                            return Err(format!(
+                                "argument {k} of the call to {} is {got}, {want} is needed",
+                                callee.name
+                            ));
+                        }
+                    }
+                    let r = ret_kind_in(self.prog, &callee.sig.ret, own)
+                        .map_err(|e| format!("{}: {e}", callee.name))?;
+                    rets.push((cls, r));
+                }
+                // One result kind: the same for every implementation, or a result of type `Self`
+                // (the default body's, or an object of each arm's own class), which is an object
+                // of the receiver's class, an interface value of the interface.
+                let first = rets.first().expect("at least one target").1.clone();
+                let ret = if rets.iter().all(|(_, r)| *r == first) {
+                    first
+                } else if rets
+                    .iter()
+                    .all(|(cls, r)| *r == the_iface || *r == Kind::Obj(*cls))
+                {
+                    the_iface
+                } else {
+                    let other = rets.iter().map(|(_, r)| r).find(|r| **r != first);
+                    return Err(format!(
+                        "the implementations return {first} and {}: one result kind",
+                        other.expect("two kinds")
+                    ));
+                };
+                for r in base..self.chunk.nregs {
+                    defs.push((r, Unit));
+                }
+                defs.push((d, ret));
             }
             Op::Math { f, d, a, b } => {
                 need(st, a, &Float)?;
@@ -1194,6 +1453,20 @@ impl<'a> FnInfo<'a> {
             Op::GetGlobal { d, g } | Op::GetGlobalChecked { d, g } => {
                 defs.push((d, self.global_kind(g)?))
             }
+            // The loop over a list (`for x in list`): the guard is held for the whole loop, the
+            // position is the register after the list, and a trip pays one step of the budget.
+            // `for mut` (the place holds) has no compiled form.
+            Op::HoldIter { r } => {
+                Self::element(st, r)?;
+                need(st, r + 1, &Int)?;
+            }
+            Op::ForListNext { d, a } => {
+                let el = Self::element(st, a)?;
+                need(st, a + 1, &Int)?;
+                defs.push((d, el));
+                succs = vec![pc + 2, pc + 1];
+            }
+            Op::Unhold => {}
             Op::ListLen { d, l } => {
                 Self::element(st, l)?;
                 defs.push((d, Int));
@@ -1303,6 +1576,7 @@ impl<'a> FnInfo<'a> {
             }
             self.effs[pc] = Some(eff);
         }
+        self.pair_holds()?;
         // A string literal has a compiled form only as the message of a `panic` or an `assert`
         // (a string is a value of M3): every load of one must be read there, from the register
         // it was loaded into.
@@ -1376,6 +1650,13 @@ impl<'a> FnInfo<'a> {
                             self.uses_table |= super::lower::math_host_uses_table(m);
                         }
                     }
+                }
+                Op::CallDyn { site, .. } | Op::CallBound { site, .. } => {
+                    let (iface, method, _) =
+                        self.iface_site(site).map_err(|e| self.refusal(pc, e))?;
+                    let targets =
+                        dyn_targets(self.prog, iface, method).map_err(|e| self.refusal(pc, e))?;
+                    self.calls.extend(targets.into_iter().map(|(_, f)| f));
                 }
                 Op::GetGlobal { g, .. } | Op::GetGlobalChecked { g, .. } => {
                     self.globals.insert(GlobalId(g));

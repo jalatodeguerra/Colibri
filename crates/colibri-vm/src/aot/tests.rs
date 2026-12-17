@@ -652,7 +652,7 @@ fn what_cannot_be_typed_is_refused_with_function_and_line() {
 }
 
 #[test]
-fn a_mutating_receiver_defer_and_generics_are_refused() {
+fn a_mutating_receiver_a_defer_of_a_host_call_and_generics_are_refused() {
     let src = "struct P { n: int }\nimpl P {\n    fn bump(mut self) { self.n = self.n + 1 }\n}\n";
     let (program, _) = crate::source::check_source(src).unwrap();
     let name = &program
@@ -664,8 +664,10 @@ fn a_mutating_receiver_defer_and_generics_are_refused() {
     let r = refusal(src, name);
     assert!(r.reason.contains("mut self"), "{r}");
     let src = "fn f(a: int) -> int {\n    defer print(a)\n    return a\n}\n";
+    // A `defer` compiles (row 9, part 2); what it holds is held to the same rules, at its line.
     let r = refusal(src, "f");
-    assert!(r.reason.contains("defer"), "{r}");
+    assert_eq!(r.line, 2, "{r}");
+    assert!(r.op.starts_with("Print"), "{r}");
     let r = refusal("fn id[T](a: T) -> T { return a }\n", "id");
     assert!(r.reason.contains("generic"), "{r}");
 }
@@ -853,6 +855,11 @@ pub(super) fn contents(v: &CoValue) -> Vec<u64> {
         CoValue::Float(f) => out.push(f.to_bits()),
         CoValue::Bool(b) => out.push(u64::from(*b)),
         CoValue::Obj(_) | CoValue::List(_) => out.extend(contents(x)),
+        // An interface value: what it wraps (a class object).
+        CoValue::Dyn(d) => {
+            out.push(u64::from(d.impl_id));
+            out.extend(contents(&d.val));
+        }
         // A handle: its kind and the bits of every cell it names.
         CoValue::Sync(h) => out.extend(super::tests_sync::sync_words(h)),
         // A buffer: its length, whether it is frozen, and its elements as words (the last one
@@ -2537,6 +2544,27 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         (
             "sync_handles_in_a_field",
             "row_sync_handles_in_a_field_and_a_list_are_the_interpreters",
+        ),
+        // Row 9 part 2: calls through interface values (the corpus runs the form of the row on
+        // a graph, as `let_of_a_reference_type` does; `tests_dyn` has the focused tests).
+        (
+            "call_dyn_interface_method",
+            "every_program_of_the_corpus_runs_the_same_compiled",
+        ),
+        (
+            "call_dyn_second_impl_at_one_site",
+            "every_program_of_the_corpus_runs_the_same_compiled",
+        ),
+        // Row 9 part 2: `defer`, in the corpus (and `tests_defer`, which has the focused tests).
+        (
+            "defer",
+            "every_program_of_the_corpus_runs_the_same_compiled",
+        ),
+        // Row 9 part 2: `for x in list`, in the corpus (and `tests_forlist`, which has the focused
+        // tests: the hold, the faults, the budget, the hooks).
+        (
+            "for_in_list_of_scalars",
+            "every_program_of_the_corpus_runs_the_same_compiled",
         ),
         // Row 10: `Ring[T]`, in `tests_ring.rs` (the rings are handles that the harness's
         // `Prog` cannot make, so the differential tests there make their own).
