@@ -591,6 +591,34 @@ fn every_program_of_the_corpus_runs_the_same_compiled() {
     let _ = FLOATS;
 }
 
+/// Inlining (row 16) changes no result: every program of the corpus runs as the interpreter does
+/// with no call inlined and with every call inlined that the growth limit allows, and the default
+/// (the run above) does inline calls in the corpus.
+#[test]
+fn the_corpus_runs_the_same_with_and_without_inlining() {
+    let mut sites = 0;
+    for p in corpus() {
+        sites += p.run(1).inlined.len();
+    }
+    assert!(
+        sites > 40,
+        "the default inlined {sites} calls of the corpus"
+    );
+    for (what, inline) in [("no inlining", 0), ("inlining everything", u16::MAX)] {
+        let options = Options {
+            inline,
+            ..Options::default()
+        };
+        let mut sites = 0;
+        for p in corpus() {
+            let r = p.run_with(1, options.clone());
+            r.assert_clean(&format!("{} ({what})", p.name));
+            sites += r.inlined.len();
+        }
+        assert_eq!(sites == 0, inline == 0, "{what}: {sites} calls inlined");
+    }
+}
+
 /// Hook mode (row 14) changes no result: every program of the corpus, compiled with the TSan
 /// hooks (which do nothing here), runs the same as the interpreter, and so do generated ones.
 #[test]
