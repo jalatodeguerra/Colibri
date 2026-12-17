@@ -257,6 +257,12 @@ pub(super) struct Report {
     pub by_kind: [usize; 5],
     /// How many calls faulted alike in both tiers, by fault code.
     pub fault_codes: [usize; colibri_rt_abi::FAULT_CODES as usize],
+    /// The calls the compiler inlined, as `(caller, callee)` names, one per call site
+    /// ([`crate::aot::Compiled::inlined`]).
+    pub inlined: Vec<(String, String)>,
+    /// The functions in which loop-carried fields were promoted
+    /// ([`crate::aot::Compiled::promoted`]), by name.
+    pub promoted: Vec<(String, crate::aot::PromoteStats)>,
 }
 
 /// What a disagreement was about (the positive controls check that the comparison they aim at
@@ -287,6 +293,20 @@ impl Report {
         self.mismatch_count += 1;
         if self.mismatches.len() < MAX_KEPT {
             self.mismatches.push(text);
+        }
+    }
+
+    /// Adds the disagreements of `other`, a run of the same program with other options, saying
+    /// which in each.
+    pub(super) fn absorb(&mut self, what: &str, other: Report) {
+        for (i, n) in other.by_kind.iter().enumerate() {
+            self.by_kind[i] += n;
+        }
+        self.mismatch_count += other.mismatch_count;
+        for m in other.mismatches {
+            if self.mismatches.len() < MAX_KEPT {
+                self.mismatches.push(format!("[{what}] {m}"));
+            }
         }
     }
 
@@ -1039,6 +1059,19 @@ fn combos(kinds: &[Kind], cap: usize, seed: u64) -> Vec<Vec<Arg>> {
 /// parameters.
 pub(super) fn run_in(h: &mut Harness, spec: &Spec<'_>) -> Report {
     let mut r = Report::default();
+    let name_of = |f: colibri_check::hir::FnId| h.program.fns[f.0 as usize].name.clone();
+    r.inlined = h
+        .compiled
+        .inlined
+        .iter()
+        .map(|(a, b)| (name_of(*a), name_of(*b)))
+        .collect();
+    r.promoted = h
+        .compiled
+        .promoted
+        .iter()
+        .map(|(f, s)| (name_of(*f), *s))
+        .collect();
     for name in spec.roots {
         // A root that gives a reference is compiled (a callee, a root of the object) but not called:
         // the harness compares what a call returns, and a reference is not a value of it.
@@ -1137,7 +1170,29 @@ pub(super) fn run_program(src: &str, spec: &Spec<'_>, mut setup: Setup) -> Repor
 /// its arguments. A panic of the harness (a program that does not check, or one with a fault the
 /// harness has no code for) is a disagreement of the report, with its text.
 pub(super) fn run_generated(g: &super::diff_gen::Generated, seed: u64) -> Report {
-    run_generated_with(g, seed, crate::aot::Options::default())
+    let options = crate::aot::Options::default();
+    let mut r = run_generated_with(g, seed, options.clone());
+    // The same program with no call inlined, with every call inlined that the growth limit
+    // allows, and with no promotion of fields: each is the interpreter's (the report's counts
+    // are the first run's).
+    for (what, inline, promote) in [
+        ("without inlining", 0, true),
+        ("inlining everything", u16::MAX, true),
+        ("without promotion", crate::aot::INLINE_MAX, false),
+        ("inlining everything, without promotion", u16::MAX, false),
+    ] {
+        let other = run_generated_with(
+            g,
+            seed,
+            crate::aot::Options {
+                inline,
+                promote,
+                ..options.clone()
+            },
+        );
+        r.absorb(what, other);
+    }
+    r
 }
 
 /// [`run_generated`] with the compiler's options (the positive controls give a mutation).

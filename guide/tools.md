@@ -676,6 +676,25 @@ instruction, at a form that has no compiled form, and when an entry's static sta
 `--stack-limit` (256 KiB by default). The object has no undefined symbol: the build checks it, so
 the link of a plugin needs nothing but the object.
 
+The compiler **inlines small functions** into their callers (a direct call, a method call on a
+class, and the arms of a call through an interface): a callee of at most 160 Cranelift instructions
+(after its own calls were inlined into it), up to eight times that much into one caller, never a
+recursive one (recursion is refused). Faults, the loop budget and the results are what they are
+without it: a fault in an inlined callee records the callee's function and line, and the caller
+stops where it did. The static stack bound is computed from the code that is left: a callee that
+was inlined is part of its caller's frame. That usually makes the bound smaller, but not always
+(a caller's frame grows by what the inlined code spills, and it stays that size during the calls
+it still makes), so a program close to `--stack-limit` can need `--no-inline`. The build prints
+how many calls it inlined, and `--no-inline` turns it off (the object, and its program hash, then
+differ).
+
+In a loop that has no call, atomic or other synchronising operation left in it, a class field that
+the loop reads (the fields of `self`, of a parameter, of a field that is itself an object, but not
+those an interface method reaches through its receiver) is loaded once before the loop and kept in
+a register; every store stays where it is, so a fault, a `break`, a `return` and a frozen object
+behave exactly as without it. The build prints how many fields it promoted, and `--no-promote`
+turns it off (the object, and its program hash, then differ). It is also off with `--tsan`.
+
 A realtime host function (from an `--interface` file) is called through a **host shim**, a slot of
 the run-time table the host fills. The build prints each one (`host shim 0 (slot 256): host.gain
 fn(Float) -> Float`), and the object's record holds the same table: a host that is not `colibri`
@@ -686,7 +705,7 @@ missing or have another signature than the code was compiled against.
 The **program hash** (32 bytes, SHA-256) covers the pack's bytes (the program's sources, its
 `@when` settings and the length and check sum of its assets), this version of `colibri`, the
 layout numbers of the compiled code, every option that changes the code or what it means
-(`--no-budget`, `--no-vectorize`, `--tsan`, `--rt-audit`, and the budget policy with its cap) and
+(`--no-budget`, `--no-vectorize`, `--no-inline`, `--no-promote`, `--tsan`, `--rt-audit`, and the budget policy with its cap) and
 the host shims the code calls, which the interface files decided. A host computes
 the same hash from the pack it loaded, without the compiler, and `Vm::activate_object` refuses an
 object whose hash differs with `ActivateReason::Program` (which tells a hook-mode object and

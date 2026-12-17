@@ -37,6 +37,29 @@
 //! float arithmetic over `f32` and `float` buffers runs four elements per step in 128-bit vectors
 //! and finishes in the scalar loop; the result is the scalar loop's, bit for bit.
 //!
+//! **Inlining** (row 16, [`inline`]): a direct call of a small function is replaced by the callee's
+//! finished Cranelift body (`Context::inline`, which `cranelift-codegen` 0.138 offers; the callees
+//! are compiled first, so a small chain collapses into its root). A callee of at most
+//! [`Options::inline`] instructions after its own inlining (default [`INLINE_MAX`]), at most
+//! [`INLINE_GROWTH`] times that many per caller; `0` turns it off. Because the body is the callee's
+//! own, a fault inside it records the callee's function, line and `aux`, the caller's test of
+//! `io.fault.code` after the call stays and stops it as before, the loop budget is charged by the
+//! callee's loops as before (a call is free, inlined or not), and in hook mode the callee's entry
+//! and exit hooks are inside the inlined body (its entry is given the return address of the
+//! function it was inlined into: an inlined body has none of its own). The static stack bound is
+//! computed from the calls that are left after inlining ([`Compiled::inlined`] lists the others),
+//! and the size is in the program hash ([`Options::build_options`]). What inlining does not do:
+//! the per-sample cost of a method that reads and writes the fields of its receiver is the
+//! store-to-load latency of those fields (design 7.5, shapes (b) to (d)), which a call does not
+//! add and inlining does not remove; the promotion below does.
+//!
+//! **Promotion of loop-carried fields** (row 17, [`promote`]): in a loop with no call, atomic or
+//! other barrier, a class field that the loop reads is loaded once before the loop and carried in a
+//! register (the stores stay, write-through, so a fault, a `break`, a `return` and a frozen object
+//! see the memory the unpromoted code leaves), when every access to that field in the loop is
+//! through one loop-invariant object. Off with [`Options::promote`] and in hook mode; the flag is
+//! in the program hash ([`Options::build_options`]).
+//!
 //! The loop budget (row 9, design 7.4.4): every `while` (and `loop`) back edge subtracts one from
 //! `io.budget`, a counted `for` subtracts its trip count once, at its entry (before the vector plan
 //! is consulted, so the vector and the scalar loop charge alike), and a budget that cannot pay is
@@ -189,8 +212,10 @@ mod emit;
 mod fold;
 pub mod gate;
 mod host;
+mod inline;
 mod kinds;
 mod lower;
+mod promote;
 mod roots;
 // The harness of the differential tests, and what runs through it outside the unit tests: the
 // generated programs of the `aot-fuzz` feature (the fuzz target and the seeded test).
@@ -240,6 +265,8 @@ mod tests_forlist;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_hints;
+#[cfg(test)]
+mod tests_inline;
 #[cfg(all(test, feature = "aot-run"))]
 mod tests_inproc;
 #[cfg(test)]
@@ -249,6 +276,8 @@ mod tests_num;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_obj;
+#[cfg(test)]
+mod tests_promote;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_ring;
@@ -291,8 +320,10 @@ pub use contract::{Contract, contract_layout};
 pub use emit::{Emitted, EntrySpec, Exports, ObjectSpec, Target, emit_object};
 pub use fold::{Folded, fold};
 pub use host::MATH_HOST_FNS;
+pub use inline::{INLINE_GROWTH, INLINE_MAX};
 use kinds::FnInfo;
 pub use kinds::Refusal;
+pub use promote::Stats as PromoteStats;
 pub use roots::{RootSpec, resolve_roots};
 
 /// The handle kind number (the layout contract's `sync.kind.*`: `colibri_core::sync::KIND_BOOL`,
@@ -411,6 +442,17 @@ pub struct Compiled {
     /// The functions whose hint is at the cap ([`BudgetPolicy::max_budget`]) and why: the build
     /// warns about each entry among them.
     pub budget_capped: BTreeMap<FnId, CapNote>,
+    /// The calls that were inlined ([`inline`]), as `(caller, callee)`, one entry per call site
+    /// that was replaced by the callee's body, in the order the functions were compiled (callees
+    /// before callers). Empty when [`Options::inline`] is 0.
+    pub inlined: Vec<(FnId, FnId)>,
+    /// The size of each function's body in Cranelift instructions, after the calls that were
+    /// inlined into it: the number the inliner compares with [`Options::inline`].
+    pub body_sizes: BTreeMap<FnId, usize>,
+    /// What the promotion of loop-carried fields did ([`promote`]): per function that had a loop
+    /// promoted, the loops, the fields and the loads replaced. Empty when [`Options::promote`] is
+    /// off and in hook mode.
+    pub promoted: BTreeMap<FnId, promote::Stats>,
 }
 
 impl Compiled {
@@ -468,7 +510,9 @@ pub struct ShimUse {
 /// sum of frame sizes along a path, plus [`Options::runtime_stack`] for the run-time function
 /// (a wrapper or a shim) that the deepest path may be in. A frame is what Cranelift reserves
 /// (spills, outgoing arguments, saved registers) plus the return address and the saved frame
-/// pointer, 16 bytes.
+/// pointer, 16 bytes. The path is through the calls that are left after inlining ([`inline`]): a
+/// callee that was inlined is part of its caller's frame, and its use of the run-time table is the
+/// caller's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StackReport {
     /// The frame of each function, in `FnId` order.
@@ -525,6 +569,17 @@ pub struct Options {
     /// Whether the idiom vectorizer runs (7.5): on by default; the tests switch it off to have
     /// the scalar loop to compare with.
     pub vectorize: bool,
+    /// The largest callee, in Cranelift instructions (after its own inlining), that the compiler
+    /// inlines at a direct call (plan row 16, [`inline`]); 0 turns inlining off, which the tests
+    /// do to have the calls to compare with. A build option: the bytes of the object differ with
+    /// it, so it is in the program hash ([`Options::build_options`]).
+    pub inline: u16,
+    /// Whether the compiler promotes loop-carried class fields to registers (plan row 17,
+    /// [`promote`]). On by default; the tests switch it off to have the unpromoted code to
+    /// compare with, and `colibri build-rt --no-promote` does. A build option: the bytes of the
+    /// object differ with it, so it is in the program hash ([`Options::build_options`]). Hook
+    /// mode ([`Options::tsan`]) never promotes, whatever this says.
+    pub promote: bool,
     /// Hook mode for ThreadSanitizer (design 7.6, row 14): every compiled function calls
     /// `__tsan_func_entry` (with its return address) first and `__tsan_func_exit` before every
     /// return, and every load and store of heap memory is preceded by `__tsan_read<N>` or
@@ -570,6 +625,8 @@ impl Options {
         BuildOptions {
             budget: self.budget,
             vectorize: self.vectorize,
+            inline: self.inline,
+            promote: self.promote,
             tsan: self.tsan,
             rt_audit: self.rt_audit,
             runtime_stack: self.runtime_stack,
@@ -605,6 +662,8 @@ impl Default for Options {
             runtime_stack: RUNTIME_STACK,
             budget: true,
             vectorize: true,
+            inline: INLINE_MAX,
+            promote: true,
             tsan: false,
             budget_policy: BudgetPolicy::default(),
             rt_audit: false,
@@ -789,8 +848,14 @@ fn check_symbols(
 }
 
 /// The largest sum of frames over a path of the (acyclic) call graph of each root.
+///
+/// `calls` and `table` say what each function does **after inlining** (the calls it still
+/// makes, and whether it or anything inlined into it calls through the table): a callee that was
+/// inlined is part of its caller's frame, and is no longer a frame below it.
 fn stack_report(
     ans: &BTreeMap<FnId, FnInfo>,
+    calls: &BTreeMap<FnId, BTreeSet<FnId>>,
+    table: &BTreeMap<FnId, bool>,
     frames: &BTreeMap<FnId, u64>,
     roots: &[FnId],
     runtime_stack: u64,
@@ -799,26 +864,21 @@ fn stack_report(
     // Post-order over the acyclic graph, so that every callee has its bound before its caller.
     let mut bound: HashMap<FnId, u64> = HashMap::new();
     for root in ans.keys() {
-        let mut path = vec![(*root, ans[root].calls.iter().copied().collect::<Vec<_>>())];
+        let mut path = vec![(*root, calls[root].iter().copied().collect::<Vec<_>>())];
         while let Some((f, rest)) = path.last_mut() {
             let f = *f;
             if let Some(g) = rest.pop() {
                 if !bound.contains_key(&g) {
-                    path.push((g, ans[&g].calls.iter().copied().collect()));
+                    path.push((g, calls[&g].iter().copied().collect()));
                 }
                 continue;
             }
-            let below = ans[&f]
-                .calls
+            let below = calls[&f]
                 .iter()
                 .map(|c| bound[c])
                 .max()
                 .unwrap_or(0)
-                .max(if ans[&f].uses_table || tsan {
-                    runtime_stack
-                } else {
-                    0
-                });
+                .max(if table[&f] || tsan { runtime_stack } else { 0 });
             bound.insert(f, frames[&f] + below);
             path.pop();
         }
@@ -949,15 +1009,33 @@ pub fn compile_with<M: Module>(
             }
         }
     }
-    // 3. Emit.
+    // 3. Emit. First the body of every function, callees before callers, so that a caller can
+    // take its callees' finished bodies ([`inline`]); then the functions are defined in `FnId`
+    // order (the order of the object's tables).
     let frontend = module.target_config();
     let mut cctx = module.make_context();
     let mut fctx = FunctionBuilderContext::new();
     let mut fault_lines = Vec::new();
-    let mut vectorized = Vec::new();
-    let mut frames: BTreeMap<FnId, u64> = BTreeMap::new();
-    let mut code: Vec<CodeInfo> = Vec::new();
-    for (f, an) in &ans {
+    let mut vectorized_by: BTreeMap<FnId, Vec<u32>> = BTreeMap::new();
+    let by_func: HashMap<FuncId, FnId> = ids.iter().map(|(f, id)| (*id, *f)).collect();
+    let graph: BTreeMap<FnId, BTreeSet<FnId>> =
+        ans.iter().map(|(f, a)| (*f, a.calls.clone())).collect();
+    let mut bodies: BTreeMap<FnId, cranelift_codegen::ir::Function> = BTreeMap::new();
+    let mut sizes: BTreeMap<FnId, usize> = BTreeMap::new();
+    // What each function does after inlining, for the stack bound: the calls it still makes and
+    // whether it (or something inlined into it) calls through the table.
+    let mut calls_left: BTreeMap<FnId, BTreeSet<FnId>> = BTreeMap::new();
+    let mut table_use: BTreeMap<FnId, bool> = BTreeMap::new();
+    let mut inlined: Vec<(FnId, FnId)> = Vec::new();
+    let order = inline::callees_first(&graph).map_err(|(f, g)| {
+        Error::Backend(format!(
+            "{} calls {} on a cycle of the call graph, which the compiler should have refused \
+             (compiler defect)",
+            ans[&f].name, ans[&g].name
+        ))
+    })?;
+    for f in order {
+        let an = &ans[&f];
         cctx.clear();
         cctx.func.signature = signature(module, an);
         cctx.func.name = UserFuncName::user(0, f.0);
@@ -1002,8 +1080,9 @@ pub fn compile_with<M: Module>(
             em.vectorize = options.vectorize;
             em.budget = options.budget;
             em.tsan = options.tsan;
+            em.promote = options.promote && !options.tsan;
             em.tsan_entry();
-            if roots.contains(f) {
+            if roots.contains(&f) {
                 for (t, v) in narrow {
                     em.check_root_param(t, v);
                 }
@@ -1015,10 +1094,57 @@ pub fn compile_with<M: Module>(
             }
             em.make_blocks();
             em.emit_all()?;
-            vectorized.extend(em.vectorized.iter().map(|l| (f.0, *l)));
+            vectorized_by.insert(f, em.vectorized.clone());
             fault_lines.extend(em.finish_faults().into_iter().map(|l| (f.0, l)));
             em.b.seal_all_blocks();
             em.b.finalize(frontend);
+        }
+        // Inlining: the callees' finished bodies into this one.
+        let mut table = an.uses_table;
+        let mut took = Vec::new();
+        if options.inline > 0 && !an.calls.is_empty() {
+            let mut inliner = inline::Inliner {
+                bodies: &bodies,
+                sizes: &sizes,
+                by_func: &by_func,
+                max: usize::from(options.inline),
+                taken: 0,
+                done: Vec::new(),
+            };
+            cctx.inline(&mut inliner)
+                .map_err(|e| Error::Backend(format!("{}: inlining: {e:?}", an.name)))?;
+            took = inliner.done;
+        }
+        for g in &took {
+            table |= table_use[g];
+            inlined.push((f, *g));
+        }
+        calls_left.insert(
+            f,
+            inline::calls_of(&cctx.func)
+                .into_iter()
+                .map(|id| by_func[&id])
+                .collect(),
+        );
+        table_use.insert(f, table);
+        sizes.insert(f, inline::size(&cctx.func));
+        bodies.insert(f, cctx.func.clone());
+    }
+    let mut frames: BTreeMap<FnId, u64> = BTreeMap::new();
+    let mut code: Vec<CodeInfo> = Vec::new();
+    let mut promoted: BTreeMap<FnId, promote::Stats> = BTreeMap::new();
+    for (f, an) in &ans {
+        cctx.clear();
+        cctx.func = bodies.remove(f).expect("every function was built");
+        // Promotion runs over the finished body, after the callees were inlined into it (the
+        // bodies kept for the inliner are the unpromoted ones, so the sizes and the inlining do
+        // not depend on it).
+        if options.promote && !options.tsan {
+            let stats = promote::run(&mut cctx, module.isa())
+                .map_err(|e| Error::Backend(format!("{}: promotion: {e:?}", an.name)))?;
+            if stats != promote::Stats::default() {
+                promoted.insert(*f, stats);
+            }
         }
         module
             .define_function(ids[f], &mut cctx)
@@ -1049,9 +1175,21 @@ pub fn compile_with<M: Module>(
         });
         module.clear_context(&mut cctx);
     }
+    let vectorized: Vec<(u32, u32)> = vectorized_by
+        .iter()
+        .flat_map(|(f, ls)| ls.iter().map(|l| (f.0, *l)))
+        .collect();
     fault_lines.sort_unstable();
     fault_lines.dedup();
-    let stack = stack_report(&ans, &frames, roots, options.runtime_stack, options.tsan);
+    let stack = stack_report(
+        &ans,
+        &calls_left,
+        &table_use,
+        &frames,
+        roots,
+        options.runtime_stack,
+        options.tsan,
+    );
     for (r, bound) in &stack.roots {
         if *bound > options.stack_limit {
             return Err(Error::Stack {
@@ -1073,5 +1211,8 @@ pub fn compile_with<M: Module>(
         code,
         budget,
         budget_capped,
+        inlined,
+        body_sizes: sizes,
+        promoted,
     })
 }

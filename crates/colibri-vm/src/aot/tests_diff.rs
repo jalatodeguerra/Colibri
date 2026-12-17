@@ -591,6 +591,71 @@ fn every_program_of_the_corpus_runs_the_same_compiled() {
     let _ = FLOATS;
 }
 
+/// Inlining (row 16) changes no result: every program of the corpus runs as the interpreter does
+/// with no call inlined and with every call inlined that the growth limit allows, and the default
+/// (the run above) does inline calls in the corpus.
+#[test]
+fn the_corpus_runs_the_same_with_and_without_inlining() {
+    let mut sites = 0;
+    for p in corpus() {
+        sites += p.run(1).inlined.len();
+    }
+    assert!(
+        sites > 40,
+        "the default inlined {sites} calls of the corpus"
+    );
+    for (what, inline) in [("no inlining", 0), ("inlining everything", u16::MAX)] {
+        let options = Options {
+            inline,
+            ..Options::default()
+        };
+        let mut sites = 0;
+        for p in corpus() {
+            let r = p.run_with(1, options.clone());
+            r.assert_clean(&format!("{} ({what})", p.name));
+            sites += r.inlined.len();
+        }
+        assert_eq!(sites == 0, inline == 0, "{what}: {sites} calls inlined");
+    }
+}
+
+/// Promotion of loop-carried fields (row 17) changes no result: every program of the corpus runs
+/// as the interpreter does with the pass off, and with it on and every call inlined (the default
+/// is the run above), and the pass does promote fields in the corpus.
+#[test]
+fn the_corpus_runs_the_same_with_and_without_promotion() {
+    let mut fields = 0;
+    let mut functions = 0;
+    for p in corpus() {
+        let r = p.run(1);
+        fields += r.promoted.iter().map(|(_, s)| s.fields).sum::<u32>();
+        functions += r.promoted.len();
+    }
+    assert!(
+        functions >= 10 && fields >= 20,
+        "the default promoted {fields} fields in {functions} functions of the corpus"
+    );
+    for (what, promote, inline) in [
+        ("no promotion", false, super::INLINE_MAX),
+        ("no promotion, everything inlined", false, u16::MAX),
+        ("promotion, everything inlined", true, u16::MAX),
+        ("promotion, no inlining", true, 0),
+    ] {
+        let options = Options {
+            promote,
+            inline,
+            ..Options::default()
+        };
+        for p in corpus() {
+            let r = p.run_with(1, options.clone());
+            r.assert_clean(&format!("{} ({what})", p.name));
+            if !promote {
+                assert!(r.promoted.is_empty(), "{} ({what})", p.name);
+            }
+        }
+    }
+}
+
 /// Hook mode (row 14) changes no result: every program of the corpus, compiled with the TSan
 /// hooks (which do nothing here), runs the same as the interpreter, and so do generated ones.
 #[test]
@@ -603,6 +668,8 @@ fn the_corpus_in_hook_mode_runs_the_same_compiled() {
     for p in corpus() {
         let r = p.run_with(1, hook.clone());
         r.assert_clean(p.name);
+        // Hook mode never promotes (the module documentation of `promote`).
+        assert!(r.promoted.is_empty(), "{}: {:?}", p.name, r.promoted);
         calls += r.calls;
     }
     assert!(calls > 1000, "{calls}");
@@ -1109,9 +1176,12 @@ fn generated_programs_run_the_same_compiled() {
     let seeds_dir = std::env::var("COLIBRI_AOT_FUZZ_SEEDS").ok();
     let (mut calls, mut faults, mut states, mut bad) = (0, 0, 0, 0);
     let (mut activated, mut loose) = (0, 0);
+    let (mut promoted_fns, mut promoted_fields) = (0, 0);
     let mut codes = [0usize; colibri_rt_abi::FAULT_CODES as usize];
     for seed in first..first + iters {
         let (r, src, bytes, g_activated, g_loose) = run_seed(seed);
+        promoted_fns += r.promoted.len();
+        promoted_fields += r.promoted.iter().map(|(_, s)| s.fields).sum::<u32>();
         for (c, n) in codes.iter_mut().zip(r.fault_codes) {
             *c += n;
         }
@@ -1138,12 +1208,19 @@ fn generated_programs_run_the_same_compiled() {
     }
     eprintln!(
         "{iters} programs ({activated} activated, {loose} with NaNs compared by class), {calls} \
-         calls, {faults} faulted, {states} states compared; faults by code {codes:?}"
+         calls, {faults} faulted, {states} states compared; faults by code {codes:?}; \
+         {promoted_fields} fields promoted in {promoted_fns} functions"
     );
     assert_eq!(bad, 0, "{bad} programs disagree (the seeds are above)");
     if iters >= 100 {
         // Programs on an activated graph (the const table), and most compared bit for bit.
         assert!(activated > 0, "no generated program read the const table");
+        // Each program also ran with the promotion off (`run_generated`), and the pass found
+        // loops to work on in the generated programs.
+        assert!(
+            promoted_fns > 0 && promoted_fields > 0,
+            "no generated program had a field promoted"
+        );
         assert!(
             loose * 2 < iters as usize,
             "{loose} of {iters} compared NaNs by class"

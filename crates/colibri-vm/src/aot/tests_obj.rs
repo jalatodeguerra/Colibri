@@ -96,6 +96,18 @@ fn emit_with_pack(
     exports: Exports,
     pack: &[u8],
 ) -> super::Emitted {
+    emit_with_options(h, target, roots, exports, pack, Options::default())
+}
+
+/// [`emit_with_pack`] with the options of the compiler.
+pub(super) fn emit_with_options(
+    h: &Harness,
+    target: Target,
+    roots: &[&str],
+    exports: Exports,
+    pack: &[u8],
+    options: Options,
+) -> super::Emitted {
     let entries: Vec<EntrySpec> = roots
         .iter()
         .enumerate()
@@ -107,6 +119,7 @@ fn emit_with_pack(
         .collect();
     let mut spec = ObjectSpec::new(target, pack, &entries);
     spec.exports = exports;
+    spec.options = options;
     emit_object(&h.program, &spec, &|s| line_in(&h.sources, s))
         .unwrap_or_else(|e| panic!("{}: {e}", target.triple()))
 }
@@ -2207,12 +2220,26 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
 
     #[test]
     fn the_unwinder_walks_through_the_frames_of_a_linked_object() {
+        // Without inlining the three frames of the chain are there; with it (the default) the
+        // chain is one function, and the unwinder passes through that frame all the same.
+        for inline in [0, super::super::INLINE_MAX] {
+            let want: &[&str] = if inline == 0 {
+                &["f_div", "f_mid", "f_top"]
+            } else {
+                &["f_top"]
+            };
+            unwinder_walks(inline, want);
+        }
+    }
+
+    fn unwinder_walks(inline: u16, want: &[&str]) {
         // `f_top` calls `f_mid` calls `f_div` calls the host's `div_checked`, which asks the C
         // unwinder for the stack: it must pass through the three frames of the library (their
         // FDEs in `.eh_frame`, found through the library's `.eh_frame_hdr`) into the test's own,
         // as a host's crash handler, a profiler or a panic would (design 9.4.3).
         use super::super::tests::{SHIM_SRC, shims};
         let mut setup = shims::setup();
+        setup.options.inline = inline;
         for (name, s) in &mut setup.shims {
             if *name == "div_checked" {
                 s.ptr = div_traced as *const ();
@@ -2220,7 +2247,15 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         }
         let roots = ["f_top"];
         let h = Harness::build(&setup, SHIM_SRC, &roots).unwrap_or_else(|e| panic!("{e}"));
-        let e = emit(&h, HOST, &roots, Exports::Dynamic);
+        let e = emit_with_options(
+            &h,
+            HOST,
+            &roots,
+            Exports::Dynamic,
+            PACK,
+            setup.options.clone(),
+        );
+        assert_eq!(e.compiled.inlined.is_empty(), inline == 0);
         let dir = Dir::new();
         let Some(so) = link(&e.bytes, &dir) else {
             return;
@@ -2255,7 +2290,7 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
             })
             .collect();
         let ours: Vec<&str> = frames.iter().flatten().copied().collect();
-        assert_eq!(ours, ["f_div", "f_mid", "f_top"], "{frames:?}");
+        assert_eq!(ours, want, "inline {inline}: {frames:?}");
         let last = frames.iter().rposition(Option::is_some).unwrap();
         assert!(
             frames.len() > last + 2,

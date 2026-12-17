@@ -220,6 +220,8 @@ fn grab_make() {
         for flags in [
             &["--no-budget"][..],
             &["--no-vectorize"],
+            &["--no-inline"],
+            &["--no-promote"],
             &["--tsan"],
             &["--rt-audit"],
             &["--budget-safety", "8"],

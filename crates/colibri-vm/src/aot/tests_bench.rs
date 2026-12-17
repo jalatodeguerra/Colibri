@@ -1,8 +1,22 @@
-//! The benchmark of the idiom vectorizer (design 7.5): the three shapes of the acceptance (a gain
+//! The benchmarks of the compiler: the idiom vectorizer and inlining.
+//!
+//! **The idiom vectorizer** (design 7.5): the three shapes of the acceptance (a gain
 //! over a `Buffer`, a gain over a `Slice[f32]` and a copy-add-mix of `Slice[f32]`s) compiled
 //! through the in-process JIT module, with and without the vectorizer, against a Rust kernel of
 //! the same arithmetic (`#[inline(never)]`, over slices, so that rustc vectorizes it as it would
 //! in a plugin).
+//!
+//! **Inlining** (plan row 16, design 7.5, shapes (c) and (d) of M0-d): a per-sample method call and
+//! a call chain `process -> render -> next + tick` over 48,000 samples, compiled with and without
+//! inlining and against a Rust kernel of the same arithmetic, once with the methods inlined by
+//! rustc (the "x Rust" of the design table) and once with every method `#[inline(never)]` (a call
+//! per sample, as the compiled code without inlining makes). `the_call_shapes_agree_with_rust`
+//! runs in every test run and compares the results bit for bit; the timing is the ignored
+//! `bench_inlining`:
+//!
+//! ```sh
+//! cargo test --release -p colibri-vm --features aot --lib bench_inlining -- --ignored --nocapture
+//! ```
 //!
 //! `the_benchmark_kernels_agree_with_rust` runs in every test run and compares the results bit
 //! for bit. The timing is the ignored `bench_vectorizer`:
@@ -305,6 +319,585 @@ fn bench_vectorizer() {
             "{name:<26} {sc:>9.3} {ve:>9.3} {ru:>9.3}   {:>7.2}x {:>7.2}x",
             sc / ru,
             ve / ru
+        );
+    }
+}
+
+// ---- inlining: the per-sample method and the call chain ----
+
+pub(super) const CALLS_SRC: &str = r#"
+class Biquad {
+    b0: float = 0.2
+    b1: float = 0.4
+    b2: float = 0.2
+    a1: float = -0.5
+    a2: float = 0.1
+    z1: float = 0.0
+    z2: float = 0.0
+}
+impl Biquad {
+    fn tick(self, x: float) -> float {
+        let y = self.b0 * x + self.z1
+        self.z1 = self.b1 * x - self.a1 * y + self.z2
+        self.z2 = self.b2 * x - self.a2 * y
+        return y
+    }
+}
+class Osc {
+    phase: float = 0.0
+    inc: float = 0.01
+}
+impl Osc {
+    fn next(self) -> float {
+        self.phase += self.inc
+        if self.phase >= 1.0 { self.phase -= 1.0 }
+        return self.phase * 2.0 - 1.0
+    }
+}
+class Voice {
+    osc: Osc
+    f: Biquad
+    gain: float = 0.5
+}
+impl Voice {
+    fn render(self, x: float) -> float {
+        let s = self.osc.next()
+        return self.f.tick(x + s) * self.gain
+    }
+}
+fn mk_biquad() -> Biquad { return Biquad {} }
+fn mk_voice() -> Voice { return Voice { osc: Osc {}, f: Biquad {}, gain: 0.5 } }
+fn reload(dst: Buffer[float], src: Buffer[float], f: Biquad, v: Voice) {
+    dst.copy_from(src)
+    f.z1 = 0.0
+    f.z2 = 0.0
+    v.osc.phase = 0.0
+    v.f.z1 = 0.0
+    v.f.z2 = 0.0
+}
+fn bq_locals(f: Biquad, buf: Buffer[float]) {
+    let b0 = f.b0
+    let b1 = f.b1
+    let b2 = f.b2
+    let a1 = f.a1
+    let a2 = f.a2
+    let mut z1 = f.z1
+    let mut z2 = f.z2
+    for i in 0..buf.len() {
+        let x = buf[i]
+        let y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        buf[i] = y
+    }
+    f.z1 = z1
+    f.z2 = z2
+}
+fn bq_fields(f: Biquad, buf: Buffer[float]) {
+    for i in 0..buf.len() {
+        let x = buf[i]
+        let y = f.b0 * x + f.z1
+        f.z1 = f.b1 * x - f.a1 * y + f.z2
+        f.z2 = f.b2 * x - f.a2 * y
+        buf[i] = y
+    }
+}
+fn bq_tick(f: Biquad, buf: Buffer[float]) {
+    for i in 0..buf.len() { buf[i] = f.tick(buf[i]) }
+}
+fn shape(x: float, g: float) -> float {
+    return x * g + 0.1 * x * x - 0.25 * g
+}
+fn bq_helper(f: Biquad, buf: Buffer[float]) {
+    let g = f.b0
+    for i in 0..buf.len() { buf[i] = shape(buf[i], g) }
+}
+fn process(v: Voice, buf: Buffer[float]) {
+    for i in 0..buf.len() { buf[i] = v.render(buf[i]) }
+}
+fn bq_chain(v: Voice, buf: Buffer[float]) {
+    process(v, buf)
+}
+"#;
+const CALL_NAMES: [&str; 6] = [
+    "reload",
+    "bq_locals",
+    "bq_fields",
+    "bq_tick",
+    "bq_chain",
+    "bq_helper",
+];
+
+#[derive(Clone, Copy)]
+struct Bq {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Bq {
+    fn new() -> Bq {
+        Bq {
+            b0: 0.2,
+            b1: 0.4,
+            b2: 0.2,
+            a1: -0.5,
+            a2: 0.1,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn tick(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    #[inline(never)]
+    fn tick_call(&mut self, x: f64) -> f64 {
+        self.tick(x)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Osc {
+    phase: f64,
+    inc: f64,
+}
+
+impl Osc {
+    #[inline(always)]
+    fn next(&mut self) -> f64 {
+        self.phase += self.inc;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+        self.phase * 2.0 - 1.0
+    }
+
+    #[inline(never)]
+    fn next_call(&mut self) -> f64 {
+        self.next()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Voice {
+    osc: Osc,
+    f: Bq,
+    gain: f64,
+}
+
+impl Voice {
+    fn new() -> Voice {
+        Voice {
+            osc: Osc {
+                phase: 0.0,
+                inc: 0.01,
+            },
+            f: Bq::new(),
+            gain: 0.5,
+        }
+    }
+
+    #[inline(always)]
+    fn render(&mut self, x: f64) -> f64 {
+        let s = self.osc.next();
+        self.f.tick(x + s) * self.gain
+    }
+
+    #[inline(never)]
+    fn render_call(&mut self, x: f64) -> f64 {
+        let s = self.osc.next_call();
+        self.f.tick_call(x + s) * self.gain
+    }
+}
+
+/// The pure per-sample helper of shape (e), inlined by rustc.
+#[inline(always)]
+fn rust_shape(x: f64, g: f64) -> f64 {
+    x * g + 0.1 * x * x - 0.25 * g
+}
+
+/// The same, a call per sample.
+#[inline(never)]
+fn rust_shape_call(x: f64, g: f64) -> f64 {
+    rust_shape(x, g)
+}
+
+/// Shape (e) with the helper inlined by rustc.
+#[inline(never)]
+fn rust_helper(f: &mut Bq, buf: &mut [f64]) {
+    let g = f.b0;
+    for x in buf {
+        *x = rust_shape(*x, g);
+    }
+}
+
+/// Shape (e) with a call per sample.
+#[inline(never)]
+fn rust_helper_calls(f: &mut Bq, buf: &mut [f64]) {
+    let g = f.b0;
+    for x in buf {
+        *x = rust_shape_call(*x, g);
+    }
+}
+
+/// Shape (c) with the method inlined by rustc.
+#[inline(never)]
+fn rust_tick(f: &mut Bq, buf: &mut [f64]) {
+    for x in buf {
+        *x = f.tick(*x);
+    }
+}
+
+/// Shape (c) with a call per sample.
+#[inline(never)]
+fn rust_tick_calls(f: &mut Bq, buf: &mut [f64]) {
+    for x in buf {
+        *x = f.tick_call(*x);
+    }
+}
+
+/// Shape (d) with the chain inlined by rustc.
+#[inline(never)]
+fn rust_chain(v: &mut Voice, buf: &mut [f64]) {
+    for x in buf {
+        *x = v.render(*x);
+    }
+}
+
+/// Shape (d) with a call per method.
+#[inline(never)]
+fn rust_chain_calls(v: &mut Voice, buf: &mut [f64]) {
+    for x in buf {
+        *x = v.render_call(*x);
+    }
+}
+
+fn call_harnesses() -> (Harness, Harness) {
+    let off = Setup {
+        options: Options {
+            inline: 0,
+            ..Options::default()
+        },
+        ..Setup::default()
+    };
+    (
+        Harness::build(&Setup::default(), CALLS_SRC, &CALL_NAMES).expect("the inlining build"),
+        Harness::build(&off, CALLS_SRC, &CALL_NAMES).expect("the build with the calls"),
+    )
+}
+
+/// The state a shape of the calls runs on: the objects (interpreter-made, as the compiled code
+/// reads them), the working buffer and the input it is reloaded from.
+struct CallState {
+    f: colibri_core::value::Value,
+    v: colibri_core::value::Value,
+    work: std::rc::Rc<colibri_core::buf::BufObj>,
+    input: std::rc::Rc<colibri_core::buf::BufObj>,
+}
+
+impl CallState {
+    fn new(h: &mut Harness, d: &Data) -> CallState {
+        CallState {
+            f: h.make("mk_biquad"),
+            v: h.make("mk_voice"),
+            work: d.b64(1),
+            input: d.b64(0),
+        }
+    }
+
+    fn reload(&self, h: &Harness) {
+        let args = [
+            Arg::Buf(self.work.clone()),
+            Arg::Buf(self.input.clone()),
+            Arg::Ref(self.f.clone()),
+            Arg::Ref(self.v.clone()),
+        ];
+        let (out, io) = h.run_compiled("reload", &args);
+        assert!(
+            matches!(out, super::tests::Outcome::Unit),
+            "{out:?} {:?}",
+            io.fault
+        );
+    }
+
+    fn args(&self, shape: &str) -> Vec<Arg> {
+        let obj = if shape == "bq_chain" {
+            &self.v
+        } else {
+            &self.f
+        };
+        vec![Arg::Ref(obj.clone()), Arg::Buf(self.work.clone())]
+    }
+}
+
+/// Runs `shape` compiled on the state's input and returns the working buffer as bits.
+fn run_shape(h: &Harness, st: &CallState, shape: &str) -> Vec<u64> {
+    st.reload(h);
+    let (out, io) = h.run_compiled(shape, &st.args(shape));
+    assert!(
+        matches!(out, super::tests::Outcome::Unit),
+        "{out:?} {:?}",
+        io.fault
+    );
+    bits64(&st.work)
+}
+
+#[test]
+fn the_call_shapes_agree_with_rust() {
+    let (mut inl, mut off) = call_harnesses();
+    // The calls of the shapes are inlined with the default and none is without.
+    assert!(off.compiled.inlined.is_empty());
+    eprintln!("body sizes: {:?}", inl.compiled.body_sizes);
+    for (caller, callee) in [
+        ("bq_tick", "Biquad.tick"),
+        ("process", "Voice.render"),
+        ("bq_helper", "shape"),
+    ] {
+        let pair = (inl.fn_id(caller), inl.fn_id(callee));
+        assert!(
+            inl.compiled.inlined.contains(&pair),
+            "{caller} -> {callee} was not inlined: {:?}",
+            inl.compiled.inlined
+        );
+    }
+    for n in [0, 1, 5, 64, 1001] {
+        let d = Data::new(n);
+        let bits_of = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let mut tick = d.f64s[0].clone();
+        rust_tick(&mut Bq::new(), &mut tick);
+        let mut tick_calls = d.f64s[0].clone();
+        rust_tick_calls(&mut Bq::new(), &mut tick_calls);
+        let mut chain = d.f64s[0].clone();
+        rust_chain(&mut Voice::new(), &mut chain);
+        let mut chain_calls = d.f64s[0].clone();
+        rust_chain_calls(&mut Voice::new(), &mut chain_calls);
+        let mut helper = d.f64s[0].clone();
+        rust_helper(&mut Bq::new(), &mut helper);
+        let mut helper_calls = d.f64s[0].clone();
+        rust_helper_calls(&mut Bq::new(), &mut helper_calls);
+        assert_eq!(bits_of(&helper), bits_of(&helper_calls));
+        assert_eq!(bits_of(&tick), bits_of(&tick_calls));
+        assert_eq!(bits_of(&chain), bits_of(&chain_calls));
+        for h in [&mut inl, &mut off] {
+            let st = CallState::new(h, &d);
+            // Shapes (a) and (b) are the same arithmetic as (c): the same bits.
+            for shape in ["bq_locals", "bq_fields", "bq_tick"] {
+                assert_eq!(run_shape(h, &st, shape), bits_of(&tick), "{shape}, n {n}");
+            }
+            assert_eq!(
+                run_shape(h, &st, "bq_helper"),
+                bits_of(&helper),
+                "helper, n {n}"
+            );
+            assert_eq!(
+                run_shape(h, &st, "bq_chain"),
+                bits_of(&chain),
+                "chain, n {n}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "a benchmark: cargo test --release ... bench_inlining -- --ignored --nocapture"]
+fn bench_inlining() {
+    const N: usize = 48_000;
+    let (mut inl, mut off) = call_harnesses();
+    let d = Data::new(N);
+    let (runs, reps) = (15, 40);
+    let sizes = |h: &Harness| -> Vec<(String, u32)> {
+        h.compiled
+            .code
+            .iter()
+            .map(|c| (h.program.fns[c.fn_id.0 as usize].name.clone(), c.size))
+            .collect()
+    };
+    eprintln!("bytes of code, inlining on: {:?}", sizes(&inl));
+    eprintln!("bytes of code, inlining off: {:?}", sizes(&off));
+    eprintln!("inlined calls: {:?}", inl.compiled.inlined);
+    eprintln!("body sizes: {:?}", inl.compiled.body_sizes);
+    // Median ns per call of the timed part of `run`, the state reloaded (not timed) before each.
+    let timed = |mut reload: Box<dyn FnMut() + '_>, mut run: Box<dyn FnMut() + '_>| -> f64 {
+        let mut t: Vec<f64> = Vec::new();
+        for _ in 0..runs {
+            let mut total = 0.0;
+            for _ in 0..reps {
+                reload();
+                let t0 = Instant::now();
+                run();
+                total += t0.elapsed().as_nanos() as f64;
+            }
+            t.push(total / reps as f64);
+        }
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2] / N as f64
+    };
+    let mut rows = Vec::new();
+    for (name, shape) in [
+        ("(a) state in locals", "bq_locals"),
+        ("(b) class fields in the loop", "bq_fields"),
+        ("(c) per-sample method", "bq_tick"),
+        ("(d) chain process->render->next+tick", "bq_chain"),
+        ("(e) pure per-sample helper", "bq_helper"),
+    ] {
+        let mut compiled = [0.0; 2];
+        for (i, h) in [&mut off, &mut inl].into_iter().enumerate() {
+            let st = CallState::new(h, &d);
+            let h: &Harness = h;
+            let args = st.args(shape);
+            let call = h.prepare(shape, &args);
+            let mut io = h.new_io();
+            compiled[i] = timed(
+                Box::new(|| st.reload(h)),
+                Box::new(|| {
+                    h.run_prepared(&call, &mut io);
+                }),
+            );
+        }
+        let state = std::cell::RefCell::new((Bq::new(), Voice::new(), d.f64s[0].clone()));
+        let mut rust = [0.0; 2];
+        for (i, calls) in [false, true].into_iter().enumerate() {
+            rust[i] = timed(
+                Box::new(|| {
+                    let (f, v, work) = &mut *state.borrow_mut();
+                    work.copy_from_slice(&d.f64s[0]);
+                    *f = Bq::new();
+                    *v = Voice::new();
+                }),
+                Box::new(|| {
+                    let (f, v, work) = &mut *state.borrow_mut();
+                    match (shape, calls) {
+                        ("bq_chain", false) => rust_chain(std::hint::black_box(v), work),
+                        ("bq_chain", true) => rust_chain_calls(std::hint::black_box(v), work),
+                        ("bq_helper", false) => rust_helper(std::hint::black_box(f), work),
+                        ("bq_helper", true) => rust_helper_calls(std::hint::black_box(f), work),
+                        // (a), (b) and (c) are the same arithmetic.
+                        (_, false) => rust_tick(std::hint::black_box(f), work),
+                        (_, true) => rust_tick_calls(std::hint::black_box(f), work),
+                    }
+                }),
+            );
+        }
+        rows.push((name, compiled[0], compiled[1], rust[0], rust[1]));
+    }
+    eprintln!("ns per sample over {N} samples (median of {runs} runs of {reps} calls)");
+    eprintln!(
+        "{:<38} {:>8} {:>8} {:>8} {:>8}   {:>9} {:>9} {:>9}",
+        "shape", "calls", "inlined", "rust", "rust-call", "calls/rust", "inl/rust", "inl/r-call"
+    );
+    for (name, calls, inl, rust, rcall) in rows {
+        eprintln!(
+            "{name:<38} {calls:>8.3} {inl:>8.3} {rust:>8.3} {rcall:>8.3}   {:>8.2}x {:>8.2}x {:>8.2}x",
+            calls / rust,
+            inl / rust,
+            inl / rcall
+        );
+    }
+}
+
+/// Row 17, promotion of loop-carried fields: shapes (a) to (d) compiled with the pass off and
+/// on (inlining on in both), against the Rust kernel with the methods inlined by rustc. The same
+/// harness as `bench_inlining`; `the_call_shapes_agree_with_rust` (every test run) checks that the
+/// two builds give the same bits as Rust.
+///
+/// ```sh
+/// cargo test --release -p colibri-vm --features aot --lib bench_promotion -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a benchmark: cargo test --release ... bench_promotion -- --ignored --nocapture"]
+fn bench_promotion() {
+    const N: usize = 48_000;
+    let build = |promote: bool| {
+        let setup = Setup {
+            options: Options {
+                promote,
+                ..Options::default()
+            },
+            ..Setup::default()
+        };
+        Harness::build(&setup, CALLS_SRC, &CALL_NAMES).expect("the build")
+    };
+    let (mut off, mut on) = (build(false), build(true));
+    assert!(off.compiled.promoted.is_empty());
+    eprintln!("promoted: {:?}", on.compiled.promoted);
+    let d = Data::new(N);
+    let (runs, reps) = (15, 40);
+    let timed = |mut reload: Box<dyn FnMut() + '_>, mut run: Box<dyn FnMut() + '_>| -> f64 {
+        let mut t: Vec<f64> = Vec::new();
+        for _ in 0..runs {
+            let mut total = 0.0;
+            for _ in 0..reps {
+                reload();
+                let t0 = Instant::now();
+                run();
+                total += t0.elapsed().as_nanos() as f64;
+            }
+            t.push(total / reps as f64);
+        }
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2] / N as f64
+    };
+    let mut rows = Vec::new();
+    for (name, shape) in [
+        ("(a) state in locals", "bq_locals"),
+        ("(b) class fields in the loop", "bq_fields"),
+        ("(c) per-sample method", "bq_tick"),
+        ("(d) chain process->render->next+tick", "bq_chain"),
+        ("(e) pure per-sample helper", "bq_helper"),
+    ] {
+        let mut compiled = [0.0; 2];
+        for (i, h) in [&mut off, &mut on].into_iter().enumerate() {
+            let st = CallState::new(h, &d);
+            let h: &Harness = h;
+            let args = st.args(shape);
+            let call = h.prepare(shape, &args);
+            let mut io = h.new_io();
+            compiled[i] = timed(
+                Box::new(|| st.reload(h)),
+                Box::new(|| {
+                    h.run_prepared(&call, &mut io);
+                }),
+            );
+        }
+        let state = std::cell::RefCell::new((Bq::new(), Voice::new(), d.f64s[0].clone()));
+        let rust = timed(
+            Box::new(|| {
+                let (f, v, work) = &mut *state.borrow_mut();
+                work.copy_from_slice(&d.f64s[0]);
+                *f = Bq::new();
+                *v = Voice::new();
+            }),
+            Box::new(|| {
+                let (f, v, work) = &mut *state.borrow_mut();
+                match shape {
+                    "bq_chain" => rust_chain(std::hint::black_box(v), work),
+                    "bq_helper" => rust_helper(std::hint::black_box(f), work),
+                    _ => rust_tick(std::hint::black_box(f), work),
+                }
+            }),
+        );
+        rows.push((name, compiled[0], compiled[1], rust));
+    }
+    eprintln!("ns per sample over {N} samples (median of {runs} runs of {reps} calls)");
+    eprintln!(
+        "{:<38} {:>9} {:>9} {:>8}   {:>9} {:>9}",
+        "shape", "no promo", "promoted", "rust", "off/rust", "on/rust"
+    );
+    for (name, off, on, rust) in rows {
+        eprintln!(
+            "{name:<38} {off:>9.3} {on:>9.3} {rust:>8.3}   {:>8.2}x {:>8.2}x",
+            off / rust,
+            on / rust
         );
     }
 }

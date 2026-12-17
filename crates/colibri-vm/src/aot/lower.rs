@@ -29,14 +29,16 @@ use colibri_rt_abi::{
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type,
-    Value,
+    AbiParam, AliasRegionData, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, SigRef,
+    Signature, Type, Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
 
 mod int;
 mod vector;
+
+use super::promote;
 
 use super::ConstSite;
 use super::contract::Contract;
@@ -212,6 +214,9 @@ pub(super) struct Em<'a, 'b> {
     /// Hook mode (design 7.6, `Options::tsan`): the sanitizer's hooks before every access of heap
     /// memory and around every function.
     pub tsan: bool,
+    /// Whether the memory accesses carry the tags of the promotion pass ([`promote`]): on when the
+    /// pass runs, never in hook mode.
+    pub promote: bool,
     /// Whether the idiom vectorizer is on (see [`vector`]).
     pub vectorize: bool,
     /// The line of the guard of every loop that was vectorized.
@@ -291,6 +296,7 @@ impl<'a, 'b> Em<'a, 'b> {
             consts,
             budget: true,
             tsan: false,
+            promote: false,
             vectorize: true,
             vectorized: Vec::new(),
             #[cfg(test)]
@@ -298,6 +304,39 @@ impl<'a, 'b> Em<'a, 'b> {
             #[cfg(test)]
             mutation: Mutation::None,
         }
+    }
+
+    /// `fl` tagged for the promotion pass with `tag` (an alias region, see [`super::promote`]);
+    /// `fl` itself when the pass is off or there is no tag.
+    pub(super) fn tagged(&mut self, fl: MemFlagsData, tag: Option<u32>) -> MemFlagsData {
+        let Some(user_id) = tag.filter(|_| self.promote) else {
+            return fl;
+        };
+        let region = self.b.func.dfg.alias_regions.insert(AliasRegionData {
+            user_id,
+            description: "colibri promote".into(),
+        });
+        fl.with_alias_region(Some(region))
+    }
+
+    /// The flags of an access to field `idx` of class `t`.
+    fn field_flags(&mut self, t: TypeId, idx: usize) -> MemFlagsData {
+        self.tagged(flags(), promote::field_tag(t, idx))
+    }
+
+    /// The flags of an access to the cells or the guard of a list.
+    fn list_flags(&mut self) -> MemFlagsData {
+        self.tagged(flags(), Some(promote::LIST))
+    }
+
+    /// The flags of an access to the elements of a buffer.
+    pub(super) fn elem_flags(&mut self) -> MemFlagsData {
+        self.tagged(elem_flags(), Some(promote::ELEM))
+    }
+
+    /// The flags of an access to the cells of a `BufferSlot`.
+    fn sync_flags(&mut self) -> MemFlagsData {
+        self.tagged(flags(), Some(promote::SYNC))
     }
 
     /// A load of heap memory (what the Vm can also reach: class fields, field blocks, list headers
@@ -571,6 +610,29 @@ impl<'a, 'b> Em<'a, 'b> {
             .collect()
     }
 
+    /// `-x` of a float, an `f32` or a vector of either: the sign bit flipped (`bxor` with `-0.0`
+    /// in every lane). That is what `fneg` does and what the interpreter's `-x` does, bit for bit,
+    /// NaNs included. It is not `fneg` itself because Cranelift's optimiser rewrites
+    /// `fmul(fneg x, fneg y)` to `fmul(x, y)` (`fmul_fneg_fneg`): the same number, not the same
+    /// NaN (the product of a NaN carries that operand's sign, so `(-a) * (-b)` with `a` a NaN is
+    /// `-NaN` in the interpreter and on the hardware, and `a * b` is `+NaN`). Inlining makes that
+    /// pattern out of any helper that negates (`neg(a) * neg(b)`). `bxor` of a float is one
+    /// `xorps`/`xorpd` with a constant on x86-64 (what `fneg` is there) and one `eor` on aarch64.
+    pub(super) fn float_neg(&mut self, x: Value) -> Value {
+        let ty = self.b.func.dfg.value_type(x);
+        let sign = if ty.lane_type() == F32 {
+            self.b.ins().f32const(-0.0f32)
+        } else {
+            self.b.ins().f64const(-0.0)
+        };
+        let mask = if ty.is_vector() {
+            self.b.ins().splat(ty, sign)
+        } else {
+            sign
+        };
+        self.b.ins().bxor(x, mask)
+    }
+
     // ---- calls through an interface ----
 
     /// A call of an interface method on a receiver whose class is known at run time (design 7.3):
@@ -593,7 +655,10 @@ impl<'a, 'b> Em<'a, 'b> {
         let ret = eff.defs.last().expect("the result's kind").1.clone();
         let recv = self.get(st, base);
         let ct = self.ct;
-        let class = self.ld(I32, flags(), recv, ct.class_ty);
+        // Tagged: the pass must not load the fields of an arm before the loop (`promote`,
+        // "Speculation").
+        let fl = self.tagged(flags(), Some(promote::DISPATCH));
+        let class = self.ld(I32, fl, recv, ct.class_ty);
         let mut args = vec![self.io, recv];
         for k in 1..argc {
             args.extend(self.get_parts(st, base + k));
@@ -1092,22 +1157,22 @@ impl<'a, 'b> Em<'a, 'b> {
     /// Reads the `Value` at `base + off` into `d` as a value of kind `k` (nothing for `()`, which
     /// has no machine value). A reference is the address of its object: the pointer the `Value`
     /// holds, plus `rc.data`.
-    fn load_payload(&mut self, d: Reg, k: &Kind, base: Value, off: i32) {
+    fn load_payload(&mut self, d: Reg, k: &Kind, base: Value, off: i32, wfl: MemFlagsData) {
         let ct = self.ct;
         let v = match k {
-            Kind::Float => self.ld(F64, flags(), base, off + ct.value_word),
-            Kind::Int => self.ld(I64, flags(), base, off + ct.value_word),
-            Kind::F32 => self.ld(F32, flags(), base, off + ct.value_narrow),
-            Kind::Bool => self.ld(I8, flags(), base, off + ct.value_byte),
+            Kind::Float => self.ld(F64, wfl, base, off + ct.value_word),
+            Kind::Int => self.ld(I64, wfl, base, off + ct.value_word),
+            Kind::F32 => self.ld(F32, wfl, base, off + ct.value_narrow),
+            Kind::Bool => self.ld(I8, wfl, base, off + ct.value_byte),
             Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) | Kind::Slot(_) => {
-                let w = self.ld(I64, flags(), base, off + ct.value_word);
+                let w = self.ld(I64, wfl, base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
             }
             // An interface value: the object of its `DynVal`, then the class object that its
             // `val` holds (the walk checked that it is one, of a class that implements the
             // interface, 8.3); the register holds the class object's address.
             Kind::Dyn(_) => {
-                let w = self.ld(I64, flags(), base, off + ct.value_word);
+                let w = self.ld(I64, wfl, base, off + ct.value_word);
                 let dynv = self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data));
                 let inner = self.ld(I64, flags(), dynv, ct.dyn_val + ct.value_word);
                 self.b.ins().iadd_imm_s(inner, i64::from(ct.rc_data))
@@ -1116,7 +1181,7 @@ impl<'a, 'b> Em<'a, 'b> {
             // at the published offsets. A buffer of the graph cannot change them while it is
             // live (design 3.6), so one read serves every access through the register.
             Kind::Buf(_) => {
-                let w = self.ld(I64, flags(), base, off + ct.value_word);
+                let w = self.ld(I64, wfl, base, off + ct.value_word);
                 let obj = self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data));
                 let ptr = self.ld(I64, flags(), obj, ct.buf_ptr);
                 let len = self.ld(I64, flags(), obj, ct.buf_len);
@@ -1131,7 +1196,7 @@ impl<'a, 'b> Em<'a, 'b> {
 
     /// Writes the payload of the scalar `Value` at `base + off`; its tag is already that of the
     /// kind (a scalar replaces a scalar of the same type).
-    fn store_payload(&mut self, k: &Kind, base: Value, off: i32, v: Value) {
+    fn store_payload(&mut self, k: &Kind, base: Value, off: i32, v: Value, fl: MemFlagsData) {
         let ct = self.ct;
         let at = match k {
             Kind::Float | Kind::Int => off + ct.value_word,
@@ -1139,7 +1204,7 @@ impl<'a, 'b> Em<'a, 'b> {
             Kind::Bool => off + ct.value_byte,
             _ => unreachable!("only scalars are written"),
         };
-        self.st(flags(), v, base, at);
+        self.st(fl, v, base, at);
     }
 
     /// `index >= len` (unsigned: a negative index is out of range too) is a bounds fault.
@@ -1182,7 +1247,8 @@ impl<'a, 'b> Em<'a, 'b> {
         let n = self.ld(I32, flags(), g, at);
         let k = self.b.ins().iconst(I32, by);
         let n = self.b.ins().iadd(n, k);
-        self.st(flags(), n, g, at);
+        let fl = self.list_flags();
+        self.st(fl, n, g, at);
     }
 
     // ---- the `Atomic` and `ParamValues` handles ----
@@ -1541,7 +1607,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 if let Some(t) = class {
                     let o = self.get(st, a);
                     let (base, off) = self.field_addr(o, t, i);
-                    self.store_payload(k, base, off, word);
+                    self.store_payload(k, base, off, word, flags());
                 } else {
                     popped = Some(word);
                 }
@@ -1584,7 +1650,8 @@ impl<'a, 'b> Em<'a, 'b> {
         let payload = self.sync_payload(hv);
         match sk {
             SyncKind::SlotSwapped => {
-                let w = self.ld(I64, flags(), payload, ct.slot_swapped);
+                let fl = self.sync_flags();
+                let w = self.ld(I64, fl, payload, ct.slot_swapped);
                 #[cfg(test)]
                 let cc = if self.mutation == Mutation::SlotSwappedInverted {
                     IntCC::Equal
@@ -1600,8 +1667,9 @@ impl<'a, 'b> Em<'a, 'b> {
                 // The pair the latch left: the same view for the whole call (the buffer is not
                 // given back before the next latch, which is after the call). The frozen byte is
                 // 1: it is a `Slice`.
-                let ptr = self.ld(I64, flags(), payload, ct.slot_cur_ptr);
-                let len = self.ld(I64, flags(), payload, ct.slot_cur_len);
+                let fl = self.sync_flags();
+                let ptr = self.ld(I64, fl, payload, ct.slot_cur_ptr);
+                let len = self.ld(I64, fl, payload, ct.slot_cur_len);
                 #[cfg(test)]
                 let len = if self.mutation == Mutation::SlotShortView {
                     self.b.ins().ushr_imm_u(len, 1)
@@ -1656,7 +1724,7 @@ impl<'a, 'b> Em<'a, 'b> {
         }
         self.check_bounds(ix, v.len, pc);
         let addr = self.elem_addr(v, ix, el);
-        let fl = elem_flags();
+        let fl = self.elem_flags();
         if writes {
             let val = self.get(st, x);
             let val = match (bk, el) {
@@ -2124,11 +2192,11 @@ impl<'a, 'b> Em<'a, 'b> {
                         self.set(d, &Kind::Int, v);
                     }
                     UnOp::Neg(Num::F32) => {
-                        let v = self.b.ins().fneg(x);
+                        let v = self.float_neg(x);
                         self.set(d, &Kind::F32, v);
                     }
                     UnOp::Neg(Num::Float) => {
-                        let v = self.b.ins().fneg(x);
+                        let v = self.float_neg(x);
                         self.set(d, &Kind::Float, v);
                     }
                     other => return Err(format!("the operator {other:?}")),
@@ -2148,7 +2216,7 @@ impl<'a, 'b> Em<'a, 'b> {
             Op::DivF { d, a, b } => fbin!(d, a, b, fdiv),
             Op::NegF { d, a } => {
                 let x = self.get(st, a);
-                let v = self.b.ins().fneg(x);
+                let v = self.float_neg(x);
                 self.set(d, &Kind::Float, v);
             }
             Op::LtF { d, a, b } => fcmp!(d, a, b, FloatCC::LessThan),
@@ -2381,7 +2449,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 let off = self.b.ins().imul_imm_s(pos, i64::from(self.ct.value_size));
                 let addr = self.b.ins().iadd(buf, off);
                 let k = eff.defs[0].1.clone();
-                self.load_payload(d, &k, addr, 0);
+                self.load_payload(d, &k, addr, 0, flags());
                 let one = self.b.ins().iconst(I64, 1);
                 let next = self.b.ins().iadd(pos, one);
                 self.set(a + 1, &Kind::Int, next);
@@ -2402,7 +2470,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 let a = self.b.ins().imul_imm_s(ix, i64::from(self.ct.value_size));
                 let addr = self.b.ins().iadd(buf, a);
                 let k = eff.defs[0].1.clone();
-                self.load_payload(d, &k, addr, 0);
+                self.load_payload(d, &k, addr, 0, flags());
             }
             Op::ListSetAt { l, i, v } => {
                 let p = self.get(st, l);
@@ -2416,14 +2484,16 @@ impl<'a, 'b> Em<'a, 'b> {
                 let buf = self.ld(I64, flags(), p, self.ct.list_ptr);
                 let a = self.b.ins().imul_imm_s(ix, i64::from(self.ct.value_size));
                 let addr = self.b.ins().iadd(buf, a);
-                self.store_payload(&k, addr, 0, val);
+                let fl = self.list_flags();
+                self.store_payload(&k, addr, 0, val, fl);
             }
             Op::ObjGet { d, o, idx } => {
                 let t = class_of(st, o);
                 let ov = self.get(st, o);
                 let (base, off) = self.field_addr(ov, t, usize::from(idx));
                 let k = eff.defs[0].1.clone();
-                self.load_payload(d, &k, base, off);
+                let fl = self.field_flags(t, usize::from(idx));
+                self.load_payload(d, &k, base, off, fl);
             }
             Op::PlaceGet { d, a, .. } => {
                 let idx = self.an.field_place(pc)?;
@@ -2431,7 +2501,8 @@ impl<'a, 'b> Em<'a, 'b> {
                 let ov = self.get(st, a);
                 let (base, off) = self.field_addr(ov, t, idx);
                 let k = eff.defs[0].1.clone();
-                self.load_payload(d, &k, base, off);
+                let fl = self.field_flags(t, idx);
+                self.load_payload(d, &k, base, off, fl);
             }
             Op::PlaceSet { a, v, .. } => {
                 let idx = self.an.field_place(pc)?;
@@ -2453,7 +2524,8 @@ impl<'a, 'b> Em<'a, 'b> {
                 if self.mutation == Mutation::SkipFieldStore {
                     return Ok(false);
                 }
-                self.store_payload(&k, base, off, val);
+                let fl = self.field_flags(t, idx);
+                self.store_payload(&k, base, off, val, fl);
             }
             Op::Math { f, d, a, b } => {
                 let slot = self.ct.slots.math[host::math_fn_index(f)];
