@@ -321,6 +321,7 @@ pub use emit::{Emitted, EntrySpec, Exports, ObjectSpec, Target, emit_object};
 pub use fold::{Folded, fold};
 pub use host::MATH_HOST_FNS;
 pub use inline::{INLINE_GROWTH, INLINE_MAX};
+pub use promote::Stats as PromoteStats;
 use kinds::FnInfo;
 pub use kinds::Refusal;
 pub use roots::{RootSpec, resolve_roots};

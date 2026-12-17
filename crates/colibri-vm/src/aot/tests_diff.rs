@@ -619,6 +619,43 @@ fn the_corpus_runs_the_same_with_and_without_inlining() {
     }
 }
 
+/// Promotion of loop-carried fields (row 17) changes no result: every program of the corpus runs
+/// as the interpreter does with the pass off, and with it on and every call inlined (the default
+/// is the run above), and the pass does promote fields in the corpus.
+#[test]
+fn the_corpus_runs_the_same_with_and_without_promotion() {
+    let mut fields = 0;
+    let mut functions = 0;
+    for p in corpus() {
+        let r = p.run(1);
+        fields += r.promoted.iter().map(|(_, s)| s.fields).sum::<u32>();
+        functions += r.promoted.len();
+    }
+    assert!(
+        functions >= 10 && fields >= 20,
+        "the default promoted {fields} fields in {functions} functions of the corpus"
+    );
+    for (what, promote, inline) in [
+        ("no promotion", false, super::INLINE_MAX),
+        ("no promotion, everything inlined", false, u16::MAX),
+        ("promotion, everything inlined", true, u16::MAX),
+        ("promotion, no inlining", true, 0),
+    ] {
+        let options = Options {
+            promote,
+            inline,
+            ..Options::default()
+        };
+        for p in corpus() {
+            let r = p.run_with(1, options.clone());
+            r.assert_clean(&format!("{} ({what})", p.name));
+            if !promote {
+                assert!(r.promoted.is_empty(), "{} ({what})", p.name);
+            }
+        }
+    }
+}
+
 /// Hook mode (row 14) changes no result: every program of the corpus, compiled with the TSan
 /// hooks (which do nothing here), runs the same as the interpreter, and so do generated ones.
 #[test]
@@ -631,6 +668,8 @@ fn the_corpus_in_hook_mode_runs_the_same_compiled() {
     for p in corpus() {
         let r = p.run_with(1, hook.clone());
         r.assert_clean(p.name);
+        // Hook mode never promotes (the module documentation of `promote`).
+        assert!(r.promoted.is_empty(), "{}: {:?}", p.name, r.promoted);
         calls += r.calls;
     }
     assert!(calls > 1000, "{calls}");
