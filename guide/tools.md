@@ -689,11 +689,11 @@ how many calls it inlined, and `--no-inline` turns it off (the object, and its p
 differ).
 
 In a loop that has no call, atomic or other synchronising operation left in it, a class field that
-the loop reads (the fields of `self`, of a parameter, of a field that is itself an object) is
-loaded once before the loop and kept in a register; every store stays where it is, so a fault, a
-`break`, a `return` and a frozen object behave exactly as without it. The build prints how many
-fields it promoted, and `--no-promote` turns it off (the object, and its program hash, then
-differ). It is also off with `--tsan`.
+the loop reads (the fields of `self`, of a parameter, of a field that is itself an object, but not
+those an interface method reaches through its receiver) is loaded once before the loop and kept in
+a register; every store stays where it is, so a fault, a `break`, a `return` and a frozen object
+behave exactly as without it. The build prints how many fields it promoted, and `--no-promote`
+turns it off (the object, and its program hash, then differ). It is also off with `--tsan`.
 
 A realtime host function (from an `--interface` file) is called through a **host shim**, a slot of
 the run-time table the host fills. The build prints each one (`host shim 0 (slot 256): host.gain
