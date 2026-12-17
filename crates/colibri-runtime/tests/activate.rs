@@ -165,6 +165,7 @@ mod activation {
         colibri_rt_abi::hash::BuildOptions {
             budget: true,
             vectorize: true,
+            inline: 0,
             tsan: false,
             rt_audit: false,
             runtime_stack: 65536,

@@ -1104,8 +1104,8 @@ a record from a build of another layout is refused with
 
 The record also holds the **program hash** its build computed (`colibri build-rt` prints it): a
 SHA-256 of the pack the program was built from, the version of `colibri`, the layout numbers,
-every option that changes the code (the budget, the vectorizer, ThreadSanitizer hook mode, the
-audit) and the record's table of host shims. `activate_object` takes a `ProgramId`, made without the compiler from the bytes of the
+every option that changes the code (the budget, the vectorizer, the size of the functions that
+are inlined, ThreadSanitizer hook mode, the audit) and the record's table of host shims. `activate_object` takes a `ProgramId`, made without the compiler from the bytes of the
 pack you loaded (`colibri_pack::Pack::program_bytes`) with `colibri_runtime::program_id`, and
 refuses a record whose hash differs: `ActivateReason::Program` says whether the record's options
 are unreadable, whether it is a hook-mode object, or that the hash differs (another pack, version,

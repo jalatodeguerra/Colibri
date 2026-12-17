@@ -60,7 +60,8 @@ const DOMAIN: &[u8] = b"colibri-program-hash\0";
 /// |---|---|
 /// | 0 | format of this encoding, 1 |
 /// | 1 | flags: bit 0 `budget`, bit 1 `vectorize`, bit 2 `tsan`, bit 3 `rt_audit`; other bits 0 |
-/// | 2..8 | zero |
+/// | 2..4 | `inline`, `u16`: the largest callee the compiler inlines, in Cranelift instructions; 0 is no inlining (and what every object made before row 16 has there) |
+/// | 4..8 | zero |
 /// | 8..16 | `runtime_stack`, `u64` |
 /// | 16..48 | `policy`: the digest of the compiler's numbers that are not flags (the budget policy: safety multiple, allowances, scale sources) |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,10 @@ pub struct BuildOptions {
     pub budget: bool,
     /// The idiom vectorizer ran (7.5).
     pub vectorize: bool,
+    /// The largest callee, in Cranelift instructions, that the compiler inlined; 0 when it did
+    /// not inline (plan row 16). A different size gives different machine code, so a different
+    /// hash.
+    pub inline: u16,
     /// Hook mode for ThreadSanitizer (7.6): a test-only object whose table needs the sanitizer's
     /// hooks.
     pub tsan: bool,
@@ -92,6 +97,7 @@ impl BuildOptions {
             | u8::from(self.vectorize) << 1
             | u8::from(self.tsan) << 2
             | u8::from(self.rt_audit) << 3;
+        b[2..4].copy_from_slice(&self.inline.to_le_bytes());
         b[8..16].copy_from_slice(&self.runtime_stack.to_le_bytes());
         b[16..48].copy_from_slice(&self.policy);
         b
@@ -101,7 +107,7 @@ impl BuildOptions {
     /// (another format, a reserved bit or byte set, another length).
     pub fn decode(bytes: &[u8]) -> Option<BuildOptions> {
         let b: &[u8; OPTIONS_LEN] = bytes.try_into().ok()?;
-        if b[0] != 1 || b[1] >> 4 != 0 || b[2..8] != [0; 6] {
+        if b[0] != 1 || b[1] >> 4 != 0 || b[4..8] != [0; 4] {
             return None;
         }
         let mut stack = [0u8; 8];
@@ -111,6 +117,7 @@ impl BuildOptions {
         Some(BuildOptions {
             budget: b[1] & 1 != 0,
             vectorize: b[1] & 2 != 0,
+            inline: u16::from_le_bytes([b[2], b[3]]),
             tsan: b[1] & 4 != 0,
             rt_audit: b[1] & 8 != 0,
             runtime_stack: u64::from_le_bytes(stack),
@@ -486,6 +493,7 @@ mod tests {
         BuildOptions {
             budget: true,
             vectorize: true,
+            inline: 0,
             tsan: false,
             rt_audit: false,
             runtime_stack: 64 * 1024,
@@ -510,7 +518,15 @@ mod tests {
         assert_eq!(BuildOptions::decode(&all.encode()), Some(all));
         // Anything else is not an options record.
         assert_eq!(BuildOptions::decode(&b[..47]), None);
-        for (at, with) in [(0, 2), (1, 0x13), (2, 1), (7, 1)] {
+        // The inlining size is bytes 2 and 3 (little-endian); 0 is "no inlining", which is what
+        // every record from before the option has there.
+        let inl = BuildOptions {
+            inline: 0x0160,
+            ..o
+        };
+        assert_eq!(&inl.encode()[..4], &[1, 3, 0x60, 0x01]);
+        assert_eq!(BuildOptions::decode(&inl.encode()), Some(inl));
+        for (at, with) in [(0, 2), (1, 0x13), (4, 1), (7, 1)] {
             let mut bad = b;
             bad[at] = with;
             assert_eq!(BuildOptions::decode(&bad), None, "byte {at}");
@@ -573,6 +589,14 @@ mod tests {
                         ..o
                     },
                 ),
+            ),
+            (
+                "inline",
+                h(b"pack", "0.1.0", 5, &BuildOptions { inline: 96, ..o }),
+            ),
+            (
+                "inline, another size",
+                h(b"pack", "0.1.0", 5, &BuildOptions { inline: 97, ..o }),
             ),
             (
                 "tsan",

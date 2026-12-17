@@ -1825,7 +1825,7 @@ fn a_table_without_the_shim_or_with_another_signature_is_refused() {
 /// `n` values that are all live at the end (each from a call, which the optimiser does not move to
 /// its use): the function's frame is at least `8 * n` bytes of
 /// spills, more than the page the probes step by when `n` is over 512.
-fn wide_function(name: &str, n: usize) -> String {
+pub(super) fn wide_function(name: &str, n: usize) -> String {
     let mut s = format!(
         "@realtime\nfn {name}_one(x: float) -> float {{\n    return x * 1.5\n}}\n@realtime\nfn {name}(x: float) -> float {{\n"
     );
@@ -1838,6 +1838,17 @@ fn wide_function(name: &str, n: usize) -> String {
     }
     s.push_str(&format!("    return a{}\n}}\n", n - 1));
     s
+}
+
+/// The setup of the tests that are about calls: the defaults but for inlining, which is off.
+pub(super) fn no_inline() -> Setup {
+    Setup {
+        options: Options {
+            inline: 0,
+            ..Options::default()
+        },
+        ..Setup::default()
+    }
 }
 
 fn frame_of(h: &Harness, name: &str) -> u64 {
@@ -2087,7 +2098,9 @@ fn top2(x: float) -> float {
 }
 "#
     );
-    let h = Harness::new(&src, &["top", "top2"]);
+    // The formula is about frames that are all there: no call is inlined (the inlined bound is
+    // `the_bound_of_inlined_code_is_of_the_code_that_is_left`).
+    let h = Harness::build(&no_inline(), &src, &["top", "top2"]).expect("builds");
     let f = |n: &str| frame_of(&h, n);
     let bound_of = |n: &str| {
         let id = h.program.fn_by_name(n).expect("a function");
@@ -2190,36 +2203,60 @@ fn shallow(a: int) -> int {
 }
 "#
     );
-    let mut setup = shims::setup();
-    setup.shims = vec![(
-        "poke",
-        shims::shim(probe as *const (), &[ShimTy::Int], ShimTy::Unit),
-    )];
-    let h = Harness::build(&setup, &src, &["top", "shallow"]).unwrap_or_else(|e| panic!("{e}"));
-    // What the test's own calls (`run_compiled` and the call shim) put between `before` and the
-    // first compiled frame is measured with a function that calls the shim and nothing else.
-    let measure = |name: &str, args: &[Arg]| -> u64 {
-        let before = 0u8;
-        let start = std::hint::black_box(&before) as *const u8 as usize;
-        let (out, _) = h.run_compiled(name, args);
-        assert!(!matches!(out, Outcome::Fault(_)), "{out:?}");
-        (start - PROBE.with(|p| p.get())) as u64
-    };
-    let overhead = measure("shallow", &[Arg::Int(0)]) - frame_of(&h, "shallow");
-    let used = measure("top", &[Arg::Float(1.0), Arg::Int(0)]);
-    let frames = ["top", "mid", "big"]
-        .map(|n| frame_of(&h, n))
-        .iter()
-        .sum::<u64>();
-    let bound = h.compiled.stack.bound;
-    // The run really went deep (the spills of 600 values), the frames the compiler reports are
-    // what it used (to the alignment of the frames), and the bound is above it.
-    assert!(used > 4096, "used {used}");
-    assert!(
-        used.abs_diff(frames + overhead) <= 64,
-        "used {used}, frames {frames}, overhead {overhead}"
-    );
-    assert!(used <= bound + overhead, "used {used}, bound {bound}");
+    for inline in [0, super::INLINE_MAX] {
+        let mut setup = shims::setup();
+        setup.options.inline = inline;
+        setup.shims = vec![(
+            "poke",
+            shims::shim(probe as *const (), &[ShimTy::Int], ShimTy::Unit),
+        )];
+        let h = Harness::build(&setup, &src, &["top", "shallow"]).unwrap_or_else(|e| panic!("{e}"));
+        // What the test's own calls (`run_compiled` and the call shim) put between `before` and
+        // the first compiled frame is measured with a function that calls the shim and nothing
+        // else.
+        let measure = |name: &str, args: &[Arg]| -> u64 {
+            let before = 0u8;
+            let start = std::hint::black_box(&before) as *const u8 as usize;
+            let (out, _) = h.run_compiled(name, args);
+            assert!(!matches!(out, Outcome::Fault(_)), "{out:?}");
+            (start - PROBE.with(|p| p.get())) as u64
+        };
+        let overhead = measure("shallow", &[Arg::Int(0)]) - frame_of(&h, "shallow");
+        let used = measure("top", &[Arg::Float(1.0), Arg::Int(0)]);
+        let frames = ["top", "mid", "big"]
+            .map(|n| frame_of(&h, n))
+            .iter()
+            .sum::<u64>();
+        let bound = h.compiled.stack.bound;
+        // The run really went deep (the spills of 600 values), and the bound is above it.
+        assert!(used > 4096, "inline {inline}: used {used}");
+        assert!(
+            used <= bound + overhead,
+            "inline {inline}: used {used}, bound {bound}"
+        );
+        if inline == 0 {
+            // The frames the compiler reports are what it used (to the alignment of the frames).
+            assert!(h.compiled.inlined.is_empty());
+            assert!(
+                used.abs_diff(frames + overhead) <= 64,
+                "used {used}, frames {frames}, overhead {overhead}"
+            );
+        } else {
+            // `mid` and `top` are small: they are inlined into one frame, which the run used
+            // with `big` below it; the bound counts what is left of the calls.
+            let (top, mid, big) = (h.fn_id("top"), h.fn_id("mid"), h.fn_id("big"));
+            assert!(
+                h.compiled.inlined.contains(&(top, mid)),
+                "{:?}",
+                h.compiled.inlined
+            );
+            assert!(!h.compiled.inlined.contains(&(mid, big)));
+            assert!(
+                used.abs_diff(frame_of(&h, "top") + frame_of(&h, "big") + overhead) <= 64,
+                "used {used}, overhead {overhead}"
+            );
+        }
+    }
 }
 
 #[test]

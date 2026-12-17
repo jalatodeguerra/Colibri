@@ -1323,6 +1323,7 @@ mod tests {
         let options = BuildOptions {
             budget: true,
             vectorize: true,
+            inline: 0,
             tsan: false,
             rt_audit: false,
             runtime_stack: 0,
