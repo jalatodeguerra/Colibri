@@ -699,8 +699,8 @@ Each entry records the **budget** that the host puts in `io.budget` for a call: 
 frames + per_event * events`, at most the cap (`BudgetHint::for_call`). The build derives the three numbers from the
 loops the entry can reach: a counted `for` costs its trip count (`end - start`), a loop whose bound
 is the number of frames (`--budget-frames-fn host.frames` names the host function that returns it)
-or of events grows with them, and a loop whose count it cannot see (a `for x in list` among them:
-the length of a list is not known at build time) is taken to run `--budget-unknown-trip` times
+or of events grows with them, and a loop whose count it cannot see (a `for x in list` among them, unless the list is a module `const` written as a literal, whose
+length the build reads) is taken to run `--budget-unknown-trip` times
 (1048576). A `while` has a count only when its counter starts at a
 known value and steps up on every trip (`i += 1` after a `continue`, or on one branch, does not). The estimate is multiplied by `--budget-safety` (4). `--budget-base`, `--budget-per-frame`
 and `--budget-per-event` replace the derived numbers. No call is given more than `--budget-max`

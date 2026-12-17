@@ -453,6 +453,87 @@ fn the_hint_counts_a_loop_over_a_list_as_one_of_unknown_length() {
     assert_eq!(x.base, unknown * (1 + unknown));
 }
 
+/// A list that is a module `const` written as a literal has the length of the literal, known at
+/// build time: the hint of a loop over it counts that many trips, not `unknown_trip`. Any other
+/// list (a parameter, a `const` made by a call, a field) keeps the policy's number.
+#[test]
+fn the_hint_of_a_loop_over_a_const_list_counts_its_length() {
+    use super::BudgetPolicy;
+    const SRC: &str = r#"
+const TABLE = [1, 2, 3]
+const ALIAS = TABLE
+const WIDE = [0.5, 0.25, 0.125, 0.0625, 0.5]
+fn made() -> List[int] { return [1, 2] }
+const MADE = made()
+fn over_table() -> int {
+    let mut a = 0
+    for x in TABLE { a += x }
+    return a
+}
+fn over_alias() -> int {
+    let mut a = 0
+    for x in ALIAS { a += x }
+    return a
+}
+fn over_wide() -> float {
+    let mut a = 0.0
+    for x in WIDE { a += x }
+    return a
+}
+fn over_made() -> int {
+    let mut a = 0
+    for x in MADE { a += x }
+    return a
+}
+fn over_param(xs: List[int]) -> int {
+    let mut a = 0
+    for x in xs { a += x }
+    return a
+}
+fn nested() -> int {
+    let mut a = 0
+    for x in TABLE {
+        for y in TABLE { a += x * y }
+    }
+    return a
+}
+fn two() -> int { return over_table() + over_alias() }
+"#;
+    let setup = Setup {
+        options: Options {
+            budget_policy: BudgetPolicy {
+                safety: 1,
+                unknown_trip: 10,
+                ..BudgetPolicy::default()
+            },
+            ..Options::default()
+        },
+        ..Setup::default()
+    };
+    let roots = [
+        "over_table",
+        "over_alias",
+        "over_wide",
+        "over_made",
+        "over_param",
+        "nested",
+        "two",
+    ];
+    let h = Harness::build(&setup, SRC, &roots).expect("compiles");
+    let base = |n: &str| {
+        let x = h.compiled.budget[&h.fn_id(n)];
+        assert_eq!((x.per_frame, x.per_event), (0, 0), "{n}");
+        x.base
+    };
+    assert_eq!(base("over_table"), 3);
+    assert_eq!(base("over_alias"), 3);
+    assert_eq!(base("over_wide"), 5);
+    assert_eq!(base("over_made"), 10);
+    assert_eq!(base("over_param"), 10);
+    assert_eq!(base("nested"), 3 * (1 + 3));
+    assert_eq!(base("two"), 6);
+}
+
 /// The loop's charge follows the build option: with the budget off a trip costs nothing and the
 /// block is not touched.
 #[test]
