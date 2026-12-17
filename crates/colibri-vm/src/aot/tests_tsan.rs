@@ -342,9 +342,10 @@ fn a_list_element_read_is_the_length_the_pointer_and_the_payload() {
     );
 }
 
-/// A field (of a class with a block) or an element of `f32` is a four-byte payload at `value.narrow`, a `bool` one byte, and
-/// every other scalar (the integer types included: they are an `i64` register, and `u64` its
-/// bits) the eight bytes of `value.word`: the hook of each is the width of its access.
+/// A field (of a class with a block) or an element of `f32` is a four-byte payload at
+/// `value.narrow`, a `bool` one byte, and every other scalar (the integer types included: they
+/// are an `i64` register, and `u64` its bits) the eight bytes of `value.word`: the hook of each
+/// is the width of its access.
 #[test]
 fn a_four_byte_field_or_element_is_hooked_at_four_bytes_and_a_byte_at_one() {
     let mut h = build();

@@ -171,9 +171,16 @@
 //! interpreter's "too many concurrent iterations" (2^31 holds of one list) cannot happen in compiled
 //! code. `for mut` (the place holds, the element written back) has no compiled form.
 //!
-//! Not yet (M2 and later): `f32` and the narrow
-//! integer types (and `u64`) as values of their own, string values (the messages of a `panic`
-//! and an `assert` are the only strings), and `==`/`is`/`hash` of handles.
+//! **`f32` and the integer types other than `int`** (row 9, part 3; design 6.2, `NarrowNum`).
+//! Every integer is an `i64` register: a narrow one sign- or zero-extended, a `u64` its 64 bits;
+//! the width and the sign are in each operation (`lower::int`), which checks the range of its
+//! result as the interpreter does. An `f32` is a single-precision machine value, at
+//! `value.narrow` in a field or an element. A root's parameter of a narrow type is an `i64` from
+//! the host and is checked at the entry (`CONVERT`). Host shims take and return only `int`,
+//! `float` and `bool`.
+//!
+//! Not yet (M2 and later): string values (the messages of a `panic` and an `assert` are the only
+//! strings), and `==`/`is`/`hash` of handles.
 
 pub use crate::activate;
 mod budget;
