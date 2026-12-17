@@ -319,9 +319,11 @@ pub fn method(m: NumMethod, num: Num, args: &[Value], none: &Value) -> Result<Va
             Ok(match m {
                 NumMethod::Abs => Value::F32(x.abs()),
                 NumMethod::Sqrt => Value::F32(x.sqrt()),
-                NumMethod::Floor => Value::F32(x.floor()),
-                NumMethod::Ceil => Value::F32(x.ceil()),
-                NumMethod::Round => Value::F32(x.round()),
+                // The `libm` crate's, as for `float` (the platform's `f32::floor` and the others
+                // differ in what they do with a signaling `nan`), and as compiled code does.
+                NumMethod::Floor => Value::F32(libm::floorf(x)),
+                NumMethod::Ceil => Value::F32(libm::ceilf(x)),
+                NumMethod::Round => Value::F32(libm::roundf(x)),
                 NumMethod::Min => Value::F32(fmin32(x, f32_arg(1)?)),
                 NumMethod::Max => Value::F32(fmax32(x, f32_arg(1)?)),
                 NumMethod::Clamp => {

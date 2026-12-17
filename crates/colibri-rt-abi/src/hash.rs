@@ -530,7 +530,7 @@ mod tests {
         );
         assert_eq!(
             hex(&h),
-            "7c3a634da3f336f30c8fa955dc2618ccca04c274a0f41355efe94befbf23fc23",
+            "d7b2aada3d939c4735ecae8f7cf238affaf8383a30c5e729f3d41bbaf021507b",
             "golden (also computed with Python's hashlib over the encoding of the module docs)"
         );
     }

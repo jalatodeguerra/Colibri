@@ -99,6 +99,12 @@ pub extern "C" fn rt_fmin(x: f64, y: f64) -> f64 {
     }
 }
 
+/// `x % y` of two `float`s: `fmod`, the `libm` crate's (exact, the sign of `x`; a `nan` for a zero
+/// `y`, an infinite `x` or a `nan`), which is what the interpreter's `%` computes.
+pub extern "C" fn rt_fmod(x: f64, y: f64) -> f64 {
+    libm::fmod(x, y)
+}
+
 /// The larger of two `float`s, as [`rt_fmin`], and `+0.0` for equal zeros when either is
 /// positive.
 pub extern "C" fn rt_fmax(x: f64, y: f64) -> f64 {
@@ -709,12 +715,13 @@ impl RtTableBuilder {
         for (s, f) in u {
             self.fns[s as usize] = f as *const ();
         }
-        let b: [(u32, extern "C" fn(f64, f64) -> f64); 6] = [
+        let b: [(u32, extern "C" fn(f64, f64) -> f64); 7] = [
             (slot::ATAN2, rt_atan2),
             (slot::POW, rt_pow),
             (slot::HYPOT, rt_hypot),
             (slot::FMIN, rt_fmin),
             (slot::FMAX, rt_fmax),
+            (slot::FMOD, rt_fmod),
             (slot::LOG, rt_log),
         ];
         for (s, f) in b {
