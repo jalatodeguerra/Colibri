@@ -214,9 +214,12 @@ impl Shape for Rack {
         return x - self.k
     }
 }
+class Dot { }
+impl Shape for Dot { fn area(self, x: float) -> float => x * 0.5 }
 fn mk_shape(seed: int) -> Shape {
-    if seed % 2 == 0 { return mk_cell() }
-    return mk_rack()
+    if seed % 3 == 0 { return mk_cell() }
+    if seed % 3 == 1 { return mk_rack() }
+    return Dot { }
 }
 const GAIN = 0.5
 const STEPS = 3
@@ -1072,15 +1075,23 @@ impl Gen {
     /// A loop that reads and writes the fields of one or two cells: the shape the promotion of
     /// loop-carried fields (row 17) turns into register arithmetic. The two cells may be the
     /// same object (the aliasing variant of the harness), and the body may leave the loop early.
+    /// It may also call the method of a `Shape` (a dispatch whose arms are inlined: the fields of
+    /// `Cell` and `Rack` reached through a receiver that may be of any of the three classes, one
+    /// of them with no field at all) and write the fields of a `Rack` and of its `Cell`.
     fn field_loop(&mut self, d: u32) {
         let cells = self.refs_of(|r| r == R::Cell);
-        let Some(c) = cells.first().cloned() else {
-            return self.write_stmt();
+        let shape = self.refs_of(|r| r == R::Shape).first().cloned();
+        let rack = self.refs_of(|r| r == R::Rack).first().cloned();
+        // A cell of the parameters, or the one a rack holds (reached through a reference field).
+        let c = match (cells.first(), &rack) {
+            (Some(c), _) => c.clone(),
+            (None, Some(r)) => format!("{r}.c"),
+            (None, None) => return self.write_stmt(),
         };
-        let o = if cells.len() > 1 && self.rng.chance(60) {
-            cells[1].clone()
-        } else {
-            c.clone()
+        let o = match &rack {
+            _ if cells.len() > 1 && self.rng.chance(60) => cells[1].clone(),
+            Some(r) if self.rng.chance(30) => format!("{r}.c"),
+            _ => c.clone(),
         };
         let i = self.name("i");
         line!(self, "for {i} in 0..{} {{", 1 + self.rng.below(6));
@@ -1090,8 +1101,13 @@ impl Gen {
             mutable: false,
         }]);
         self.loops += 1;
+        if let Some(s) = &shape
+            && self.rng.chance(50)
+        {
+            line!(self, "{c}.v = {c}.v * 0.5 + {s}.area({o}.v)");
+        }
         for _ in 0..1 + self.rng.below(3) {
-            match self.rng.below(9) {
+            match self.rng.below(12) {
                 0 => line!(self, "{c}.v = {c}.v * 0.5 + {}", self.float_leaf()),
                 1 => line!(self, "{c}.n = {c}.n + {}", 1 + self.rng.below(3)),
                 2 => line!(self, "{c}.on = !{c}.on"),
@@ -1100,6 +1116,18 @@ impl Gen {
                 5 => line!(self, "if {c}.n > {} {{ break }}", self.rng.below(6)),
                 6 => line!(self, "if {c}.on {{ {o}.v = {o}.v - 1.0 }}"),
                 7 if d > 0 => self.stmt(d - 1),
+                9 if shape.is_some() => {
+                    let s = shape.as_deref().unwrap_or_default();
+                    line!(self, "{c}.v = {c}.v * 0.5 + {s}.area({o}.v)")
+                }
+                10 if rack.is_some() => {
+                    let r = rack.as_deref().unwrap_or_default();
+                    line!(self, "{r}.k = {r}.k * 0.5 + {c}.v")
+                }
+                11 if rack.is_some() => {
+                    let r = rack.as_deref().unwrap_or_default();
+                    line!(self, "{r}.c.n = {r}.c.n + {o}.n")
+                }
                 _ => line!(self, "{c}.v = {c}.v + {}", self.float(1)),
             }
         }
