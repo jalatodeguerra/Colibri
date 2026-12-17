@@ -1129,6 +1129,9 @@ fn hook_mode_never_promotes_and_the_option_is_in_the_hash() {
 /// The pass over Cranelift functions made here, with the tags the lowering gives: what it
 /// promotes, what it leaves, that the result verifies and that no tag is left.
 mod pass {
+    /// A body emitter of the barrier tests.
+    type Emit = fn(&mut FunctionBuilder, &Env);
+
     use cranelift_codegen::Context;
     use cranelift_codegen::ir::condcodes::IntCC;
     use cranelift_codegen::ir::types::{F64, I64};
@@ -1355,7 +1358,7 @@ mod pass {
 
     #[test]
     fn a_call_or_an_atomic_or_a_fence_in_the_loop_is_a_barrier() {
-        let kinds: [(&str, fn(&mut FunctionBuilder, &Env)); 7] = [
+        let kinds: [(&str, Emit); 7] = [
             ("a call", |b, e| {
                 b.ins().call(e.callee, &[e.io, e.o, e.p, e.i]);
             }),
@@ -1410,7 +1413,7 @@ mod pass {
     #[test]
     fn a_store_that_cannot_be_a_field_is_no_barrier_and_any_other_store_is() {
         // The elements of a buffer, the cells of a list, and the `IoBlock`: not fields.
-        let free: [(&str, fn(&mut FunctionBuilder, &Env)); 3] = [
+        let free: [(&str, Emit); 3] = [
             ("a buffer element", |b, e| {
                 let f = tagged(b, ELEM);
                 b.ins().store(f, e.i, e.p, 0);
