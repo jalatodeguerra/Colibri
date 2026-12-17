@@ -491,8 +491,8 @@ fn rust_osc(o: &mut SineOsc, buf: &mut [f64]) {
     for x in buf {
         *x = *x * 0.5 + o.gain * colibri_rt_abi::rt::rt_sin(o.phase);
         o.phase += o.inc;
-        if o.phase >= 6.283185307179586 {
-            o.phase -= 6.283185307179586;
+        if o.phase >= std::f64::consts::TAU {
+            o.phase -= std::f64::consts::TAU;
         }
     }
 }

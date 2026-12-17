@@ -688,14 +688,16 @@ it still makes), so a program close to `--stack-limit` can need `--no-inline`. T
 how many calls it inlined, and `--no-inline` turns it off (the object, and its program hash, then
 differ).
 
-In a loop that has no call, atomic or other synchronising operation left in it (a call of a math
-function such as `sin`, `exp`, `pow`, `floor`, `min`, `max` or the `%` of two floats does not count:
-it reads and writes no object), a class field that
+In a loop that has no call, atomic or other synchronising operation left in it, a class field that
 the loop reads (the fields of `self`, of a parameter, of a field that is itself an object, but not
 those an interface method reaches through its receiver) is loaded once before the loop and kept in
 a register; every store stays where it is, so a fault, a `break`, a `return` and a frozen object
-behave exactly as without it. The build prints how many fields it promoted, and `--no-promote`
-turns it off (the object, and its program hash, then differ). It is also off with `--tsan`.
+behave exactly as without it. A call of a math function that the compiler makes through the
+run-time table (`sin`, `exp`, `pow`, `floor`, `min`, `max`, the `%` of two floats and the like) is
+not such a call: it reads and writes no object and cannot fault. `math.gcd`, which can fault, the
+buffer operations and the host functions are. The build prints how many fields it promoted, and
+`--no-promote` turns it off (the object, and its program hash, then differ). It is also off with
+`--tsan`.
 
 A realtime host function (from an `--interface` file) is called through a **host shim**, a slot of
 the run-time table the host fills. The build prints each one (`host shim 0 (slot 256): host.gain
