@@ -524,7 +524,9 @@ fn promote_loop(
         return None;
     }
     let entry = func.layout.entry_block()?;
-    let io = func.dfg.resolve_aliases(*func.dfg.block_params(entry).first()?);
+    let io = func
+        .dfg
+        .resolve_aliases(*func.dfg.block_params(entry).first()?);
     let mut scan = Scan {
         func,
         in_loop: &in_loop,
@@ -534,10 +536,6 @@ fn promote_loop(
         stored: BTreeSet::new(),
     };
     scan.run(&blocks);
-    if std::env::var("PROMOTE_DEBUG").is_ok() {
-        eprintln!("loop {header}: {} blocks, barrier {}, tags {:?}", blocks.len(), scan.barrier, scan.accesses.keys().collect::<Vec<_>>());
-        if std::env::var("PROMOTE_DEBUG").unwrap() == "clif" { eprintln!("{}", func.display()); }
-    }
     if scan.barrier {
         return None;
     }
@@ -555,7 +553,10 @@ fn promote_loop(
         let Some(base) = scan.expr(first.base) else {
             continue;
         };
-        if accs.iter().any(|a| scan.expr(a.base).as_ref() != Some(&base)) {
+        if accs
+            .iter()
+            .any(|a| scan.expr(a.base).as_ref() != Some(&base))
+        {
             continue;
         }
         plans.push(Plan {
@@ -598,7 +599,8 @@ fn promote_loop(
         .collect();
     for inst in outside {
         let dfg = &mut func.dfg;
-        let dests = dfg.insts[inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables);
+        let dests =
+            dfg.insts[inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables);
         for bc in dests {
             if bc.block(&dfg.value_lists) == header {
                 bc.set_block(ph, &mut dfg.value_lists);

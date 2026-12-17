@@ -29,8 +29,8 @@ use colibri_rt_abi::{
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, AliasRegionData, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type,
-    Value,
+    AbiParam, AliasRegionData, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, SigRef,
+    Signature, Type, Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
@@ -312,15 +312,10 @@ impl<'a, 'b> Em<'a, 'b> {
         let Some(user_id) = tag.filter(|_| self.promote) else {
             return fl;
         };
-        let region = self
-            .b
-            .func
-            .dfg
-            .alias_regions
-            .insert(AliasRegionData {
-                user_id,
-                description: "colibri promote".into(),
-            });
+        let region = self.b.func.dfg.alias_regions.insert(AliasRegionData {
+            user_id,
+            description: "colibri promote".into(),
+        });
         fl.with_alias_region(Some(region))
     }
 

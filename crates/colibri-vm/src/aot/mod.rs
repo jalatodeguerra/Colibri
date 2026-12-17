@@ -267,8 +267,6 @@ mod tests_forlist;
 mod tests_hints;
 #[cfg(test)]
 mod tests_inline;
-#[cfg(test)]
-mod tests_promote;
 #[cfg(all(test, feature = "aot-run"))]
 mod tests_inproc;
 #[cfg(test)]
@@ -278,6 +276,8 @@ mod tests_num;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_obj;
+#[cfg(test)]
+mod tests_promote;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_ring;
@@ -321,9 +321,9 @@ pub use emit::{Emitted, EntrySpec, Exports, ObjectSpec, Target, emit_object};
 pub use fold::{Folded, fold};
 pub use host::MATH_HOST_FNS;
 pub use inline::{INLINE_GROWTH, INLINE_MAX};
-pub use promote::Stats as PromoteStats;
 use kinds::FnInfo;
 pub use kinds::Refusal;
+pub use promote::Stats as PromoteStats;
 pub use roots::{RootSpec, resolve_roots};
 
 /// The handle kind number (the layout contract's `sync.kind.*`: `colibri_core::sync::KIND_BOOL`,

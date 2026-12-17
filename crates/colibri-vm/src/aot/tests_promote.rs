@@ -463,7 +463,12 @@ fn a_frozen_object_faults_at_the_write_that_the_interpreter_faults_at() {
 /// object as the interpreter leaves it (the stores stay where the source has them).
 #[test]
 fn a_frozen_object_is_not_written_and_a_fault_leaves_the_state_of_the_interpreter() {
-    let mut h = build(true, INLINE_MAX, FROZEN, &["late_write", "first_write", "read_loop"]);
+    let mut h = build(
+        true,
+        INLINE_MAX,
+        FROZEN,
+        &["late_write", "first_write", "read_loop"],
+    );
     for f in ["late_write", "first_write"] {
         let (a, b) = (h.make("mk_acc"), h.make("mk_acc"));
         for v in [&a, &b] {
@@ -664,7 +669,12 @@ fn plain_loop(p: Proc, trips: int) -> float {
 
 #[test]
 fn an_atomic_in_the_loop_stops_the_promotion() {
-    let roots = ["atomic_loop", "atomic_store_loop", "atomic_add_loop", "plain_loop"];
+    let roots = [
+        "atomic_loop",
+        "atomic_store_loop",
+        "atomic_add_loop",
+        "plain_loop",
+    ];
     let w = ways("atomics", SYNCS, &roots, &["make_proc"]);
     let r = w.on();
     for f in ["atomic_loop", "atomic_store_loop", "atomic_add_loop"] {
@@ -846,8 +856,18 @@ fn a_callee_that_was_inlined_reads_and_writes_the_fields_of_the_loop() {
     ];
     let w = ways("inlined", INLINED, &roots, &["mk_acc"]);
     let r = w.on();
-    assert_eq!(fields_in(r, "caller_writes_callee_reads"), 1, "{:?}", r.promoted);
-    assert_eq!(fields_in(r, "callee_writes_caller_reads"), 1, "{:?}", r.promoted);
+    assert_eq!(
+        fields_in(r, "caller_writes_callee_reads"),
+        1,
+        "{:?}",
+        r.promoted
+    );
+    assert_eq!(
+        fields_in(r, "callee_writes_caller_reads"),
+        1,
+        "{:?}",
+        r.promoted
+    );
     assert_eq!(fields_in(r, "both"), 3, "{:?}", r.promoted);
     // `p` and `o` may be one object (the runner calls it so): `Acc.a` is not promoted.
     assert_eq!(fields_in(r, "callee_on_two"), 0, "{:?}", r.promoted);
@@ -862,7 +882,14 @@ fn a_callee_that_was_inlined_reads_and_writes_the_fields_of_the_loop() {
 /// code.
 #[test]
 fn the_dsp_shapes_are_promoted_and_agree() {
-    let roots = ["bq_locals", "bq_fields", "bq_tick", "bq_chain", "bq_helper", "process"];
+    let roots = [
+        "bq_locals",
+        "bq_fields",
+        "bq_tick",
+        "bq_chain",
+        "bq_helper",
+        "process",
+    ];
     let w = ways(
         "dsp",
         super::tests_bench::CALLS_SRC,
@@ -1027,7 +1054,10 @@ fn the_budget_is_charged_as_without_promotion_and_a_runaway_loop_still_faults() 
             left.push((out, io.budget, io.fault.code));
         }
         assert_eq!(left[0], left[1], "{f}({trips})");
-        assert!(left[0].1 < 1000 || trips == 0, "{f}({trips}) charged nothing");
+        assert!(
+            left[0].1 < 1000 || trips == 0,
+            "{f}({trips}) charged nothing"
+        );
     }
     // A loop with no end runs out of its budget at the same line and with the same state.
     let (mut a, mut b) = (None, None);
@@ -1092,4 +1122,523 @@ fn hook_mode_never_promotes_and_the_option_is_in_the_hash() {
     let off = build(false, INLINE_MAX, KINDS, &KIND_ROOTS);
     assert!(!on.compiled.promoted.is_empty());
     assert_ne!(sizes(&on), sizes(&off));
+}
+
+// ---- the pass on hand-built functions ----
+
+/// The pass over Cranelift functions made here, with the tags the lowering gives: what it
+/// promotes, what it leaves, that the result verifies and that no tag is left.
+mod pass {
+    use cranelift_codegen::Context;
+    use cranelift_codegen::ir::condcodes::IntCC;
+    use cranelift_codegen::ir::types::{F64, I64};
+    use cranelift_codegen::ir::{
+        AbiParam, AliasRegionData, AtomicRmwOp, Block, Function, InstBuilder, MemFlagsData, Opcode,
+        Signature, UserFuncName, Value,
+    };
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::Module;
+
+    use super::super::harness::jit_module;
+    use super::super::promote::{self, ELEM, LIST, SYNC, Stats};
+    use colibri_check::types::TypeId;
+
+    fn frontend() -> cranelift_codegen::isa::TargetFrontendConfig {
+        jit_module().target_config()
+    }
+
+    /// The tag of field `idx` of class 1.
+    fn field(idx: usize) -> u32 {
+        promote::field_tag(TypeId(1), idx).expect("a tag")
+    }
+
+    fn tagged(b: &mut FunctionBuilder, id: u32) -> MemFlagsData {
+        let region = b.func.dfg.alias_regions.insert(AliasRegionData {
+            user_id: id,
+            description: "test".into(),
+        });
+        MemFlagsData::trusted().with_alias_region(Some(region))
+    }
+
+    /// What the body of a loop can use.
+    struct Env {
+        /// The block the host passes first (the `IoBlock`).
+        io: Value,
+        /// Two class objects.
+        o: Value,
+        p: Value,
+        /// The counter.
+        i: Value,
+        /// A function to call.
+        callee: cranelift_codegen::ir::FuncRef,
+    }
+
+    /// A function `(io, o, p, n) -> f64` that runs `body` for `i` in `0..n` and returns the float
+    /// `body` last gave (0.0 if none). The count is the one thing the loop's exit depends on.
+    fn counted(body: impl FnOnce(&mut FunctionBuilder, &Env) -> Option<Value>) -> Context {
+        let mut sig = Signature::new(CallConv::SystemV);
+        for _ in 0..4 {
+            sig.params.push(AbiParam::new(I64));
+        }
+        sig.returns.push(AbiParam::new(F64));
+        let mut ctx = Context::new();
+        ctx.func = Function::with_name_signature(UserFuncName::user(0, 0), sig.clone());
+        let sigref = ctx.func.import_signature(sig);
+        let callee = ctx
+            .func
+            .import_function(cranelift_codegen::ir::ExtFuncData {
+                name: cranelift_codegen::ir::ExternalName::testcase("callee"),
+                signature: sigref,
+                colocated: false,
+                patchable: false,
+            });
+        let mut fctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let ps = b.block_params(entry).to_vec();
+            let (head, bodyb, exit) = (b.create_block(), b.create_block(), b.create_block());
+            b.append_block_param(head, I64);
+            b.append_block_param(head, F64);
+            b.append_block_param(exit, F64);
+            let zero = b.ins().iconst(I64, 0);
+            let fz = b.ins().f64const(0.0);
+            b.ins().jump(head, &[zero.into(), fz.into()]);
+            b.switch_to_block(head);
+            let i = b.block_params(head)[0];
+            let last = b.block_params(head)[1];
+            let more = b.ins().icmp(IntCC::SignedLessThan, i, ps[3]);
+            b.ins().brif(more, bodyb, &[], exit, &[last.into()]);
+            b.switch_to_block(bodyb);
+            let env = Env {
+                io: ps[0],
+                o: ps[1],
+                p: ps[2],
+                i,
+                callee,
+            };
+            let got = body(&mut b, &env).unwrap_or(last);
+            let next = b.ins().iadd_imm_s(i, 1);
+            b.ins().jump(head, &[next.into(), got.into()]);
+            b.switch_to_block(exit);
+            let r = b.block_params(exit)[0];
+            b.ins().return_(&[r]);
+            b.seal_all_blocks();
+            b.finalize(frontend());
+        }
+        ctx
+    }
+
+    /// Runs the pass; the function must verify afterwards and have no tag.
+    fn promote(ctx: &mut Context) -> Stats {
+        let module = jit_module();
+        let isa = module.isa();
+        let stats = promote::run(ctx, isa).expect("the pass runs");
+        cranelift_codegen::verify_function(&ctx.func, isa)
+            .unwrap_or_else(|e| panic!("{e}\n{}", ctx.func.display()));
+        for b in ctx.func.layout.blocks() {
+            for inst in ctx.func.layout.block_insts(b) {
+                if let cranelift_codegen::ir::InstructionData::Load { flags, .. }
+                | cranelift_codegen::ir::InstructionData::Store { flags, .. } =
+                    &ctx.func.dfg.insts[inst]
+                {
+                    assert!(
+                        ctx.func.dfg.mem_flags[*flags].alias_region().is_none(),
+                        "a tag is left: {}",
+                        ctx.func.display()
+                    );
+                }
+            }
+        }
+        stats
+    }
+
+    fn count(ctx: &Context, op: Opcode) -> usize {
+        ctx.func
+            .layout
+            .blocks()
+            .flat_map(|b| ctx.func.layout.block_insts(b))
+            .filter(|i| ctx.func.dfg.insts[*i].opcode() == op)
+            .count()
+    }
+
+    /// The loads of the loop's blocks only (not the preheader's).
+    fn loads_in_loops(ctx: &Context) -> usize {
+        let mut cfg = cranelift_codegen::flowgraph::ControlFlowGraph::new();
+        cfg.compute(&ctx.func);
+        let dt = cranelift_codegen::dominator_tree::DominatorTree::with_function(&ctx.func, &cfg);
+        let mut la = cranelift_codegen::loop_analysis::LoopAnalysis::new();
+        la.compute(&ctx.func, &cfg, &dt);
+        ctx.func
+            .layout
+            .blocks()
+            .filter(|b| la.innermost_loop(*b).is_some())
+            .flat_map(|b| ctx.func.layout.block_insts(b))
+            .filter(|i| ctx.func.dfg.insts[*i].opcode() == Opcode::Load)
+            .count()
+    }
+
+    #[test]
+    fn a_field_read_and_written_in_a_loop_is_loaded_once_and_stored_where_it_was() {
+        let mut ctx = counted(|b, e| {
+            let fl = tagged(b, field(0));
+            let v = b.ins().load(F64, fl, e.o, 8);
+            let one = b.ins().f64const(1.0);
+            let w = b.ins().fadd(v, one);
+            b.ins().store(fl, w, e.o, 8);
+            Some(w)
+        });
+        assert_eq!(count(&ctx, Opcode::Load), 1);
+        let s = promote(&mut ctx);
+        assert_eq!(
+            s,
+            Stats {
+                loops: 1,
+                fields: 1,
+                loads: 1
+            }
+        );
+        // One load (before the loop) and the store, in the loop, as before.
+        assert_eq!(count(&ctx, Opcode::Load), 1);
+        assert_eq!(loads_in_loops(&ctx), 0);
+        assert_eq!(count(&ctx, Opcode::Store), 1);
+    }
+
+    #[test]
+    fn two_objects_that_may_be_one_stop_the_promotion_of_the_field_both_touch() {
+        let mut ctx = counted(|b, e| {
+            let fl = tagged(b, field(0));
+            let g = tagged(b, field(1));
+            let v = b.ins().load(F64, fl, e.o, 8);
+            let u = b.ins().load(F64, fl, e.p, 8);
+            let w = b.ins().fadd(v, u);
+            b.ins().store(fl, w, e.o, 8);
+            // Field 1 only through `p`.
+            let x = b.ins().load(F64, g, e.p, 16);
+            let y = b.ins().fadd(x, w);
+            b.ins().store(g, y, e.p, 16);
+            Some(y)
+        });
+        let s = promote(&mut ctx);
+        assert_eq!(
+            s,
+            Stats {
+                loops: 1,
+                fields: 1,
+                loads: 1
+            }
+        );
+        assert_eq!(loads_in_loops(&ctx), 2, "field 0 stays in memory");
+    }
+
+    #[test]
+    fn one_base_with_two_offsets_or_types_is_not_promoted() {
+        let mut ctx = counted(|b, e| {
+            let fl = tagged(b, field(0));
+            let v = b.ins().load(F64, fl, e.o, 8);
+            let u = b.ins().load(F64, fl, e.o, 16);
+            Some(b.ins().fadd(v, u))
+        });
+        assert_eq!(promote(&mut ctx), Stats::default());
+        let mut ctx = counted(|b, e| {
+            let fl = tagged(b, field(0));
+            let v = b.ins().load(F64, fl, e.o, 8);
+            let n = b.ins().load(I64, fl, e.o, 8);
+            let m = b.ins().fcvt_from_sint(F64, n);
+            Some(b.ins().fadd(v, m))
+        });
+        assert_eq!(promote(&mut ctx), Stats::default());
+    }
+
+    #[test]
+    fn a_call_or_an_atomic_or_a_fence_in_the_loop_is_a_barrier() {
+        let kinds: [(&str, fn(&mut FunctionBuilder, &Env)); 7] = [
+            ("a call", |b, e| {
+                b.ins().call(e.callee, &[e.io, e.o, e.p, e.i]);
+            }),
+            ("an indirect call", |b, e| {
+                let sig = b.func.import_signature({
+                    let mut s = Signature::new(CallConv::SystemV);
+                    s.params.push(AbiParam::new(I64));
+                    s
+                });
+                b.ins().call_indirect(sig, e.p, &[e.o]);
+            }),
+            ("an atomic load", |b, e| {
+                let f = MemFlagsData::trusted();
+                b.ins().atomic_load(I64, f, e.p);
+            }),
+            ("an atomic store", |b, e| {
+                let f = MemFlagsData::trusted();
+                b.ins().atomic_store(f, e.i, e.p);
+            }),
+            ("an atomic read-modify-write", |b, e| {
+                let f = MemFlagsData::trusted();
+                b.ins().atomic_rmw(I64, f, AtomicRmwOp::Add, e.p, e.i);
+            }),
+            ("a fence", |b, _| {
+                b.ins().fence();
+            }),
+            ("a plain access of the synchronised types", |b, e| {
+                let s = tagged(b, SYNC);
+                b.ins().load(I64, s, e.p, 0);
+            }),
+        ];
+        for (what, barrier) in kinds {
+            let mut ctx = counted(|b, e| {
+                let fl = tagged(b, field(0));
+                let v = b.ins().load(F64, fl, e.o, 8);
+                barrier(b, e);
+                let one = b.ins().f64const(1.0);
+                let w = b.ins().fadd(v, one);
+                b.ins().store(fl, w, e.o, 8);
+                Some(w)
+            });
+            let before = loads_in_loops(&ctx);
+            assert_eq!(promote(&mut ctx), Stats::default(), "{what}");
+            assert_eq!(
+                loads_in_loops(&ctx),
+                before,
+                "{what}: the loads are where they were"
+            );
+        }
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_a_field_is_no_barrier_and_any_other_store_is() {
+        // The elements of a buffer, the cells of a list, and the `IoBlock`: not fields.
+        let free: [(&str, fn(&mut FunctionBuilder, &Env)); 3] = [
+            ("a buffer element", |b, e| {
+                let f = tagged(b, ELEM);
+                b.ins().store(f, e.i, e.p, 0);
+            }),
+            ("a list cell", |b, e| {
+                let f = tagged(b, LIST);
+                b.ins().store(f, e.i, e.p, 0);
+            }),
+            ("the block", |b, e| {
+                b.ins().store(MemFlagsData::trusted(), e.i, e.io, 192);
+            }),
+        ];
+        for (what, store) in free {
+            let mut ctx = counted(|b, e| {
+                let fl = tagged(b, field(0));
+                let v = b.ins().load(F64, fl, e.o, 8);
+                store(b, e);
+                Some(v)
+            });
+            assert_eq!(promote(&mut ctx).fields, 1, "{what}");
+        }
+        // An untagged store through anything but the block: it may be anything.
+        let mut ctx = counted(|b, e| {
+            let fl = tagged(b, field(0));
+            let v = b.ins().load(F64, fl, e.o, 8);
+            b.ins().store(MemFlagsData::trusted(), e.i, e.p, 0);
+            Some(v)
+        });
+        assert_eq!(promote(&mut ctx), Stats::default());
+        // A store of another tag than a field's, a field of the same class that is another one.
+        let mut ctx = counted(|b, e| {
+            let fl = tagged(b, field(0));
+            let other = tagged(b, field(3));
+            let v = b.ins().load(F64, fl, e.o, 8);
+            b.ins().store(other, v, e.p, 32);
+            Some(v)
+        });
+        assert_eq!(promote(&mut ctx).fields, 1);
+    }
+
+    #[test]
+    fn a_base_that_is_a_reference_field_nobody_writes_is_the_same_object_each_time() {
+        // `o.child.x`: the child is loaded from a field in the loop, and that field is not
+        // stored, so the child is the same object on every iteration.
+        let mut ctx = counted(|b, e| {
+            let child = tagged(b, field(5));
+            let x = tagged(b, field(0));
+            let c = b.ins().load(I64, child, e.o, 24);
+            let v = b.ins().load(F64, x, c, 8);
+            let one = b.ins().f64const(1.0);
+            let w = b.ins().fadd(v, one);
+            let c2 = b.ins().load(I64, child, e.o, 24);
+            b.ins().store(x, w, c2, 8);
+            Some(w)
+        });
+        let s = promote(&mut ctx);
+        // The child field and `x`.
+        assert_eq!(s.fields, 2, "{}", ctx.func.display());
+        assert_eq!(loads_in_loops(&ctx), 0);
+        // Written in the loop: not the same object any more.
+        let mut ctx = counted(|b, e| {
+            let child = tagged(b, field(5));
+            let x = tagged(b, field(0));
+            let c = b.ins().load(I64, child, e.o, 24);
+            let v = b.ins().load(F64, x, c, 8);
+            b.ins().store(child, e.p, e.o, 24);
+            Some(v)
+        });
+        let s = promote(&mut ctx);
+        // The field itself is loaded and stored at one place, so it is carried; what it points
+        // at is not the same object each time, so `x` stays in memory.
+        assert_eq!(s.fields, 1, "{}", ctx.func.display());
+        assert_eq!(loads_in_loops(&ctx), 1, "{}", ctx.func.display());
+    }
+
+    #[test]
+    fn a_base_computed_in_the_loop_is_not_invariant() {
+        let mut ctx = counted(|b, e| {
+            let fl = tagged(b, field(0));
+            let off = b.ins().imul_imm_s(e.i, 8);
+            let a = b.ins().iadd(e.o, off);
+            let v = b.ins().load(F64, fl, a, 8);
+            b.ins().store(fl, v, a, 8);
+            Some(v)
+        });
+        assert_eq!(promote(&mut ctx), Stats::default());
+    }
+
+    #[test]
+    fn an_exit_in_the_middle_of_a_loop_and_a_diamond_verify_and_promote() {
+        // loop { if x < 0 { return } ; if c { o.a += 1 } else { o.a += 2 } ; o.b = o.a }
+        let mut sig = Signature::new(CallConv::SystemV);
+        for _ in 0..4 {
+            sig.params.push(AbiParam::new(I64));
+        }
+        sig.returns.push(AbiParam::new(F64));
+        let mut ctx = Context::new();
+        ctx.func = Function::with_name_signature(UserFuncName::user(0, 1), sig);
+        let mut fctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let ps = b.block_params(entry).to_vec();
+            let blocks: Vec<Block> = (0..7).map(|_| b.create_block()).collect();
+            let [head, left, right, join, early, out, spare] = blocks[..] else {
+                unreachable!()
+            };
+            let _ = spare;
+            b.ins().jump(head, &[]);
+            b.switch_to_block(head);
+            let fa = tagged(&mut b, field(0));
+            let fb = tagged(&mut b, field(1));
+            let one = b.ins().f64const(1.0);
+            let a = b.ins().load(F64, fa, ps[1], 8);
+            let zero = b.ins().f64const(0.0);
+            let neg = b
+                .ins()
+                .fcmp(cranelift_codegen::ir::condcodes::FloatCC::LessThan, a, zero);
+            b.ins().brif(neg, early, &[], left, &[]);
+            b.switch_to_block(left);
+            let c = b.ins().icmp_imm_s(IntCC::Equal, ps[3], 0);
+            b.ins().brif(c, right, &[], join, &[]);
+            b.switch_to_block(right);
+            let a1 = b.ins().load(F64, fa, ps[1], 8);
+            let s = b.ins().fadd(a1, one);
+            b.ins().store(fa, s, ps[1], 8);
+            b.ins().jump(join, &[]);
+            b.switch_to_block(join);
+            let a2 = b.ins().load(F64, fa, ps[1], 8);
+            b.ins().store(fb, a2, ps[1], 16);
+            let more = b
+                .ins()
+                .fcmp(cranelift_codegen::ir::condcodes::FloatCC::LessThan, a2, one);
+            b.ins().brif(more, head, &[], out, &[]);
+            b.switch_to_block(early);
+            let r = b.ins().f64const(-1.0);
+            b.ins().return_(&[r]);
+            b.switch_to_block(out);
+            let r = b.ins().load(F64, fb, ps[1], 16);
+            b.ins().return_(&[r]);
+            b.switch_to_block(spare);
+            b.ins()
+                .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+            b.seal_all_blocks();
+            b.finalize(frontend());
+        }
+        let s = promote(&mut ctx);
+        // Field 0 (read at the head, read and written in the right arm, read at the join).
+        // Field 1 is written in the loop and read after it: only written in it, so not promoted.
+        assert_eq!(
+            s,
+            Stats {
+                loops: 1,
+                fields: 1,
+                loads: 3
+            },
+            "{}",
+            ctx.func.display()
+        );
+        // Both stores are where they were.
+        assert_eq!(count(&ctx, Opcode::Store), 2);
+    }
+
+    #[test]
+    fn a_loop_whose_header_is_reached_from_two_places_gets_one_preheader() {
+        // if c { jump head } else { jump head }: two entries from outside.
+        let mut sig = Signature::new(CallConv::SystemV);
+        for _ in 0..4 {
+            sig.params.push(AbiParam::new(I64));
+        }
+        sig.returns.push(AbiParam::new(F64));
+        let mut ctx = Context::new();
+        ctx.func = Function::with_name_signature(UserFuncName::user(0, 2), sig);
+        let mut fctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let ps = b.block_params(entry).to_vec();
+            let (l, r, head, out) = (
+                b.create_block(),
+                b.create_block(),
+                b.create_block(),
+                b.create_block(),
+            );
+            b.append_block_param(head, I64);
+            let c = b.ins().icmp_imm_s(IntCC::Equal, ps[3], 0);
+            b.ins().brif(c, l, &[], r, &[]);
+            b.switch_to_block(l);
+            let z = b.ins().iconst(I64, 0);
+            b.ins().jump(head, &[z.into()]);
+            b.switch_to_block(r);
+            let k = b.ins().iconst(I64, 5);
+            b.ins().jump(head, &[k.into()]);
+            b.switch_to_block(head);
+            let i = b.block_params(head)[0];
+            let fl = tagged(&mut b, field(0));
+            let v = b.ins().load(F64, fl, ps[1], 8);
+            let one = b.ins().f64const(1.0);
+            let w = b.ins().fadd(v, one);
+            b.ins().store(fl, w, ps[1], 8);
+            let n = b.ins().iadd_imm_s(i, 1);
+            let more = b.ins().icmp(IntCC::SignedLessThan, n, ps[3]);
+            b.ins().brif(more, head, &[n.into()], out, &[]);
+            b.switch_to_block(out);
+            let r = b.ins().f64const(0.0);
+            b.ins().return_(&[r]);
+            b.seal_all_blocks();
+            b.finalize(frontend());
+        }
+        let before = ctx.func.layout.blocks().count();
+        let s = promote(&mut ctx);
+        assert_eq!(
+            s,
+            Stats {
+                loops: 1,
+                fields: 1,
+                loads: 1
+            }
+        );
+        assert_eq!(
+            ctx.func.layout.blocks().count(),
+            before + 1,
+            "one preheader"
+        );
+        assert_eq!(loads_in_loops(&ctx), 0);
+    }
 }
