@@ -979,15 +979,28 @@ pub fn compile_with<M: Module>(
                 &sites,
             );
             let mut pi = 1;
+            // The parameters of a type narrower than 64 bits, which the host passes as an `i64`.
+            let mut narrow = Vec::new();
             for (i, p) in an.params.iter().enumerate() {
                 let n = lower::cl_types(p).len();
                 em.bind_param(i as u16, p, &params[pi..pi + n]);
+                if let Some(colibri_check::types::Ty::Int(t)) =
+                    prog.fns[f.0 as usize].sig.params.get(i)
+                    && t.bits() < 64
+                {
+                    narrow.push((*t, params[pi]));
+                }
                 pi += n;
             }
             em.vectorize = options.vectorize;
             em.budget = options.budget;
             em.tsan = options.tsan;
             em.tsan_entry();
+            if roots.contains(f) {
+                for (t, v) in narrow {
+                    em.check_root_param(t, v);
+                }
+            }
             #[cfg(test)]
             {
                 em.vector_probe = options.vector_probe;

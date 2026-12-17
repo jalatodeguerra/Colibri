@@ -596,3 +596,63 @@ fn c_widen() -> float { return float(GF) + float(GI) + float(GB) }
 
 pub(super) const CONST_ROOTS: [&str; 7] =
     ["c_f32", "c_i32", "c_u8", "c_u64", "c_ft", "c_ut", "c_widen"];
+
+/// A root's parameter of a type narrower than 64 bits is an `i64` from the host: one outside the
+/// type is the `CONVERT` fault at the entry, on the function's first line, before any operation
+/// sees it (a `u32` of `i64::MIN` divided by one of `-1` would otherwise be a `sdiv` that traps
+/// in the CPU). A callee is not checked again (its caller's value is in range), and `u64`, `int`
+/// and `f32` have no value outside their type.
+#[test]
+fn a_root_parameter_outside_its_type_is_a_fault_at_the_entry() {
+    let src = "\
+fn f(a: u8, b: i16, c: u64, d: f32) -> int {
+    let x = int(a) + int(b)
+    return x + int(c % u64(7)) + int(d)
+}
+fn quot(a: u32, b: u32) -> u32 {
+    return a / b
+}
+fn squot(a: i8, b: i8) -> i8 {
+    return a / b
+}
+fn outer(x: int) -> int {
+    return inner(u8(x % 256))
+}
+fn inner(a: u8) -> int {
+    return int(a)
+}
+";
+    let mut h = Harness::new(src, &["f", "quot", "squot", "outer"]);
+    let fault = |h: &Harness, name: &str, args: &[Arg]| match h.run_compiled(name, args).0 {
+        Outcome::Fault(o) => (o.code, o.function, o.line),
+        other => panic!("{name}({args:?}): {other:?}"),
+    };
+    let one = |a: i64, b: i64| vec![Arg::Int(a), Arg::Int(b), Arg::U64(u64::MAX), Arg::F32(-0.5)];
+    // In range: the interpreter's result.
+    for (a, b) in [(0, -32_768), (255, 32_767), (7, -1)] {
+        h.check("f", &one(a, b));
+    }
+    for (a, b) in [(256, 0), (-1, 0), (0, 32_768), (0, -32_769), (i64::MIN, 0)] {
+        assert_eq!(
+            fault(&h, "f", &one(a, b)),
+            (FAULT_CONVERT, "f".to_string(), 1),
+            "f({a}, {b})"
+        );
+    }
+    for name in ["quot", "squot"] {
+        assert_eq!(
+            fault(&h, name, &[Arg::Int(i64::MIN), Arg::Int(-1)]),
+            (
+                FAULT_CONVERT,
+                name.to_string(),
+                5 + 3 * u32::from(name == "squot")
+            ),
+            "{name}"
+        );
+    }
+    h.check("quot", &[Arg::Int(4_294_967_295), Arg::Int(2)]);
+    h.check("squot", &[Arg::Int(-128), Arg::Int(-1)]);
+    for x in [0, 255, 256, -1, i64::MAX] {
+        h.check("outer", &[Arg::Int(x)]);
+    }
+}

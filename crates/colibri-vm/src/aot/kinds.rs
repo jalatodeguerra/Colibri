@@ -550,6 +550,8 @@ pub(super) struct FnInfo<'a> {
     pub uses_table: bool,
     /// The line of each instruction (0: none).
     pub lines: Vec<u32>,
+    /// The line of the declaration (where a fault at the entry is reported).
+    pub decl_line: u32,
 }
 
 fn rd(st: &[Slot], r: Reg) -> Result<&Kind, String> {
@@ -657,6 +659,7 @@ impl<'a> FnInfo<'a> {
             shims: BTreeSet::new(),
             uses_table: false,
             lines,
+            decl_line: line_of(def.span),
         })
     }
 

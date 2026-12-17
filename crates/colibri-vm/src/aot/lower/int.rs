@@ -13,7 +13,7 @@
 
 use colibri_check::hir::{ArithOp, BitOp, NumMethod};
 use colibri_check::types::IntTy;
-use colibri_rt_abi::{FAULT_DIV_ZERO, FAULT_INTRINSIC, FAULT_OVERFLOW};
+use colibri_rt_abi::{FAULT_CONVERT, FAULT_DIV_ZERO, FAULT_INTRINSIC, FAULT_OVERFLOW};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
@@ -33,6 +33,19 @@ impl Em<'_, '_> {
         };
         let span = self.b.ins().iconst(I64, max.wrapping_sub(min));
         self.b.ins().icmp(IntCC::UnsignedGreaterThan, shifted, span)
+    }
+
+    /// At the entry of a root, before anything else: a parameter of `ty` (narrower than 64 bits)
+    /// is an `i64` that the host passed, and a value outside the type is the `CONVERT` fault on
+    /// the line of the function's declaration. Every operation of this module takes its operands
+    /// to be in the range of their type (the register form); a value that is not would give
+    /// wrong results, could reach a `sdiv` of `i64::MIN` by `-1` (a hardware trap), and would
+    /// leave the interpreter a `Value::Int` that its type cannot hold. A call from compiled code
+    /// passes a value that is in range already, so only a root checks.
+    pub fn check_root_param(&mut self, ty: IntTy, x: Value) {
+        let bad = self.outside(x, ty);
+        let blk = self.fault_block(FAULT_CONVERT, self.an.decl_line);
+        self.fault_branch(bad, blk, &[]);
     }
 
     /// `x` reduced to `ty` by wrapping around (two's complement), in the register form of `ty`.
