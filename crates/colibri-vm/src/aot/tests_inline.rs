@@ -417,6 +417,46 @@ fn a_callee_with_f32_and_narrow_ints_is_the_interpreters() {
     assert!(r.faults > 0);
 }
 
+#[test]
+fn a_root_that_is_also_an_inlined_callee_keeps_its_parameter_check() {
+    // `r` is a root (the host may pass any `i64` for its `u8`) and a callee of `top`, which
+    // inlines it. The root's own function still checks at its entry; the copy inside `top` gets
+    // an in-range value from compiled code and computes what the call did.
+    let src = "\
+fn r(x: u8, k: i16) -> int {
+    return int(x) * 3 + int(k)
+}
+fn top(a: int) -> int {
+    return r(u8(a & 255), i16(a % 1000)) * 2 + r(u8(7), i16(-5))
+}
+";
+    for (way, inline) in WAYS {
+        let mut h = build(inline, src, &["r", "top"]);
+        assert_eq!(
+            h.compiled.inlined.contains(&(h.fn_id("top"), h.fn_id("r"))),
+            inline != 0,
+            "{way}"
+        );
+        for a in [0, 255, 256, 999, -1, -999, i64::MAX, i64::MIN] {
+            h.check("top", &[Arg::Int(a)]);
+        }
+        for (x, k) in [(0, 0), (255, -32_768), (9, 32_767)] {
+            h.check("r", &[Arg::Int(x), Arg::Int(k)]);
+        }
+        for (x, k) in [(256, 0), (-1, 0), (0, 32_768), (i64::MIN, -40_000)] {
+            match h.run_compiled("r", &[Arg::Int(x), Arg::Int(k)]).0 {
+                Outcome::Fault(o) => {
+                    assert_eq!(
+                        (o.code, o.function.as_str(), o.line),
+                        (FAULT_CONVERT, "r", 1)
+                    )
+                }
+                other => panic!("r({x}, {k}) ({way}): {other:?}"),
+            }
+        }
+    }
+}
+
 // ---- a negation is a sign flip, NaNs included ----
 
 const NEGS: &str = r#"
