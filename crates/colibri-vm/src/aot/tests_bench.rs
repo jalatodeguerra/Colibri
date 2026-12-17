@@ -422,11 +422,20 @@ class Sine {
     phase: float = 0.0
     inc: float = 0.05
     gain: float = 0.5
+    n: int = 0
+    step: int = 37
 }
 fn mk_sine() -> Sine { return Sine {} }
 fn osc_reload(dst: Buffer[float], src: Buffer[float], o: Sine) {
     dst.copy_from(src)
     o.phase = 0.0
+    o.n = 0
+}
+fn osc_cnt(o: Sine, buf: Buffer[float]) {
+    for i in 0..buf.len() {
+        o.n = (o.n + o.step) & 1023
+        buf[i] = buf[i] * 0.5 + o.gain * (float(o.n) * 0.0061359).sin()
+    }
 }
 fn osc_saw(o: Sine, buf: Buffer[float]) {
     for i in 0..buf.len() {
@@ -443,7 +452,7 @@ fn osc_sin(o: Sine, buf: Buffer[float]) {
     }
 }
 "#;
-const CALL_NAMES: [&str; 9] = [
+const CALL_NAMES: [&str; 10] = [
     "reload",
     "bq_locals",
     "bq_fields",
@@ -453,6 +462,7 @@ const CALL_NAMES: [&str; 9] = [
     "osc_reload",
     "osc_sin",
     "osc_saw",
+    "osc_cnt",
 ];
 
 /// Shape (f), the oscillator of a synth: a phase accumulator field, a `sin` per sample through
@@ -462,6 +472,8 @@ struct SineOsc {
     phase: f64,
     inc: f64,
     gain: f64,
+    n: i64,
+    step: i64,
 }
 
 impl SineOsc {
@@ -470,7 +482,20 @@ impl SineOsc {
             phase: 0.0,
             inc: 0.05,
             gain: 0.5,
+            n: 0,
+            step: 37,
         }
+    }
+}
+
+/// Shape (h), an integer phase accumulator (a fixed-point oscillator): the same, `sin` per
+/// sample, the phase in an integer field, which stays in a callee-saved register across the call
+/// on every target.
+#[inline(never)]
+fn rust_cnt(o: &mut SineOsc, buf: &mut [f64]) {
+    for x in buf {
+        o.n = (o.n + o.step) & 1023;
+        *x = *x * 0.5 + o.gain * colibri_rt_abi::rt::rt_sin(o.n as f64 * 0.0061359);
     }
 }
 
@@ -790,7 +815,7 @@ fn the_oscillators_with_a_math_call_agree_with_rust() {
         };
         let mut h = Harness::build(&setup, CALLS_SRC, &CALL_NAMES).expect("the build");
         // The loops carry `phase`, `inc` and `gain` in registers across the call.
-        for shape in ["osc_sin", "osc_saw"] {
+        for shape in ["osc_sin", "osc_saw", "osc_cnt"] {
             let fields: u32 = h
                 .compiled
                 .promoted
@@ -798,9 +823,20 @@ fn the_oscillators_with_a_math_call_agree_with_rust() {
                 .filter(|(f, _)| h.program.fns[f.0 as usize].name == shape)
                 .map(|(_, s)| s.fields)
                 .sum();
-            assert_eq!(fields, if promote { 3 } else { 0 }, "{shape}");
+            // All three are floats: kept in a register across the call only where one survives.
+            let module = super::harness::jit_module();
+            let floats = super::promote::floats_survive_calls({
+                use cranelift_module::Module;
+                module.isa()
+            });
+            // `osc_cnt`: the integers `n` and `step`, and the float `gain`.
+            let want = match shape {
+                "osc_cnt" => 2 + u32::from(floats),
+                _ => u32::from(floats) * 3,
+            };
+            assert_eq!(fields, if promote { want } else { 0 }, "{shape}");
         }
-        for (shape, n) in ["osc_sin", "osc_saw"]
+        for (shape, n) in ["osc_sin", "osc_saw", "osc_cnt"]
             .into_iter()
             .flat_map(|s| [0, 1, 5, 64, 1001, 4000].map(|n| (s, n)))
         {
@@ -819,8 +855,10 @@ fn the_oscillators_with_a_math_call_agree_with_rust() {
             let mut want = d.f64s[0].clone();
             if shape == "osc_sin" {
                 rust_osc(&mut SineOsc::new(), &mut want);
-            } else {
+            } else if shape == "osc_saw" {
                 rust_saw(&mut SineOsc::new(), &mut want);
+            } else {
+                rust_cnt(&mut SineOsc::new(), &mut want);
             }
             assert_eq!(
                 bits64(&work),
@@ -1015,6 +1053,7 @@ fn bench_promotion() {
     for (name, shape) in [
         ("(f) oscillator, sin per sample", "osc_sin"),
         ("(g) sawtooth, floor per sample", "osc_saw"),
+        ("(h) int phase, sin per sample", "osc_cnt"),
     ] {
         let mut compiled = [0.0; 2];
         for (i, h) in [&mut off, &mut on].into_iter().enumerate() {
@@ -1049,8 +1088,10 @@ fn bench_promotion() {
                 let (o, work) = &mut *state.borrow_mut();
                 if shape == "osc_sin" {
                     rust_osc(std::hint::black_box(o), work);
-                } else {
+                } else if shape == "osc_saw" {
                     rust_saw(std::hint::black_box(o), work);
+                } else {
+                    rust_cnt(std::hint::black_box(o), work);
                 }
             }),
         );

@@ -130,6 +130,32 @@
 //! * the memory is current anyway: the stores stay (write-through), so at the call the memory
 //!   holds exactly what the unpromoted code has written there.
 //!
+//! # Pure calls and the target (floats across a call)
+//!
+//! A promoted field is a value that lives in a register across the loop, and so across the
+//! call. A register that the callee may clobber (caller-saved) cannot keep it: the register
+//! allocator spills it to the stack before the call and reloads it after, in every iteration. For
+//! an `f64` that makes the loop-carried chain go through a stack slot instead of the object:
+//! the same store-to-load forwarding as the unpromoted code, with more moves (measured: 0 to 5 %
+//! slower, shapes (f) and (g) of `bench_promotion`). Whether that happens is a property of the
+//! calling convention of the **target the object is built for** (`isa.triple()` and its default
+//! call convention, the ones of the object, never the host's):
+//!
+//! | target | callee-saved float registers | a float field across a pure call |
+//! |---|---|---|
+//! | x86-64 System V | none | not promoted (the call acts as a barrier for it) |
+//! | x86-64 Windows | `xmm6`-`xmm15` (10) | promoted |
+//! | aarch64 | `d8`-`d15` (8) | promoted |
+//! | any other | unknown | not promoted |
+//!
+//! Integer, `bool` and pointer-width fields live in general registers, which every target has
+//! callee-saved ones of (`rbx`, `r12`-`r15` on System V), so they are promoted across a pure call
+//! everywhere. The decision is per field and per loop: a loop with no pure call promotes as before.
+//! On a target that has callee-saved float registers there are only 8 to 10 of them, and the loop
+//! needs some for its own temporaries: at most [`FLOATS_ACROSS_CALL`] (8, the aarch64 number)
+//! float fields are promoted in a loop that has a pure call, in the order of their tags (a
+//! deterministic choice); the rest stay in memory. A simple cap, not a model of the allocator.
+//!
 //! What is **not** pure, with the reason: `gcd` (`rt_gcd` takes the `IoBlock` and writes the
 //! fault record on `OVERFLOW`: an effect the caller completes with its own function and line),
 //! the buffer kernels (they write the elements of a buffer and the fault record), every host
@@ -204,6 +230,9 @@ pub(super) const DISPATCH: u32 = 4;
 /// The tag of the load of the function pointer of a call to a pure math wrapper through the
 /// run-time table (see "Pure calls" in the module documentation).
 pub(super) const PURE_CALL: u32 = 5;
+/// The most float fields promoted in one loop that has a pure call, on a target that has callee-saved
+/// float registers (see "Pure calls and the target").
+pub(super) const FLOATS_ACROSS_CALL: usize = 8;
 /// The first tag of a class field.
 const FIELD0: u32 = 16;
 
@@ -261,6 +290,21 @@ struct Plan {
     ty: Type,
 }
 
+/// Whether a float value kept in a register survives a call on the target of `isa` (it has
+/// callee-saved float registers): aarch64 and x86-64 Windows. System V x86-64 and any target not
+/// listed: no.
+pub(super) fn floats_survive_calls(isa: &dyn cranelift_codegen::isa::TargetIsa) -> bool {
+    use cranelift_codegen::isa::CallConv;
+    let arch = isa.triple().architecture.to_string();
+    if arch.starts_with("aarch64") {
+        true
+    } else if arch.starts_with("x86_64") {
+        isa.default_call_conv() == CallConv::WindowsFastcall
+    } else {
+        false
+    }
+}
+
 /// Runs the pass over the function of `cctx`, which holds tagged accesses (see the module
 /// documentation), and removes the tags.
 ///
@@ -277,6 +321,7 @@ pub(super) fn run(
     cctx.compute_domtree();
     cctx.eliminate_unreachable_code(isa)?;
     cctx.remove_constant_phis(isa)?;
+    let floats_survive = floats_survive_calls(isa);
     let func = &mut cctx.func;
     let mut stats = Stats::default();
     let mut tried: HashSet<Block> = HashSet::new();
@@ -296,7 +341,7 @@ pub(super) fn run(
             break;
         };
         tried.insert(la.loop_header(lp));
-        if let Some(s) = promote_loop(func, &cfg, &la, lp) {
+        if let Some(s) = promote_loop(func, &cfg, &la, lp, floats_survive) {
             stats.loops += 1;
             stats.fields += s.0;
             stats.loads += s.1;
@@ -398,6 +443,8 @@ struct Scan<'a> {
     io: Value,
     /// Something in the loop that stops every promotion in it.
     barrier: bool,
+    /// A pure call in the loop (not a barrier, but see "Pure calls and the target").
+    pure_call: bool,
     accesses: BTreeMap<u32, Vec<Access>>,
     /// The tags stored in the loop.
     stored: BTreeSet<u32>,
@@ -455,6 +502,7 @@ impl Scan<'_> {
                         let op = d.opcode();
                         if op == Opcode::CallIndirect && is_pure_call(f, inst) {
                             // No memory of the program is read or written, no fault.
+                            self.pure_call = true;
                         } else if op.is_call() || is_atomic(op) || op.can_store() {
                             self.barrier = true;
                         }
@@ -609,6 +657,7 @@ fn promote_loop(
     cfg: &ControlFlowGraph,
     la: &LoopAnalysis,
     lp: Loop,
+    floats_survive: bool,
 ) -> Option<(u32, u32)> {
     let header = la.loop_header(lp);
     if func.layout.entry_block() == Some(header) {
@@ -638,6 +687,7 @@ fn promote_loop(
         in_loop: &in_loop,
         io,
         barrier: false,
+        pure_call: false,
         accesses: BTreeMap::new(),
         stored: BTreeSet::new(),
         receivers: Vec::new(),
@@ -661,6 +711,11 @@ fn promote_loop(
             continue;
         }
         let first = accs[0];
+        // A float held across a pure call is spilled where the target has no callee-saved
+        // float register.
+        if scan.pure_call && first.ty.is_float() && !floats_survive {
+            continue;
+        }
         if accs.iter().any(|a| a.off != first.off || a.ty != first.ty) {
             continue;
         }
@@ -681,6 +736,16 @@ fn promote_loop(
             base,
             off: first.off,
             ty: first.ty,
+        });
+    }
+    if scan.pure_call && floats_survive {
+        let mut floats = 0;
+        plans.retain(|p| {
+            if !p.ty.is_float() {
+                return true;
+            }
+            floats += 1;
+            floats <= FLOATS_ACROSS_CALL
         });
     }
     if plans.is_empty() {

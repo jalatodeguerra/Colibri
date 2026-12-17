@@ -16,6 +16,14 @@ use super::harness::Setup;
 use super::tests::{Arg, Harness, Outcome, contents};
 use super::{INLINE_MAX, Options};
 
+/// Whether a float kept in a register survives a call on the host's target: whether the fields
+/// of type float are promoted across a pure math call here (`promote`, "Pure calls and the
+/// target"). The programs are compiled for the host to be run.
+fn floats_across_calls() -> bool {
+    use cranelift_module::Module;
+    super::promote::floats_survive_calls(super::harness::jit_module().isa())
+}
+
 fn opts(promote: bool, inline: u16) -> Options {
     Options {
         promote,
@@ -686,23 +694,33 @@ const PURE_ROOTS: [&str; 10] = [
 /// bit, in every way. A call that writes memory (a buffer kernel) still stops the promotion.
 #[test]
 fn a_pure_math_call_in_the_loop_does_not_stop_the_promotion() {
+    let floats = floats_across_calls();
     let w = ways("pure math", PURE_MATH, &PURE_ROOTS, &["mk_osc"]);
     for r in [w.on(), w.no_inlining(), w.all_inlined()] {
+        // On a target with no callee-saved float register (System V x86-64) the float fields
+        // stay in memory across the call and only the integer counter is promoted: `full` is
+        // the count with the floats, `ints` the integers among them.
+        let want = |full: u32, ints: u32| if floats { full } else { ints };
         // phase (read, written), inc, gain, out (read, written): 4.
-        assert_eq!(fields_in(r, "sine"), 4, "{:?}", r.promoted);
-        assert_eq!(fields_in(r, "cos_exp"), 4, "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "sine"), want(4, 0), "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "cos_exp"), want(4, 0), "{:?}", r.promoted);
         // And the counter.
-        assert_eq!(fields_in(r, "pow_tanh"), 5, "{:?}", r.promoted);
-        assert_eq!(fields_in(r, "rounding"), 4, "{:?}", r.promoted);
-        assert_eq!(fields_in(r, "min_max"), 4, "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "pow_tanh"), want(5, 1), "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "rounding"), want(4, 0), "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "min_max"), want(4, 0), "{:?}", r.promoted);
         // `inc` is read, `gain` is not.
-        assert_eq!(fields_in(r, "remainder"), 3, "{:?}", r.promoted);
-        assert_eq!(fields_in(r, "everything"), 5, "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "remainder"), want(3, 0), "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "everything"), want(5, 1), "{:?}", r.promoted);
         // The faulting loop has its fields promoted too (and the counter): the stores stay.
-        assert_eq!(fields_in(r, "overflow_after_math"), 4, "{:?}", r.promoted);
+        assert_eq!(
+            fields_in(r, "overflow_after_math"),
+            want(4, 1),
+            "{:?}",
+            r.promoted
+        );
         // `o` and `p` may be one object: `Osc.phase` is read and written through `p` only, `out`
         // and `inc` through `o` only.
-        assert_eq!(fields_in(r, "two_objects"), 3, "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "two_objects"), want(3, 0), "{:?}", r.promoted);
         // A call that writes memory (a buffer kernel) is still a barrier.
         assert_eq!(fields_in(r, "kernel_in_loop"), 0, "{:?}", r.promoted);
     }
@@ -776,8 +794,13 @@ fn every_math_function_the_source_reaches_is_a_pure_call() {
     let w = ways("every pure call", &src, &roots, &["mk_osc"]);
     for r in [w.on(), w.no_inlining()] {
         for f in &roots {
-            // phase and gain are read, out is read and written; `rem32`: h and out.
-            let want = if *f == "rem32" { 2 } else { 3 };
+            // phase and gain are read, out is read and written; `rem32`: h and out. All are
+            // floats: none where a float does not survive the call.
+            let want = match (floats_across_calls(), *f == "rem32") {
+                (false, _) => 0,
+                (true, true) => 2,
+                (true, false) => 3,
+            };
             assert_eq!(fields_in(r, f), want, "{f}: {:?}", r.promoted);
         }
     }
@@ -838,7 +861,9 @@ fn a_math_call_next_to_a_real_barrier_leaves_the_loop_unpromoted() {
         r.assert_clean(&format!("math and barriers (promote {way})"));
         assert!(r.calls >= 40, "{r:?}");
         if way {
-            assert_eq!(fields_in(&r, "math_only"), 2, "{:?}", r.promoted);
+            // `Proc.x` (float) and `Proc.n` (int); the float only where it survives the call.
+            let want = if floats_across_calls() { 2 } else { 1 };
+            assert_eq!(fields_in(&r, "math_only"), want, "{:?}", r.promoted);
             for f in ["math_atomic", "math_ring", "math_shim"] {
                 assert_eq!(fields_in(&r, f), 0, "{f}: {:?}", r.promoted);
             }
@@ -1580,7 +1605,11 @@ mod pass {
     /// Runs the pass; the function must verify afterwards and have no tag.
     fn promote(ctx: &mut Context) -> Stats {
         let module = jit_module();
-        let isa = module.isa();
+        promote_for(ctx, module.isa())
+    }
+
+    /// [`promote`] for the target of `isa`.
+    fn promote_for(ctx: &mut Context, isa: &dyn cranelift_codegen::isa::TargetIsa) -> Stats {
         let stats = promote::run(ctx, isa).expect("the pass runs");
         cranelift_codegen::verify_function(&ctx.func, isa)
             .unwrap_or_else(|e| panic!("{e}\n{}", ctx.func.display()));
@@ -1755,44 +1784,141 @@ mod pass {
     /// A loop that reads and writes field 0 of `o`, with a `call_indirect` of `callee` made by
     /// `make` (which gets the tagged or untagged load of the pointer) in the middle of it.
     fn indirect_call(make: impl FnOnce(&mut FunctionBuilder, &Env) -> Value) -> Context {
+        indirect_call_of(F64, make)
+    }
+
+    /// [`indirect_call`] on a field of type `ty` (`F64` or `I64`).
+    fn indirect_call_of(
+        ty: cranelift_codegen::ir::Type,
+        make: impl FnOnce(&mut FunctionBuilder, &Env) -> Value,
+    ) -> Context {
         counted(|b, e| {
             let fl = tagged(b, field(0));
-            let v = b.ins().load(F64, fl, e.o, 8);
+            let v = b.ins().load(ty, fl, e.o, 8);
             let callee = make(b, e);
             let sig = b.func.import_signature({
                 let mut s = Signature::new(CallConv::SystemV);
-                s.params.push(AbiParam::new(F64));
-                s.returns.push(AbiParam::new(F64));
+                s.params.push(AbiParam::new(ty));
+                s.returns.push(AbiParam::new(ty));
                 s
             });
             let call = b.ins().call_indirect(sig, callee, &[v]);
             let r = b.inst_results(call)[0];
-            let w = b.ins().fadd(v, r);
+            let w = if ty == F64 {
+                b.ins().fadd(v, r)
+            } else {
+                b.ins().iadd(v, r)
+            };
             b.ins().store(fl, w, e.o, 8);
-            Some(w)
+            (ty == F64).then_some(w)
         })
     }
 
+    fn pure_pointer(b: &mut FunctionBuilder, e: &Env) -> Value {
+        let ro = tagged(b, PURE_CALL).with_readonly(true);
+        b.ins().load(I64, ro, e.p, 0)
+    }
+
+    /// The ISA of a target the host is not (the pass only reads its triple and calling
+    /// convention).
+    fn isa_of(triple: &str) -> cranelift_codegen::isa::OwnedTargetIsa {
+        use cranelift_codegen::settings::{self, Configurable};
+        let mut shared = settings::builder();
+        shared.set("opt_level", "speed").unwrap();
+        cranelift_codegen::isa::lookup(triple.parse().expect("a triple"))
+            .unwrap_or_else(|e| panic!("{triple}: {e}"))
+            .finish(settings::Flags::new(shared))
+            .unwrap_or_else(|e| panic!("{triple}: {e}"))
+    }
+
+    const ONE: Stats = Stats {
+        loops: 1,
+        fields: 1,
+        loads: 1,
+    };
+
     #[test]
-    fn a_call_through_a_pointer_the_lowering_tagged_pure_is_no_barrier() {
-        let mut ctx = indirect_call(|b, e| {
-            let ro = tagged(b, PURE_CALL).with_readonly(true);
-            b.ins().load(I64, ro, e.p, 0)
-        });
-        assert_eq!(count(&ctx, Opcode::CallIndirect), 1);
-        let s = promote(&mut ctx);
-        assert_eq!(
-            s,
-            Stats {
-                loops: 1,
-                fields: 1,
-                loads: 1
-            }
-        );
-        // The call stays where it was; the field is loaded once, before the loop (the loop
-        // loads the pointer only).
-        assert_eq!(count(&ctx, Opcode::CallIndirect), 1);
-        assert_eq!(loads_in_loops(&ctx), 1);
+    fn an_integer_field_is_promoted_across_a_pure_call_on_every_target() {
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            let mut ctx = indirect_call_of(I64, pure_pointer);
+            let isa = isa_of(triple);
+            assert_eq!(promote_for(&mut ctx, &*isa), ONE, "{triple}");
+            assert_eq!(count(&ctx, Opcode::CallIndirect), 1);
+            assert_eq!(loads_in_loops(&ctx), 1, "{triple}: only the pointer");
+        }
+    }
+
+    /// A float field across a pure call is promoted where the calling convention of the target
+    /// has callee-saved float registers (aarch64, Windows x64) and not where it has none (System
+    /// V x86-64): the decision comes from the ISA the function is compiled for, not the host.
+    #[test]
+    fn a_float_field_is_promoted_across_a_pure_call_only_where_a_float_register_survives_calls() {
+        for (triple, promoted) in [
+            ("x86_64-unknown-linux-gnu", false),
+            ("x86_64-pc-windows-msvc", true),
+            ("aarch64-unknown-linux-gnu", true),
+            ("aarch64-apple-darwin", true),
+        ] {
+            let mut ctx = indirect_call(pure_pointer);
+            let before = loads_in_loops(&ctx);
+            let isa = isa_of(triple);
+            let want = if promoted { ONE } else { Stats::default() };
+            assert_eq!(promote_for(&mut ctx, &*isa), want, "{triple}");
+            assert_eq!(
+                loads_in_loops(&ctx),
+                if promoted { 1 } else { before },
+                "{triple}"
+            );
+        }
+    }
+
+    /// A loop of ten float fields and one integer field around a pure call: on a target with
+    /// callee-saved float registers at most `FLOATS_ACROSS_CALL` floats are promoted, plus the
+    /// integer; with no pure call every field is.
+    #[test]
+    fn the_floats_promoted_across_a_pure_call_are_capped() {
+        let build = |call: bool| {
+            counted(|b, e| {
+                let mut acc = b.ins().f64const(0.0);
+                for k in 0..10 {
+                    let fl = tagged(b, field(k));
+                    let v = b.ins().load(F64, fl, e.o, 8 * (k as i32 + 1));
+                    acc = b.ins().fadd(acc, v);
+                    b.ins().store(fl, acc, e.o, 8 * (k as i32 + 1));
+                }
+                let n = tagged(b, field(20));
+                let v = b.ins().load(I64, n, e.o, 200);
+                let w = b.ins().iadd_imm_s(v, 1);
+                b.ins().store(n, w, e.o, 200);
+                if call {
+                    let f = pure_pointer(b, e);
+                    let sig = b.func.import_signature({
+                        let mut s = Signature::new(CallConv::SystemV);
+                        s.params.push(AbiParam::new(F64));
+                        s.returns.push(AbiParam::new(F64));
+                        s
+                    });
+                    let c = b.ins().call_indirect(sig, f, &[acc]);
+                    return Some(b.inst_results(c)[0]);
+                }
+                Some(acc)
+            })
+        };
+        let fields = |triple: &str, call: bool| {
+            let mut ctx = build(call);
+            promote_for(&mut ctx, &*isa_of(triple)).fields
+        };
+        let cap = promote::FLOATS_ACROSS_CALL as u32;
+        assert_eq!(fields("aarch64-unknown-linux-gnu", true), cap + 1);
+        assert_eq!(fields("x86_64-pc-windows-msvc", true), cap + 1);
+        assert_eq!(fields("x86_64-unknown-linux-gnu", true), 1);
+        for t in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            assert_eq!(fields(t, false), 11, "{t}: no call, no cap");
+        }
     }
 
     #[test]

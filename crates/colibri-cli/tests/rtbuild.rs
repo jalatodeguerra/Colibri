@@ -264,9 +264,11 @@ fn grab_make() {
 
     /// What `build-rt` says about the fields it promoted in a block processor with this loop body
     /// (`None` when it says nothing: nothing was promoted).
-    fn promoted_in(name: &str, body: &str) -> Option<String> {
+    fn promoted_in(name: &str, target: &str, body: &str) -> Option<String> {
         let dir = Dir::new(name, &[("p.colibri", &field_loop_program(body))]);
         let out = dir.colibri(&[
+            "--target",
+            target,
             "p.colibri",
             "--object",
             "o",
@@ -287,22 +289,32 @@ fn grab_make() {
     /// with the first is promoted, a loop with `gcd` is not (row 19).
     #[test]
     fn math_calls_in_a_field_loop_are_promoted_across_except_gcd() {
-        let pure = promoted_in(
-            "pure",
-            "            self.out = self.out + math.floor(self.phase * 3.0) + math.log(self.phase + 2.0, 2.0)\n\
-             \x20           self.out = self.out + math.fract(self.inc * 5.0) + self.phase.sin() + self.out.min(1.0)",
-        );
-        // phase and inc are read, out is read and written.
-        assert_eq!(
-            pure.as_deref(),
-            Some("3 class fields promoted to registers in 1 function")
-        );
-        let gcd = promoted_in(
-            "gcd",
-            "            self.n = self.n + math.gcd(self.n, 12)\n\
-             \x20           self.out = self.out + self.phase.sin()",
-        );
-        assert_eq!(gcd, None);
+        // phase and inc are read, out is read and written, n is an integer counter. The three
+        // floats are kept in registers across the calls only where the target has callee-saved
+        // float registers (not System V x86-64); the counter everywhere.
+        let pure_body = "            self.out = self.out + math.floor(self.phase * 3.0) + math.log(self.phase + 2.0, 2.0)\n\
+             \x20           self.out = self.out + math.fract(self.inc * 5.0) + self.phase.sin() + self.out.min(1.0)\n\
+             \x20           self.n = self.n + 1";
+        for (target, fields) in [
+            ("x86_64-unknown-linux-gnu", 1),
+            ("x86_64-pc-windows-msvc", 4),
+            ("aarch64-unknown-linux-gnu", 4),
+        ] {
+            let pure = promoted_in("pure", target, pure_body);
+            let want = format!(
+                "{fields} class field{} promoted to registers in 1 function",
+                if fields == 1 { "" } else { "s" }
+            );
+            assert_eq!(pure.as_deref(), Some(want.as_str()), "{target}");
+            // `gcd` can fault and takes the block: a barrier on every target.
+            let gcd = promoted_in(
+                "gcd",
+                target,
+                "            self.n = self.n + math.gcd(self.n, 12)\n\
+                 \x20           self.out = self.out + self.phase.sin()",
+            );
+            assert_eq!(gcd, None, "{target}");
+        }
     }
 
     #[test]
