@@ -417,6 +417,89 @@ fn a_callee_with_f32_and_narrow_ints_is_the_interpreters() {
     assert!(r.faults > 0);
 }
 
+// ---- a negation is a sign flip, NaNs included ----
+
+const NEGS: &str = r#"
+fn neg(x: float) -> float { return -x }
+fn neg32(x: f32) -> f32 { return -x }
+fn direct(a: float, b: float) -> float { return (-a) * (-b) }
+fn via(a: float, b: float) -> float { return neg(a) * neg(b) }
+fn direct32(a: float, b: float) -> float { return float((-f32(a)) * (-f32(b))) }
+fn via32(a: float, b: float) -> float { return float(neg32(f32(a)) * neg32(f32(b))) }
+fn lanes(out: SliceMut[float], a: Slice[float], b: Slice[float]) {
+    for i in 0..out.len() { out[i] = (-a[i]) * (-b[i]) }
+}
+"#;
+
+#[test]
+fn the_product_of_two_negations_keeps_the_sign_of_a_nan() {
+    // Cranelift's optimiser rewrites `fneg x * fneg y` to `x * y`: the same number, but the
+    // product of a NaN has that NaN's sign, so `(-NaN) * (-2.0)` is `-NaN` (the interpreter, the
+    // hardware) and `NaN * 2.0` is `+NaN`. Inlining `neg` makes the pattern out of `via`.
+    use colibri_core::buf::ElemKind;
+    use colibri_core::value::Value as CoValue;
+    let roots = ["direct", "via", "direct32", "via32", "lanes"];
+    let nans = [
+        f64::NAN,
+        -f64::NAN,
+        f64::from_bits(0x7ff4_0000_0000_0007),
+        f64::from_bits(0xfff8_0000_0000_0123),
+    ];
+    let others = [2.0, -0.0, f64::INFINITY, -3.5];
+    for (way, inline) in WAYS {
+        let mut h = build(inline, NEGS, &roots);
+        if inline != 0 {
+            assert!(
+                h.compiled
+                    .inlined
+                    .contains(&(h.fn_id("via"), h.fn_id("neg")))
+            );
+            assert!(
+                h.compiled
+                    .inlined
+                    .contains(&(h.fn_id("via32"), h.fn_id("neg32")))
+            );
+        }
+        // One NaN operand (either side) and a number: bit for bit (the rule of the harness).
+        for n in nans {
+            for x in others {
+                for (a, b) in [(n, x), (x, n)] {
+                    for f in ["direct", "via", "direct32", "via32"] {
+                        let out = h.check(f, &[Arg::Float(a), Arg::Float(b)]);
+                        assert!(
+                            matches!(out, Outcome::Float(r) if f64::from_bits(r).is_nan()),
+                            "{f} ({way})"
+                        );
+                    }
+                }
+            }
+        }
+        // The vectorized loop: every lane of the same operands, against the interpreter.
+        let lanes = h.fn_id("lanes").0;
+        assert!(h.compiled.vectorized.iter().any(|(f, _)| *f == lanes));
+        let pairs: Vec<(f64, f64)> = nans
+            .iter()
+            .flat_map(|n| others.iter().flat_map(move |x| [(*n, *x), (*x, *n)]))
+            .collect();
+        let make = |side: usize| {
+            super::tests_buf::buffer(ElemKind::F64, pairs.len(), |i| {
+                CoValue::Float(if side == 0 { pairs[i].0 } else { pairs[i].1 })
+            })
+        };
+        let (want, got) = (make(0), make(0));
+        h.interpret(
+            "lanes",
+            &[Arg::Buf(want.clone()), Arg::Buf(make(0)), Arg::Buf(make(1))],
+        );
+        let (out, _) = h.run_compiled(
+            "lanes",
+            &[Arg::Buf(got.clone()), Arg::Buf(make(0)), Arg::Buf(make(1))],
+        );
+        assert_eq!(out, Outcome::Unit);
+        assert_eq!(want.to_bytes(), got.to_bytes(), "lanes ({way})");
+    }
+}
+
 // ---- recursion is never inlined ----
 
 #[test]

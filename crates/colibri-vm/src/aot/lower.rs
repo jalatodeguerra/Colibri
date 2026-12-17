@@ -571,6 +571,29 @@ impl<'a, 'b> Em<'a, 'b> {
             .collect()
     }
 
+    /// `-x` of a float, an `f32` or a vector of either: the sign bit flipped (`bxor` with `-0.0`
+    /// in every lane). That is what `fneg` does and what the interpreter's `-x` does, bit for bit,
+    /// NaNs included. It is not `fneg` itself because Cranelift's optimiser rewrites
+    /// `fmul(fneg x, fneg y)` to `fmul(x, y)` (`fmul_fneg_fneg`): the same number, not the same
+    /// NaN (the product of a NaN carries that operand's sign, so `(-a) * (-b)` with `a` a NaN is
+    /// `-NaN` in the interpreter and on the hardware, and `a * b` is `+NaN`). Inlining makes that
+    /// pattern out of any helper that negates (`neg(a) * neg(b)`). `bxor` of a float is one
+    /// `xorps`/`xorpd` with a constant on x86-64 (what `fneg` is there) and one `eor` on aarch64.
+    pub(super) fn float_neg(&mut self, x: Value) -> Value {
+        let ty = self.b.func.dfg.value_type(x);
+        let sign = if ty.lane_type() == F32 {
+            self.b.ins().f32const(-0.0f32)
+        } else {
+            self.b.ins().f64const(-0.0)
+        };
+        let mask = if ty.is_vector() {
+            self.b.ins().splat(ty, sign)
+        } else {
+            sign
+        };
+        self.b.ins().bxor(x, mask)
+    }
+
     // ---- calls through an interface ----
 
     /// A call of an interface method on a receiver whose class is known at run time (design 7.3):
@@ -2124,11 +2147,11 @@ impl<'a, 'b> Em<'a, 'b> {
                         self.set(d, &Kind::Int, v);
                     }
                     UnOp::Neg(Num::F32) => {
-                        let v = self.b.ins().fneg(x);
+                        let v = self.float_neg(x);
                         self.set(d, &Kind::F32, v);
                     }
                     UnOp::Neg(Num::Float) => {
-                        let v = self.b.ins().fneg(x);
+                        let v = self.float_neg(x);
                         self.set(d, &Kind::Float, v);
                     }
                     other => return Err(format!("the operator {other:?}")),
@@ -2148,7 +2171,7 @@ impl<'a, 'b> Em<'a, 'b> {
             Op::DivF { d, a, b } => fbin!(d, a, b, fdiv),
             Op::NegF { d, a } => {
                 let x = self.get(st, a);
-                let v = self.b.ins().fneg(x);
+                let v = self.float_neg(x);
                 self.set(d, &Kind::Float, v);
             }
             Op::LtF { d, a, b } => fcmp!(d, a, b, FloatCC::LessThan),
