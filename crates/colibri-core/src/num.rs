@@ -117,7 +117,10 @@ pub fn float_arith(op: ArithOp, a: f64, b: f64) -> f64 {
         ArithOp::Sub => a - b,
         ArithOp::Mul => a * b,
         ArithOp::Div => a / b,
-        ArithOp::Rem => a % b,
+        // The `libm` crate's `fmod`, not the platform's (Rust's `%` calls the C library's, whose
+        // NaN results differ: on Windows `inf % nan` has the sign bit set), so that every platform,
+        // and code compiled ahead of time (the table's `fmod` is this one), gives the same bits.
+        ArithOp::Rem => libm::fmod(a, b),
     }
 }
 
@@ -129,7 +132,9 @@ pub(crate) fn f32_arith(op: ArithOp, a: f32, b: f32) -> f32 {
         ArithOp::Sub => a - b,
         ArithOp::Mul => a * b,
         ArithOp::Div => a / b,
-        ArithOp::Rem => a % b,
+        // `fmod` of the promoted pair (exact, so the remainder fits an `f32`), demoted: what code
+        // compiled ahead of time computes, bit for bit, NaNs included (see `float_arith`).
+        ArithOp::Rem => libm::fmod(f64::from(a), f64::from(b)) as f32,
     }
 }
 
@@ -429,6 +434,23 @@ mod tests {
     /// `method` with a fresh `none`.
     fn method(m: NumMethod, num: Num, args: &[Value]) -> Result<Value, Trap> {
         super::method(m, num, args, &Value::option(None))
+    }
+
+    /// `%` on floats is the `libm` crate's `fmod` on every platform: a finite pair gives the
+    /// exact remainder, and `inf % nan` is the NaN of the operands, not the sign-bit NaN the
+    /// Windows C library returns (which code compiled ahead of time would not match).
+    #[test]
+    fn float_remainder_is_libm_fmod_on_every_platform() {
+        assert_eq!(float_arith(ArithOp::Rem, 7.5, -2.0), 1.5);
+        assert_eq!(float_arith(ArithOp::Rem, -7.5, 2.0), -1.5);
+        assert_eq!(f32_arith(ArithOp::Rem, 7.5, -2.0), 1.5);
+        assert_eq!(f32_arith(ArithOp::Rem, -0.1, 0.03), -0.1f32 % 0.03f32);
+        let d = float_arith(ArithOp::Rem, f64::INFINITY, f64::NAN);
+        assert_eq!(d.to_bits(), libm::fmod(f64::INFINITY, f64::NAN).to_bits());
+        assert!(d.is_nan() && !d.is_sign_negative());
+        let s = f32_arith(ArithOp::Rem, f32::INFINITY, f32::NAN);
+        assert!(s.is_nan() && !s.is_sign_negative());
+        assert!(float_arith(ArithOp::Rem, 1.0, 0.0).is_nan());
     }
 
     #[test]
