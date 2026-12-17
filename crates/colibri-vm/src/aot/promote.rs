@@ -42,7 +42,8 @@
 //! refuses to touch anything at all (a *barrier*) when the loop contains
 //!
 //! * a call of any kind (a direct call that inlining left, a call through the run-time table:
-//!   the math wrappers, the buffer kernels, the host's shims, the hooks of hook mode),
+//!   the buffer kernels, `math.gcd`, the host's shims, the hooks of hook mode), **except** a
+//!   call of a pure math wrapper (see "Pure calls" below),
 //! * an atomic access or a fence (`Atomic`, `ParamValues`, `Ring`),
 //! * a plain access that the lowering tagged as belonging to the synchronised types
 //!   ([`SYNC`]: the cells of a `BufferSlot`),
@@ -58,6 +59,7 @@
 //! | [`LIST`] | the cells and the guard of a list | a store here cannot be a field |
 //! | [`SYNC`] | the cells of a `BufferSlot`, the slots of a `Ring` | a barrier |
 //! | [`DISPATCH`] | the class id of the receiver of an interface call | its base is a receiver |
+//! | [`PURE_CALL`] | the load of the function pointer of a pure math call | the call is no barrier |
 //! | none, base is the `IoBlock` | the fault record, the budget, the tables | a store here cannot be a field |
 //! | none, other | | a store here is a barrier |
 //!
@@ -95,6 +97,46 @@
 //! pointer of a class of more than two fields), or a load of a reference field that nothing in
 //! the loop stores. Anything else (a list element, a value computed in the loop) makes the field
 //! unpromotable.
+//!
+//! # Pure calls
+//!
+//! A DSP loop calls `sin` or `exp` next to its fields, and a call is a barrier, so the fields
+//! of that loop stayed in memory. A call is *not* a barrier when it is a call through the
+//! run-time table of one of the math wrappers that read and write no memory of the program. The
+//! lowering decides, at the one place that emits them (`table_f1` and `table_f2`, for a function
+//! of one or two `float`s that returns a `float`), and says so by tagging the load of the
+//! function pointer out of the table with [`PURE_CALL`]. The pass looks at the callee of each
+//! `call_indirect`: only an instruction whose callee is *directly* the result of a load with that
+//! tag is exempt. Anything else (a `call`, a `call_indirect` of any other callee, an untagged
+//! pointer, a pointer that went through an arithmetic instruction) stays a barrier. The tag
+//! survives inlining like the others, so a pure call inside an inlined body is still pure.
+//!
+//! Why such a call may not matter to a promoted field, for each of the wrappers (the list is the
+//! slots `sin cos tan asin acos atan sinh cosh tanh exp exp2 ln log2 log10 cbrt trunc floor ceil
+//! nearest round atan2 pow hypot fmin fmax fmod log` of `colibri_rt_abi::slot`, the ones of
+//! `rt_*` in `colibri-rt-abi/src/rt.rs`):
+//!
+//! * the function is `extern "C" fn(f64) -> f64` or `fn(f64, f64) -> f64`: it has **no pointer
+//!   argument**, and in particular it is not given the `IoBlock`, so it has no way to name the
+//!   program's memory, to write a fault record or to read the budget;
+//! * its body is a function of the `libm` crate (or a comparison chain, `rt_fmin`/`rt_fmax`) on
+//!   the arguments: no allocation, no global, no lock, no system call. `libm`'s tables are
+//!   constants it owns. The result depends on the arguments only, so it cannot depend on a
+//!   promoted field except through them;
+//! * it cannot fault: there is no fault code to write and the lowering emits no
+//!   `complete_fault_if_any` after it. A panic cannot escape an `extern "C"` function (it would
+//!   abort the process, and nothing here panics: see the module documentation of `rt.rs`), so no
+//!   path leaves the loop through such a call;
+//! * the memory is current anyway: the stores stay (write-through), so at the call the memory
+//!   holds exactly what the unpromoted code has written there.
+//!
+//! What is **not** pure, with the reason: `gcd` (`rt_gcd` takes the `IoBlock` and writes the
+//! fault record on `OVERFLOW`: an effect the caller completes with its own function and line),
+//! the buffer kernels (they write the elements of a buffer and the fault record), every host
+//! shim (arbitrary code with the `IoBlock`), the `SYNC` slot range, the TSan hooks (hook mode
+//! has no pass), and a `call` or a `call_indirect` that the lowering did not tag. A table whose
+//! math slot holds something other than the wrapper of that slot breaks the ABI (design 7.4.5
+//! fixes the contents of the math range) and the object's record.
 //!
 //! # Speculation
 //!
@@ -159,6 +201,9 @@ pub(super) const LIST: u32 = 3;
 /// The tag of the load of the class id of an interface call's receiver (its base is the
 /// receiver: see "Speculation" in the module documentation).
 pub(super) const DISPATCH: u32 = 4;
+/// The tag of the load of the function pointer of a call to a pure math wrapper through the
+/// run-time table (see "Pure calls" in the module documentation).
+pub(super) const PURE_CALL: u32 = 5;
 /// The first tag of a class field.
 const FIELD0: u32 = 16;
 
@@ -294,6 +339,31 @@ pub(super) fn strip(func: &mut Function) {
     }
 }
 
+/// Whether `inst` is a `call_indirect` whose callee is the result of a load tagged [`PURE_CALL`]:
+/// a call of a pure math wrapper (see "Pure calls" in the module documentation).
+fn is_pure_call(func: &Function, inst: Inst) -> bool {
+    let InstructionData::CallIndirect {
+        opcode: Opcode::CallIndirect,
+        args,
+        ..
+    } = &func.dfg.insts[inst]
+    else {
+        return false;
+    };
+    let Some(callee) = args.as_slice(&func.dfg.value_lists).first() else {
+        return false;
+    };
+    let callee = func.dfg.resolve_aliases(*callee);
+    let ValueDef::Result(def, _) = func.dfg.value_def(callee) else {
+        return false;
+    };
+    matches!(
+        &func.dfg.insts[def],
+        InstructionData::Load { opcode: Opcode::Load, flags, .. }
+            if tag_of(func, *flags) == Some(PURE_CALL)
+    )
+}
+
 fn is_atomic(op: Opcode) -> bool {
     matches!(
         op,
@@ -383,7 +453,9 @@ impl Scan<'_> {
                     },
                     d => {
                         let op = d.opcode();
-                        if op.is_call() || is_atomic(op) || op.can_store() {
+                        if op == Opcode::CallIndirect && is_pure_call(f, inst) {
+                            // No memory of the program is read or written, no fault.
+                        } else if op.is_call() || is_atomic(op) || op.can_store() {
                             self.barrier = true;
                         }
                     }

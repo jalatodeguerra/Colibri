@@ -688,7 +688,9 @@ it still makes), so a program close to `--stack-limit` can need `--no-inline`. T
 how many calls it inlined, and `--no-inline` turns it off (the object, and its program hash, then
 differ).
 
-In a loop that has no call, atomic or other synchronising operation left in it, a class field that
+In a loop that has no call, atomic or other synchronising operation left in it (a call of a math
+function such as `sin`, `exp`, `pow`, `floor`, `min`, `max` or the `%` of two floats does not count:
+it reads and writes no object), a class field that
 the loop reads (the fields of `self`, of a parameter, of a field that is itself an object, but not
 those an interface method reaches through its receiver) is loaded once before the loop and kept in
 a register; every store stays where it is, so a fault, a `break`, a `return` and a frozen object

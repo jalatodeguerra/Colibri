@@ -1320,6 +1320,10 @@ fn the_generated_programs_cover_the_allow_list() {
         "f32(float(",
         ".sqrt()",
         ".sin()",
+        ".tanh()",
+        ".floor()",
+        ".ceil()",
+        ".max(-8.0) % 3.5",
         ".pow(",
         ".atan2(",
         ".wrapping_",
@@ -1337,6 +1341,35 @@ fn the_generated_programs_cover_the_allow_list() {
         missing.retain(|w| !g.src.contains(w));
     }
     assert!(missing.is_empty(), "no program of 300 has {missing:?}");
+}
+
+/// The generated field loops call the pure math functions of the run-time table (row 19), and
+/// the pass promotes their fields across those calls: with the calls tagged as barriers
+/// ([`Mutation::MathNotPure`], the same machine results) fewer fields are promoted, over the
+/// programs of a test run.
+#[test]
+fn generated_field_loops_with_math_calls_are_promoted_across_them() {
+    let n = env_u64("COLIBRI_AOT_FUZZ_CONTROLS", 120);
+    let fields = |mutation: Mutation| {
+        let mut total = 0;
+        for seed in 0..n {
+            let (g, _) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
+            let options = Options {
+                mutation,
+                ..Options::default()
+            };
+            let r = run_generated_with(&g, seed, options);
+            assert_eq!(r.mismatch_count, 0, "seed {seed}: {:?}", r.mismatches);
+            total += r.promoted.iter().map(|(_, s)| s.fields).sum::<u32>();
+        }
+        total
+    };
+    let (with, without) = (fields(Mutation::None), fields(Mutation::MathNotPure));
+    eprintln!("{with} fields promoted with the math calls pure, {without} without");
+    assert!(
+        with >= without + 10,
+        "{with} fields promoted, {without} when the math calls are barriers"
+    );
 }
 
 /// The positive control of the generator: a defect of the lowering is seen by the generated

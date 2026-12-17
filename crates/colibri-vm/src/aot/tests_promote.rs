@@ -579,6 +579,275 @@ fn a_host_shim_in_the_loop_stops_the_promotion() {
     assert_eq!(fields_in(r, "with_math"), 2, "{:?}", r.promoted);
 }
 
+// ---- pure math calls (row 19) ----
+
+/// Loops that call the math wrappers of the run-time table next to their fields: the shape of a
+/// synth oscillator. A call of a pure wrapper (no memory, no fault) is no barrier.
+const PURE_MATH: &str = r#"
+class Osc { phase: float, inc: float, gain: float, out: float, n: int }
+fn mk_osc() -> Osc { return Osc { phase: 0.25, inc: 0.0625, gain: 0.5, out: 0.0, n: 1 } }
+fn sine(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out + o.gain * o.phase.sin()
+        o.phase = o.phase + o.inc
+        if o.phase >= 1.0 { o.phase = o.phase - 1.0 }
+    }
+    return o.out
+}
+fn cos_exp(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out * 0.5 + o.phase.cos() + (o.gain * -1.0).exp()
+        o.phase = o.phase + o.inc
+    }
+    return o.out
+}
+fn pow_tanh(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out + (o.phase + 1.0).pow(o.gain).tanh()
+        o.phase = o.phase + o.inc
+        o.n = o.n + 1
+    }
+    return o.out + float(o.n)
+}
+fn rounding(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        let x = o.phase * 7.0
+        o.out = o.out + x.floor() + (o.gain * 3.0).ceil() - x.round() + x.trunc()
+        o.phase = o.phase + o.inc
+    }
+    return o.out
+}
+fn min_max(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out.min(o.phase * 4.0).max(o.gain - 1.0) + 0.125
+        o.phase = o.phase + o.inc
+    }
+    return o.out
+}
+fn remainder(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.phase = (o.phase + o.inc * 9.0) % 1.0
+        o.out = o.out + o.phase
+    }
+    return o.out
+}
+fn everything(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        let s = o.phase.sin() * o.gain + o.phase.cos().abs().sqrt()
+        let t = (s * 3.0).tanh().atan2(o.gain + 2.0).exp2().ln().log2().log10().cbrt()
+        o.out = o.out * 0.25 + s.hypot(t).sinh().cosh().asin().acos().atan().tan() + (s % 0.75).max(-1.0)
+        o.phase = o.phase + o.inc
+        o.n = o.n + 1
+        if o.n > 40 { break }
+    }
+    return o.out + float(o.n)
+}
+fn kernel_in_loop(o: Osc, b: Buffer[float], trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out + o.phase.sin()
+        b.fill(o.out)
+        o.phase = o.phase + o.inc
+    }
+    return o.out
+}
+fn overflow_after_math(o: Osc, trips: int) -> int {
+    o.n = 1
+    for i in 0..trips {
+        o.out = o.out + o.phase.sin()
+        o.phase = o.phase + o.inc
+        o.n = o.n * 5 + 1
+    }
+    return o.n
+}
+fn two_objects(o: Osc, p: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out + p.phase.sin()
+        p.phase = p.phase + o.inc
+    }
+    return o.out + p.phase
+}
+"#;
+
+const PURE_ROOTS: [&str; 10] = [
+    "sine",
+    "cos_exp",
+    "pow_tanh",
+    "rounding",
+    "min_max",
+    "remainder",
+    "everything",
+    "kernel_in_loop",
+    "overflow_after_math",
+    "two_objects",
+];
+
+/// A call of a math wrapper in the loop is no barrier: the fields are promoted, with the calls
+/// left (inlining off) as with them inlined, and the results are the interpreter's, bit for
+/// bit, in every way. A call that writes memory (a buffer kernel) still stops the promotion.
+#[test]
+fn a_pure_math_call_in_the_loop_does_not_stop_the_promotion() {
+    let w = ways("pure math", PURE_MATH, &PURE_ROOTS, &["mk_osc"]);
+    for r in [w.on(), w.no_inlining(), w.all_inlined()] {
+        // phase (read, written), inc, gain, out (read, written): 4.
+        assert_eq!(fields_in(r, "sine"), 4, "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "cos_exp"), 4, "{:?}", r.promoted);
+        // And the counter.
+        assert_eq!(fields_in(r, "pow_tanh"), 5, "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "rounding"), 4, "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "min_max"), 4, "{:?}", r.promoted);
+        // `inc` is read, `gain` is not.
+        assert_eq!(fields_in(r, "remainder"), 3, "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "everything"), 5, "{:?}", r.promoted);
+        // The faulting loop has its fields promoted too (and the counter): the stores stay.
+        assert_eq!(fields_in(r, "overflow_after_math"), 4, "{:?}", r.promoted);
+        // `o` and `p` may be one object: `Osc.phase` is read and written through `p` only, `out`
+        // and `inc` through `o` only.
+        assert_eq!(fields_in(r, "two_objects"), 3, "{:?}", r.promoted);
+        // A call that writes memory (a buffer kernel) is still a barrier.
+        assert_eq!(fields_in(r, "kernel_in_loop"), 0, "{:?}", r.promoted);
+    }
+}
+
+/// The state after a fault in a loop with a math call is the interpreter's and the unpromoted
+/// code's: the stores stay, and the call neither reads nor writes the object.
+#[test]
+fn a_fault_after_a_pure_math_call_leaves_the_state_of_the_unpromoted_code() {
+    let names = ["overflow_after_math", "sine", "everything"];
+    let mut on = build(true, INLINE_MAX, PURE_MATH, &names);
+    let mut off = build(false, INLINE_MAX, PURE_MATH, &names);
+    assert!(!on.compiled.promoted.is_empty() && off.compiled.promoted.is_empty());
+    let mut faults = 0;
+    for f in names {
+        for trips in [0, 1, 2, 5, 9, 30, 40, 60] {
+            let (a, b) = (on.make("mk_osc"), on.make("mk_osc"));
+            let c = off.make("mk_osc");
+            let got = on.check_state(f, &Arg::Ref(a), &Arg::Ref(b.clone()), &[Arg::Int(trips)]);
+            let (want, io_off) = off.run_compiled(f, &[Arg::Ref(c.clone()), Arg::Int(trips)]);
+            let d = on.make("mk_osc");
+            let (again, io_on) = on.run_compiled(f, &[Arg::Ref(d), Arg::Int(trips)]);
+            assert_eq!(got, want, "{f}({trips})");
+            assert_eq!(again, want, "{f}({trips})");
+            assert_eq!(contents(&b), contents(&c), "{f}({trips}): the state after");
+            assert_eq!(
+                (io_on.fault.code, io_on.fault.line, io_on.fault.aux),
+                (io_off.fault.code, io_off.fault.line, io_off.fault.aux),
+                "{f}({trips}): the record"
+            );
+            faults += usize::from(io_on.fault.code != FAULT_NONE);
+        }
+    }
+    assert!(faults > 2, "{faults}");
+}
+
+/// Every function of the math range that the source can reach is a pure call, one loop each:
+/// the lowering tags the function pointer of `table_f1` and `table_f2` (and of nothing else), and
+/// a loop with one such call is promoted. The slot list of the module documentation of `promote`.
+#[test]
+fn every_math_function_the_source_reaches_is_a_pure_call() {
+    let unary = [
+        "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "exp2", "ln",
+        "log2", "log10", "cbrt", "trunc", "floor", "ceil", "round",
+    ];
+    let binary = ["atan2", "pow", "hypot", "min", "max"];
+    let mut src = String::from(
+        "class Osc { phase: float, gain: float, out: float, h: f32 }\n\
+         fn mk_osc() -> Osc { return Osc { phase: 0.375, gain: 0.5, out: 0.25, h: f32(0.5) } }\n",
+    );
+    let mut bodies: Vec<(String, String)> = Vec::new();
+    for f in unary {
+        bodies.push((format!("u_{f}"), format!("o.phase.{f}()")));
+    }
+    for f in binary {
+        bodies.push((format!("b_{f}"), format!("o.phase.{f}(o.gain)")));
+    }
+    bodies.push(("m_rem".into(), "(o.phase * 5.0) % o.gain".into()));
+    for (name, e) in &bodies {
+        src.push_str(&format!(
+            "fn {name}(o: Osc, trips: int) -> float {{\n    for i in 0..trips {{\n        \
+             o.out = o.out * 0.5 + {e}\n        o.phase = o.phase + o.gain\n    }}\n    return o.out\n}}\n"
+        ));
+    }
+    src.push_str(
+        "fn rem32(o: Osc, trips: int) -> f32 {\n    for i in 0..trips {\n        \
+         o.h = o.h * f32(1.5) % f32(0.75) + f32(0.25)\n        o.out = o.out + 1.0\n    }\n    return o.h\n}\n",
+    );
+    let mut roots: Vec<&str> = bodies.iter().map(|(n, _)| n.as_str()).collect();
+    roots.push("rem32");
+    let w = ways("every pure call", &src, &roots, &["mk_osc"]);
+    for r in [w.on(), w.no_inlining()] {
+        for f in &roots {
+            // phase and gain are read, out is read and written; `rem32`: h and out.
+            let want = if *f == "rem32" { 2 } else { 3 };
+            assert_eq!(fields_in(r, f), want, "{f}: {:?}", r.promoted);
+        }
+    }
+}
+
+const PURE_NEXT_TO_BARRIER: &str = r#"
+class Proc { level: Atomic[float], out: Ring[int], x: float, n: int }
+fn make_proc() -> Proc {
+    return Proc { level: Atomic[float](0.5), out: Ring[int](capacity: 4), x: 0.25, n: 0 }
+}
+@realtime
+fn math_only(p: Proc, trips: int) -> float {
+    for i in 0..trips {
+        p.x = p.x * 0.5 + p.x.sin()
+        p.n = p.n + 1
+    }
+    return p.x
+}
+@realtime
+fn math_atomic(p: Proc, trips: int) -> float {
+    for i in 0..trips {
+        p.x = p.x.sin() + p.level.load()
+        p.n = p.n + 1
+    }
+    return p.x
+}
+@realtime
+fn math_ring(p: Proc, trips: int) -> int {
+    for i in 0..trips {
+        p.x = p.x.cos() * 0.5
+        p.out.try_push_from(p.n)
+        p.n = p.n + 1
+    }
+    return p.n
+}
+@realtime
+fn math_shim(p: Proc, trips: int) -> float {
+    for i in 0..trips {
+        p.x = scale(p.x.sin(), 2) * 0.25
+        p.n = p.n + 1
+    }
+    return p.x
+}
+"#;
+
+/// A pure math call is no barrier, and it makes nothing else one: a loop that also has an atomic,
+/// a ring operation or a host shim is not promoted (with the math call in it as without).
+#[test]
+fn a_math_call_next_to_a_real_barrier_leaves_the_loop_unpromoted() {
+    let roots = ["math_only", "math_atomic", "math_ring", "math_shim"];
+    for way in [true, false] {
+        let mut spec = Spec::new(&roots, &["make_proc"]);
+        spec.activate = Some("make_proc");
+        spec.repeat = 2;
+        spec.cap = 40;
+        spec.options = opts(way, INLINE_MAX);
+        let r = run_program(PURE_NEXT_TO_BARRIER, &spec, super::tests::shims::setup());
+        r.assert_clean(&format!("math and barriers (promote {way})"));
+        assert!(r.calls >= 40, "{r:?}");
+        if way {
+            assert_eq!(fields_in(&r, "math_only"), 2, "{:?}", r.promoted);
+            for f in ["math_atomic", "math_ring", "math_shim"] {
+                assert_eq!(fields_in(&r, f), 0, "{f}: {:?}", r.promoted);
+            }
+        } else {
+            assert!(r.promoted.is_empty());
+        }
+    }
+}
+
 // ---- interface calls ----
 
 const DYN: &str = r#"
@@ -1202,6 +1471,8 @@ fn hook_mode_never_promotes_and_the_option_is_in_the_hash() {
 mod pass {
     /// A body emitter of the barrier tests.
     type Emit = fn(&mut FunctionBuilder, &Env);
+    /// A body emitter that gives a value.
+    type Emit2 = fn(&mut FunctionBuilder, &Env) -> Value;
 
     use cranelift_codegen::Context;
     use cranelift_codegen::ir::condcodes::IntCC;
@@ -1215,7 +1486,7 @@ mod pass {
     use cranelift_module::Module;
 
     use super::super::harness::jit_module;
-    use super::super::promote::{self, ELEM, LIST, SYNC, Stats};
+    use super::super::promote::{self, ELEM, LIST, PURE_CALL, SYNC, Stats};
     use colibri_check::types::TypeId;
 
     fn frontend() -> cranelift_codegen::isa::TargetFrontendConfig {
@@ -1478,6 +1749,128 @@ mod pass {
                 before,
                 "{what}: the loads are where they were"
             );
+        }
+    }
+
+    /// A loop that reads and writes field 0 of `o`, with a `call_indirect` of `callee` made by
+    /// `make` (which gets the tagged or untagged load of the pointer) in the middle of it.
+    fn indirect_call(make: impl FnOnce(&mut FunctionBuilder, &Env) -> Value) -> Context {
+        counted(|b, e| {
+            let fl = tagged(b, field(0));
+            let v = b.ins().load(F64, fl, e.o, 8);
+            let callee = make(b, e);
+            let sig = b.func.import_signature({
+                let mut s = Signature::new(CallConv::SystemV);
+                s.params.push(AbiParam::new(F64));
+                s.returns.push(AbiParam::new(F64));
+                s
+            });
+            let call = b.ins().call_indirect(sig, callee, &[v]);
+            let r = b.inst_results(call)[0];
+            let w = b.ins().fadd(v, r);
+            b.ins().store(fl, w, e.o, 8);
+            Some(w)
+        })
+    }
+
+    #[test]
+    fn a_call_through_a_pointer_the_lowering_tagged_pure_is_no_barrier() {
+        let mut ctx = indirect_call(|b, e| {
+            let ro = tagged(b, PURE_CALL).with_readonly(true);
+            b.ins().load(I64, ro, e.p, 0)
+        });
+        assert_eq!(count(&ctx, Opcode::CallIndirect), 1);
+        let s = promote(&mut ctx);
+        assert_eq!(
+            s,
+            Stats {
+                loops: 1,
+                fields: 1,
+                loads: 1
+            }
+        );
+        // The call stays where it was; the field is loaded once, before the loop (the loop
+        // loads the pointer only).
+        assert_eq!(count(&ctx, Opcode::CallIndirect), 1);
+        assert_eq!(loads_in_loops(&ctx), 1);
+    }
+
+    #[test]
+    fn a_call_indirect_that_is_not_through_a_pure_tagged_load_is_a_barrier() {
+        let cases: [(&str, Emit2); 6] = [
+            ("an untagged load", |b, e| {
+                let ro = MemFlagsData::trusted().with_readonly(true);
+                b.ins().load(I64, ro, e.p, 0)
+            }),
+            ("a load tagged as a field", |b, e| {
+                let f = tagged(b, field(4));
+                b.ins().load(I64, f, e.p, 0)
+            }),
+            ("a load tagged as a synchronised cell", |b, e| {
+                let f = tagged(b, SYNC);
+                b.ins().load(I64, f, e.p, 0)
+            }),
+            ("a pointer that is not a load", |_, e| e.p),
+            ("a tagged pointer that went through arithmetic", |b, e| {
+                let ro = tagged(b, PURE_CALL).with_readonly(true);
+                let p = b.ins().load(I64, ro, e.p, 0);
+                b.ins().iadd_imm_s(p, 0)
+            }),
+            ("a tagged load of a parameter pointer, not used", |b, e| {
+                let ro = tagged(b, PURE_CALL).with_readonly(true);
+                b.ins().load(I64, ro, e.p, 0);
+                e.p
+            }),
+        ];
+        for (what, callee) in cases {
+            let mut ctx = indirect_call(callee);
+            let before = loads_in_loops(&ctx);
+            assert_eq!(promote(&mut ctx), Stats::default(), "{what}");
+            assert_eq!(loads_in_loops(&ctx), before, "{what}: the loads stay");
+        }
+    }
+
+    #[test]
+    fn a_pure_call_does_not_hide_another_barrier_in_the_loop() {
+        let others: [(&str, Emit); 4] = [
+            ("a call", |b, e| {
+                b.ins().call(e.callee, &[e.io, e.o, e.p, e.i]);
+            }),
+            ("an atomic", |b, e| {
+                b.ins().atomic_load(I64, MemFlagsData::trusted(), e.p);
+            }),
+            ("an untagged indirect call", |b, e| {
+                let sig = b.func.import_signature({
+                    let mut s = Signature::new(CallConv::SystemV);
+                    s.params.push(AbiParam::new(I64));
+                    s
+                });
+                b.ins().call_indirect(sig, e.p, &[e.o]);
+            }),
+            ("a store through anything but the block", |b, e| {
+                b.ins().store(MemFlagsData::trusted(), e.i, e.p, 0);
+            }),
+        ];
+        for (what, other) in others {
+            let mut ctx = counted(|b, e| {
+                let fl = tagged(b, field(0));
+                let v = b.ins().load(F64, fl, e.o, 8);
+                let ro = tagged(b, PURE_CALL).with_readonly(true);
+                let f = b.ins().load(I64, ro, e.p, 0);
+                let sig = b.func.import_signature({
+                    let mut s = Signature::new(CallConv::SystemV);
+                    s.params.push(AbiParam::new(F64));
+                    s.returns.push(AbiParam::new(F64));
+                    s
+                });
+                let call = b.ins().call_indirect(sig, f, &[v]);
+                let r = b.inst_results(call)[0];
+                other(b, e);
+                let w = b.ins().fadd(v, r);
+                b.ins().store(fl, w, e.o, 8);
+                Some(w)
+            });
+            assert_eq!(promote(&mut ctx), Stats::default(), "{what}");
         }
     }
 

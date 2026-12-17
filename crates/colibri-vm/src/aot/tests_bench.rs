@@ -418,15 +418,65 @@ fn process(v: Voice, buf: Buffer[float]) {
 fn bq_chain(v: Voice, buf: Buffer[float]) {
     process(v, buf)
 }
+class Sine {
+    phase: float = 0.0
+    inc: float = 0.05
+    gain: float = 0.5
+}
+fn mk_sine() -> Sine { return Sine {} }
+fn osc_reload(dst: Buffer[float], src: Buffer[float], o: Sine) {
+    dst.copy_from(src)
+    o.phase = 0.0
+}
+fn osc_sin(o: Sine, buf: Buffer[float]) {
+    for i in 0..buf.len() {
+        buf[i] = buf[i] * 0.5 + o.gain * o.phase.sin()
+        o.phase += o.inc
+        if o.phase >= 6.283185307179586 { o.phase -= 6.283185307179586 }
+    }
+}
 "#;
-const CALL_NAMES: [&str; 6] = [
+const CALL_NAMES: [&str; 8] = [
     "reload",
     "bq_locals",
     "bq_fields",
     "bq_tick",
     "bq_chain",
     "bq_helper",
+    "osc_reload",
+    "osc_sin",
 ];
+
+/// Shape (f), the oscillator of a synth: a phase accumulator field, a `sin` per sample through
+/// the run-time table, a gain field (row 19: the call is no barrier of the promotion).
+#[derive(Clone, Copy)]
+struct SineOsc {
+    phase: f64,
+    inc: f64,
+    gain: f64,
+}
+
+impl SineOsc {
+    fn new() -> SineOsc {
+        SineOsc {
+            phase: 0.0,
+            inc: 0.05,
+            gain: 0.5,
+        }
+    }
+}
+
+/// Shape (f) in Rust, the `sin` of the run-time table's wrapper (`libm`).
+#[inline(never)]
+fn rust_osc(o: &mut SineOsc, buf: &mut [f64]) {
+    for x in buf {
+        *x = *x * 0.5 + o.gain * colibri_rt_abi::rt::rt_sin(o.phase);
+        o.phase += o.inc;
+        if o.phase >= 6.283185307179586 {
+            o.phase -= 6.283185307179586;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Bq {
@@ -708,6 +758,56 @@ fn the_call_shapes_agree_with_rust() {
     }
 }
 
+/// Shape (f), with the pass on and off: the bits of the Rust loop over the same wrapper.
+#[test]
+fn the_oscillator_with_a_sine_agrees_with_rust() {
+    for promote in [true, false] {
+        let setup = Setup {
+            options: Options {
+                promote,
+                ..Options::default()
+            },
+            ..Setup::default()
+        };
+        let mut h = Harness::build(&setup, CALLS_SRC, &CALL_NAMES).expect("the build");
+        // The loop carries `phase`, `inc` and `gain` in registers across the `sin` call.
+        let fields: u32 = h
+            .compiled
+            .promoted
+            .iter()
+            .filter(|(f, _)| h.program.fns[f.0 as usize].name == "osc_sin")
+            .map(|(_, s)| s.fields)
+            .sum();
+        assert_eq!(
+            fields,
+            if promote { 3 } else { 0 },
+            "{:?}",
+            h.compiled.promoted
+        );
+        for n in [0, 1, 5, 64, 1001, 4000] {
+            let d = Data::new(n);
+            let o = h.make("mk_sine");
+            let (work, input) = (d.b64(1), d.b64(0));
+            let reload = [
+                Arg::Buf(work.clone()),
+                Arg::Buf(input.clone()),
+                Arg::Ref(o.clone()),
+            ];
+            let (out, io) = h.run_compiled("osc_reload", &reload);
+            assert!(matches!(out, super::tests::Outcome::Unit), "{:?}", io.fault);
+            let (out, io) = h.run_compiled("osc_sin", &[Arg::Ref(o), Arg::Buf(work.clone())]);
+            assert!(matches!(out, super::tests::Outcome::Unit), "{:?}", io.fault);
+            let mut want = d.f64s[0].clone();
+            rust_osc(&mut SineOsc::new(), &mut want);
+            assert_eq!(
+                bits64(&work),
+                want.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "promote {promote}, n {n}"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "a benchmark: cargo test --release ... bench_inlining -- --ignored --nocapture"]
 fn bench_inlining() {
@@ -887,6 +987,49 @@ fn bench_promotion() {
             }),
         );
         rows.push((name, compiled[0], compiled[1], rust));
+    }
+    // Shape (f): the oscillator with a `sin` per sample (row 19).
+    {
+        let mut compiled = [0.0; 2];
+        for (i, h) in [&mut off, &mut on].into_iter().enumerate() {
+            let o = h.make("mk_sine");
+            let (work, input) = (d.b64(1), d.b64(0));
+            let h: &Harness = h;
+            let reload = [
+                Arg::Buf(work.clone()),
+                Arg::Buf(input.clone()),
+                Arg::Ref(o.clone()),
+            ];
+            let args = [Arg::Ref(o), Arg::Buf(work)];
+            let call = h.prepare("osc_sin", &args);
+            let mut io = h.new_io();
+            compiled[i] = timed(
+                Box::new(|| {
+                    h.run_compiled("osc_reload", &reload);
+                }),
+                Box::new(|| {
+                    h.run_prepared(&call, &mut io);
+                }),
+            );
+        }
+        let state = std::cell::RefCell::new((SineOsc::new(), d.f64s[0].clone()));
+        let rust = timed(
+            Box::new(|| {
+                let (o, work) = &mut *state.borrow_mut();
+                work.copy_from_slice(&d.f64s[0]);
+                *o = SineOsc::new();
+            }),
+            Box::new(|| {
+                let (o, work) = &mut *state.borrow_mut();
+                rust_osc(std::hint::black_box(o), work);
+            }),
+        );
+        rows.push((
+            "(f) oscillator, sin per sample",
+            compiled[0],
+            compiled[1],
+            rust,
+        ));
     }
     eprintln!("ns per sample over {N} samples (median of {runs} runs of {reps} calls)");
     eprintln!(

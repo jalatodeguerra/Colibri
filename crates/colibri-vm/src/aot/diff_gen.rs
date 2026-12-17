@@ -1075,7 +1075,8 @@ impl Gen {
     /// A loop that reads and writes the fields of one or two cells: the shape the promotion of
     /// loop-carried fields (row 17) turns into register arithmetic. The two cells may be the
     /// same object (the aliasing variant of the harness), and the body may leave the loop early.
-    /// It may also call the method of a `Shape` (a dispatch whose arms are inlined: the fields of
+    /// It may call the math functions of the run-time table (pure, no barrier of the pass) on the
+    /// fields. It may also call the method of a `Shape` (a dispatch whose arms are inlined: the fields of
     /// `Cell` and `Rack` reached through a receiver that may be of any of the three classes, one
     /// of them with no field at all) and write the fields of a `Rack` and of its `Cell`.
     fn field_loop(&mut self, d: u32) {
@@ -1107,7 +1108,7 @@ impl Gen {
             line!(self, "{c}.v = {c}.v * 0.5 + {s}.area({o}.v)");
         }
         for _ in 0..1 + self.rng.below(3) {
-            match self.rng.below(12) {
+            match self.rng.below(16) {
                 0 => line!(self, "{c}.v = {c}.v * 0.5 + {}", self.float_leaf()),
                 1 => line!(self, "{c}.n = {c}.n + {}", 1 + self.rng.below(3)),
                 2 => line!(self, "{c}.on = !{c}.on"),
@@ -1128,6 +1129,21 @@ impl Gen {
                     let r = rack.as_deref().unwrap_or_default();
                     line!(self, "{r}.c.n = {r}.c.n + {o}.n")
                 }
+                // The pure math calls of the run-time table (row 19): no barrier for the
+                // promotion, so the fields of the loop are carried across them.
+                12 => {
+                    let m = *self.rng.pick(&MATH1);
+                    line!(self, "{c}.v = {o}.v.{m}() * 0.5 + {c}.v")
+                }
+                13 => {
+                    let m = *self.rng.pick(&MATH2);
+                    line!(self, "{c}.v = {c}.v.{m}({o}.v) * 0.25")
+                }
+                14 => {
+                    let m = *self.rng.pick(&["floor", "ceil", "round", "trunc"]);
+                    line!(self, "{c}.v = {o}.v.{m}() + {c}.v * 0.5")
+                }
+                15 => line!(self, "{c}.v = {c}.v.min({o}.v).max(-8.0) % 3.5 + {o}.v"),
                 _ => line!(self, "{c}.v = {c}.v + {}", self.float(1)),
             }
         }
