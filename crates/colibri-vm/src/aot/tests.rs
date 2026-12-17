@@ -1824,7 +1824,10 @@ fn a_table_without_the_shim_or_with_another_signature_is_refused() {
 
 /// `n` values that are all live at the end (each from a call, which the optimiser does not move to
 /// its use): the function's frame is at least `8 * n` bytes of
-/// spills, more than the page the probes step by when `n` is over 512.
+/// spills, more than the page the probes step by when `n` is over 512. With inlining on, the first
+/// `INLINE_GROWTH` x `INLINE_MAX` instructions' worth of calls are inlined and those values are
+/// computed at their use instead; the rest are still calls (the tests that need the frame check
+/// its size).
 pub(super) fn wide_function(name: &str, n: usize) -> String {
     let mut s = format!(
         "@realtime\nfn {name}_one(x: float) -> float {{\n    return x * 1.5\n}}\n@realtime\nfn {name}(x: float) -> float {{\n"

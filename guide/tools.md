@@ -681,9 +681,12 @@ class, and the arms of a call through an interface): a callee of at most 160 Cra
 (after its own calls were inlined into it), up to eight times that much into one caller, never a
 recursive one (recursion is refused). Faults, the loop budget and the results are what they are
 without it: a fault in an inlined callee records the callee's function and line, and the caller
-stops where it did. The static stack bound is computed from the code that is left, so it can only
-get smaller. The build prints how many calls it inlined, and `--no-inline` turns it off (the
-object, and its program hash, then differ).
+stops where it did. The static stack bound is computed from the code that is left: a callee that
+was inlined is part of its caller's frame. That usually makes the bound smaller, but not always
+(a caller's frame grows by what the inlined code spills, and it stays that size during the calls
+it still makes), so a program close to `--stack-limit` can need `--no-inline`. The build prints
+how many calls it inlined, and `--no-inline` turns it off (the object, and its program hash, then
+differ).
 
 A realtime host function (from an `--interface` file) is called through a **host shim**, a slot of
 the run-time table the host fills. The build prints each one (`host shim 0 (slot 256): host.gain
