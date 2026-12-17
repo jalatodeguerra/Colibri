@@ -308,6 +308,9 @@ per_type! {
     u16_operations_are_the_interpreters: "u16", IntTy::U16;
     u32_operations_are_the_interpreters: "u32", IntTy::U32;
     u64_operations_are_the_interpreters: "u64", IntTy::U64;
+    // `int` too: its bit operations (`&`, `|`, `^`, `~` and the shifts) are the generic
+    // instruction, compiled with the rest of this row.
+    int_operations_are_the_interpreters: "int", IntTy::I64;
 }
 
 // ---- f32 ----
