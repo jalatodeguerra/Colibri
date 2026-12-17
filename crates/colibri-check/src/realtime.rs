@@ -59,7 +59,7 @@ impl Since {
 
 /// The milestone the pass admits by default: the one the compiler core (core plan row 7) builds
 /// first. A form that the compiler lowers before the rest of its milestone is moved to the
-/// earlier one in [`Form::since`] (`Ring`, `BufferSlot`, `Dyn`, `Defer`), so that the checker accepts
+/// earlier one in [`Form::since`] (`Ring`, `BufferSlot`, `Dyn`, `Defer`, `NarrowNum`), so that the checker accepts
 /// exactly what compiles (design 7.3); this constant moves when every form of M2 compiles.
 pub const COMPILED_SINCE: Since = Since::M1;
 
@@ -165,8 +165,9 @@ impl Form {
             | Form::CallHost
             | Form::NumOps
             | Form::Panic
-            | Form::Assert => Since::M1,
-            Form::NarrowNum | Form::OptionObject => Since::M2,
+            | Form::Assert
+            | Form::NarrowNum => Since::M1,
+            Form::OptionObject => Since::M2,
             Form::Strings => Since::M3,
         }
     }
@@ -1657,7 +1658,7 @@ impl<'a> Walker<'a> {
                 // A literal is a constant of the operation it is an operand of. For `f32` and the
                 // narrow integers that is the fused store of a buffer element or a bulk operation
                 // (design 3.4), which are M1 (`Buffers`); a narrow local, parameter, field or
-                // arithmetic is `NarrowNum` (M2) where it is declared or computed, so a literal
+                // arithmetic is `NarrowNum` where it is declared or computed, so a literal
                 // needs nothing more than the context it is used in.
                 Lit::Int(_) | Lit::U64(_) | Lit::F32(_) => self.allow(Form::Scalars, span),
                 Lit::Char(_) => self.refuse(
@@ -1895,7 +1896,8 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// The form of arithmetic on `n`: `int` and `float` are M1, `f32` and the narrow integers M2.
+    /// The form of arithmetic on `n`: `int` and `float` are `Scalars`, `f32` and the other integer
+    /// types `NarrowNum` (both M1 now).
     fn num_form(&mut self, n: Num, span: Span) {
         match n {
             Num::Int(IntTy::I64) | Num::Float => self.allow(Form::Scalars, span),

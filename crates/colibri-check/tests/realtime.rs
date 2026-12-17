@@ -1058,20 +1058,23 @@ fn a_form_is_admitted_from_its_milestone_on() {
 }
 
 #[test]
-fn a_literal_of_a_narrow_type_needs_only_its_context() {
-    // A literal stored into an `i32` or `f32` buffer is the constant of the store (M1), like the
-    // conversion `i32(x)`; a narrow local or arithmetic is what needs M2.
+fn f32_and_the_narrow_types_are_values_of_realtime_code_from_m1() {
+    // A literal stored into an `i32` or `f32` buffer is the constant of the store, like the
+    // conversion `i32(x)`; a narrow local, parameter, field or arithmetic is lowered from M1 too.
     for src in [
         "@realtime\nfn f(b: SliceMut[i32]) { b[0] = 3 }\nfn main() {}\n",
         "@realtime\nfn f(b: SliceMut[f32]) { b[0] = 0.5 }\nfn main() {}\n",
         "@realtime\nfn f(b: SliceMut[u8], x: int) { b[0] = u8(x) }\nfn main() {}\n",
+        "@realtime\nfn f(b: SliceMut[i32]) {\n    let x: i32 = 3\n    b[0] = x\n}\nfn main() {}\n",
+        "@realtime\nfn f(a: f32, b: u64, c: u8) -> f32 => a * f32(b >> 3) + f32(c.wrapping_add(c))\nfn main() {}\n",
     ] {
         accepted(src);
     }
-    let f = check(
-        "@realtime\nfn f(b: SliceMut[i32]) {\n    let x: i32 = 3\n    b[0] = x\n}\nfn main() {}\n",
-    );
-    assert_eq!(f.kinds, vec![Kind::NotYet], "{:?}", f.errors);
+    // The form is M1: asked for the earliest milestone the checker accepts it too.
+    let src = "@realtime\nfn f(x: f32) -> f32 => x + x\nfn main() {}\n";
+    let f = check_with(src, &HostEnv::new(), Some(Since::M1));
+    assert!(f.errors.is_empty(), "{:?}", f.errors);
+    assert!(f.forms.contains(&Form::NarrowNum));
 }
 
 #[test]
