@@ -795,12 +795,12 @@ fn with_flush_to_zero<R>(f: impl FnOnce() -> R) -> R {
         let old: u64;
         // SAFETY: FPCR is the thread's own register; bit 24 is FZ, which traps nothing.
         unsafe {
-            std::arch::asm!("mrs {o}, fpcr", o = out(reg) old, options(nomem, nostack));
-            std::arch::asm!("msr fpcr, {n}", n = in(reg) old | 1 << 24, options(nomem, nostack));
+            std::arch::asm!("mrs {o}, fpcr", o = out(reg) old, options(nostack));
+            std::arch::asm!("msr fpcr, {n}", n = in(reg) old | 1 << 24, options(nostack));
         }
         let r = f();
         // SAFETY: as above, the saved value.
-        unsafe { std::arch::asm!("msr fpcr, {o}", o = in(reg) old, options(nomem, nostack)) };
+        unsafe { std::arch::asm!("msr fpcr, {o}", o = in(reg) old, options(nostack)) };
         r
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -808,16 +808,18 @@ fn with_flush_to_zero<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Whether the environment of [`with_flush_to_zero`] is really in effect (a subnormal added to
-/// zero is zero), so that the test below cannot pass on a target where it is not.
+/// zero is zero), so that the test below cannot pass on a target where it is not. The addition
+/// is a call the optimizer cannot see into, so that it is not moved out of the environment (an
+/// optimizer assumes the default one and may move float operations across the `asm`).
 #[test]
 fn the_flush_to_zero_environment_of_the_tests_flushes() {
-    let tiny = std::hint::black_box(f64::from_bits(1));
-    let zero = std::hint::black_box(0.0f64);
-    assert_eq!(
-        with_flush_to_zero(|| std::hint::black_box(tiny + zero)).to_bits(),
-        0
-    );
-    assert_eq!((tiny + zero).to_bits(), 1);
+    fn add(a: f64, b: f64) -> f64 {
+        a + b
+    }
+    let add = std::hint::black_box(add as fn(f64, f64) -> f64);
+    let tiny = f64::from_bits(1);
+    assert_eq!(with_flush_to_zero(|| add(tiny, 0.0)).to_bits(), 0);
+    assert_eq!(add(tiny, 0.0).to_bits(), 1);
 }
 
 /// `x` with a subnormal flushed to the zero of its sign, as `DAZ` and `FZ` read an operand.
@@ -844,6 +846,11 @@ fn k_tiny_max(a: Buffer[float], o: Buffer[float]) { let mut i = 0
 /// and in `f32` (whose widening reads a subnormal as zero there). `min` and `max` compare as
 /// every float operation does there, a subnormal as a zero, and give one of the operands (or
 /// that zero): never bits of both.
+///
+/// The in-line forms only. `RoundMode::Table` calls Rust code, which its optimizer compiles for
+/// the default environment: in a release build `libm::floor` tests a negative number for zero
+/// with a float compare (`cmpeqsd`, `fcmp`), so there `floor(-tiny)` is `-tiny`, in a debug
+/// build `-1.0`. What the wrappers give in this environment is not defined.
 #[test]
 fn rounding_and_min_max_under_flush_to_zero_keep_the_rule() {
     let mut bits = structured_bits();
@@ -892,7 +899,7 @@ fn rounding_and_min_max_under_flush_to_zero_keep_the_rule() {
         .iter()
         .flat_map(|&a| pairs.iter().map(move |&b| (a, b)))
         .unzip();
-    for mode in MODES {
+    for mode in [RoundMode::Auto, RoundMode::Bits] {
         let h = mass_harness(mode);
         for name in &MASS_ROOTS[..4] {
             let want = libm_of(name);

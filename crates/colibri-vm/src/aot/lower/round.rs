@@ -74,9 +74,12 @@
 //! algorithm does not see it. `frintm` and `frintp` (and the widening of an `f32`) do: `floor` of
 //! a negative subnormal and `ceil` of a positive one get `libm`'s `-1.0` and `1.0` from a compare
 //! of the bits ([`Em::subnormal_round`]); `trunc` and `round` of a subnormal are its zero anyway.
-//! So the rounding functions are `libm`'s in that environment too, as the table's wrappers were.
+//! So the rounding functions are there what the interpreter gives (`libm`'s, in the default
+//! environment). The table's wrappers were not, in a release build: the optimizer, which assumes
+//! the default environment, turns `libm`'s test of a negative number for zero into a float
+//! compare (`cmpeqsd`, `fcmp`), and `floor(-tiny)` was `-tiny` there.
 //! `min` and `max` compare there as every float operation does, a subnormal as a zero, as the
-//! wrappers did: the result is the operand the rule picks for those zeros (aarch64's `fcsel`
+//! wrappers do: the result is the operand the rule picks for those zeros (aarch64's `fcsel`
 //! keeps the bits, so equal operands are chosen by the sign there, not combined), or (`minsd`
 //! and `maxsd` under `DAZ`) that zero itself; never bits of both operands.
 
@@ -347,7 +350,7 @@ impl Em<'_, '_> {
     /// subnormal: `floor` of a negative one is `-1.0` and `ceil` of a positive one `1.0`.
     /// Float instructions read a subnormal as a zero of its sign under `FZ` (aarch64) and `DAZ`
     /// (x86-64), which the plugin layer sets around `process` (design 3.6), and so does the
-    /// widening of an `f32`; `libm` works on the bits. `trunc` and `round` of a subnormal are
+    /// widening of an `f32`; `libm`'s algorithm is on the bits. `trunc` and `round` of a subnormal are
     /// that zero anyway. A compare of the bits, which is off the path of the result's data.
     pub(in crate::aot) fn subnormal_round(
         &mut self,
