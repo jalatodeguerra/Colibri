@@ -15,6 +15,10 @@
 //!   power of two and its neighbours, integers and half-integers of every size with their
 //!   neighbours. `COLIBRI_ROUND_SAMPLES` scales the random part (default 300,000 patterns per
 //!   function; the evidence of the row was a run with 60,000,000).
+//! * The same in the floating point environment the plugin layer sets around `process`
+//!   (`FTZ`/`DAZ` on x86-64, `FZ` on aarch64: design 3.6), where float instructions read a
+//!   subnormal as a zero: the rounding functions stay `libm`'s, `min` and `max` give an operand
+//!   (or the zero it was read as).
 //! * No call is left: the stack bound of a root that only rounds has no run-time function below
 //!   its frame, and every program of the harness is gated as an object for the three targets.
 
