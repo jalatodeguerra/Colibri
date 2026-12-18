@@ -589,6 +589,15 @@ mod tests {
     #[test]
     fn a_signal_sent_to_the_supervisor_is_passed_on_to_the_runner() {
         use std::os::unix::process::ExitStatusExt;
+        // The test process may have been started with `SIGINT` ignored (a non-interactive shell
+        // does that to a command it runs with `&`), and `ignore_interrupts` leaves a signal that
+        // was ignored at start alone, as it must. Start from the default, as under a test runner
+        // in the foreground, so that the test does not depend on how it was launched.
+        // SAFETY: only sets the disposition of two signals of this process.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
         ignore_interrupts();
         for signal in [libc::SIGTERM, libc::SIGINT] {
             assert_eq!(take_interrupt(), None);
