@@ -158,9 +158,12 @@ fn buf_of(bits: &[u64]) -> Rc<BufObj> {
 }
 
 fn bits_of(b: &BufObj) -> Vec<u64> {
-    b.to_bytes()
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+    let bytes = b.to_bytes();
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
         .collect()
 }
 
@@ -575,8 +578,8 @@ fn f32_rounding_in_line_is_libm_floorf_ceilf_roundf() {
                 let got = b.to_bytes();
                 let bad: Vec<_> = bits
                     .iter()
-                    .zip(got.chunks_exact(4))
-                    .map(|(x, g)| (*x, u32::from_le_bytes(g.try_into().unwrap())))
+                    .zip(got.as_chunks::<4>().0)
+                    .map(|(x, g)| (*x, u32::from_le_bytes(*g)))
                     .filter(|(x, g)| want(f32::from_bits(*x)).to_bits() != *g)
                     .map(|(x, g)| (x, g, want(f32::from_bits(x)).to_bits()))
                     .collect();
