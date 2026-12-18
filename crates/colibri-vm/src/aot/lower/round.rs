@@ -63,6 +63,15 @@
 //!   answer for zeros of both signs (the sign bit decides) and the number itself otherwise; a NaN
 //!   `x` gives `a` (which is `y`), a NaN `y` gives `b` (which is `x`). The selects of the end are
 //!   on integers (conditional moves, no branch on data).
+//!
+//! # Subnormals under `FZ` and `DAZ`
+//!
+//! The plugin layer sets `FTZ`/`DAZ` (x86-64) or `FZ` (aarch64) around `process` (design 3.6),
+//! where a float instruction reads a subnormal operand as the zero of its sign. The integer
+//! algorithm does not see it. `frintm` and `frintp` (and the widening of an `f32`) do: `floor` of
+//! a negative subnormal and `ceil` of a positive one get `libm`'s `-1.0` and `1.0` from a compare
+//! of the bits ([`Em::subnormal_round`]); `trunc` and `round` of a subnormal are its zero anyway.
+//! So the rounding functions are `libm`'s in that environment too, as the table's wrappers were.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I32, I64};
@@ -310,9 +319,55 @@ impl Em<'_, '_> {
             RoundKind::Ceil => self.b.ins().ceil(x),
             _ => self.b.ins().trunc(x),
         };
+        // Under `FZ`, which the plugin layer sets around `process` (design 3.6), the instruction
+        // reads a subnormal as a zero: `floor(-tiny)` would be `-0.0`, not `libm`'s `-1.0`.
+        let ix = self.b.ins().bitcast(I64, MemFlagsData::new(), x);
+        let r = self.subnormal_round(k, ix, false, r);
         // `libm` gives a NaN back as it is; the instruction makes a signaling one quiet.
         let nan = self.b.ins().fcmp(FloatCC::Unordered, x, x);
         self.b.ins().select(nan, x, r)
+    }
+
+    /// `r`, the result of `floor` or `ceil` of the float whose bits are `ix` (`single`: an `f32`
+    /// in an `I32`, and `r` an `f32`) computed by float instructions, with `libm`'s result for a
+    /// subnormal: `floor` of a negative one is `-1.0` and `ceil` of a positive one `1.0`.
+    /// Float instructions read a subnormal as a zero of its sign under `FZ` (aarch64) and `DAZ`
+    /// (x86-64), which the plugin layer sets around `process` (design 3.6), and so does the
+    /// widening of an `f32`; `libm` works on the bits. `trunc` and `round` of a subnormal are
+    /// that zero anyway. A compare of the bits, which is off the path of the result's data.
+    pub(in crate::aot) fn subnormal_round(
+        &mut self,
+        k: RoundKind,
+        ix: Value,
+        single: bool,
+        r: Value,
+    ) -> Value {
+        let floor = match k {
+            RoundKind::Floor => true,
+            RoundKind::Ceil => false,
+            RoundKind::Trunc | RoundKind::Round => return r,
+        };
+        let one = if floor { -1.0 } else { 1.0 };
+        // The subnormals of the sign that rounds away from zero are `lowest..lowest + sig` (`sig`
+        // the fraction mask): `ix - lowest < sig`, unsigned.
+        let (minus_lowest, sig, one) = if single {
+            let lowest: u32 = if floor { 0x8000_0001 } else { 1 };
+            (
+                i64::from(lowest.wrapping_neg() as i32),
+                0x007f_ffff,
+                self.b.ins().f32const(one as f32),
+            )
+        } else {
+            let lowest: u64 = if floor { 1 << 63 | 1 } else { 1 };
+            (
+                lowest.wrapping_neg() as i64,
+                SIG_MASK as i64,
+                self.b.ins().f64const(one),
+            )
+        };
+        let off = self.b.ins().iadd_imm_s(ix, minus_lowest);
+        let tiny = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, off, sig);
+        self.b.ins().select(tiny, one, r)
     }
 
     /// Whether `v` is the result of a float constant that is neither zero nor a NaN.

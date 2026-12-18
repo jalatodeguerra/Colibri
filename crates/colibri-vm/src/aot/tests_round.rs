@@ -765,3 +765,121 @@ fn r_calls_floor(x: float) -> float { return r_floor(x) + 1.0 }
         }
     }
 }
+
+/// Runs `f` in the floating point environment the plugin layer sets around `process` (design
+/// 3.6): `FTZ` and `DAZ` on x86-64 (MXCSR), `FZ` on aarch64 (FPCR); the previous one is put
+/// back before the result is returned (the caller asserts outside it).
+#[allow(unsafe_code)]
+fn with_flush_to_zero<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut old = 0u32;
+        // SAFETY: `stmxcsr` and `ldmxcsr` read and write the 4 bytes given; the bits set are
+        // FTZ (15) and DAZ (6), which change no exception mask.
+        unsafe {
+            std::arch::asm!("stmxcsr [{p}]", p = in(reg) &raw mut old, options(nostack));
+            let new = old | 0x8040;
+            std::arch::asm!("ldmxcsr [{p}]", p = in(reg) &raw const new, options(nostack));
+        }
+        let r = f();
+        // SAFETY: as above, the saved value.
+        unsafe { std::arch::asm!("ldmxcsr [{p}]", p = in(reg) &raw const old, options(nostack)) };
+        r
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let old: u64;
+        // SAFETY: FPCR is the thread's own register; bit 24 is FZ, which traps nothing.
+        unsafe {
+            std::arch::asm!("mrs {o}, fpcr", o = out(reg) old, options(nomem, nostack));
+            std::arch::asm!("msr fpcr, {n}", n = in(reg) old | 1 << 24, options(nomem, nostack));
+        }
+        let r = f();
+        // SAFETY: as above, the saved value.
+        unsafe { std::arch::asm!("msr fpcr, {o}", o = in(reg) old, options(nomem, nostack)) };
+        r
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    f()
+}
+
+/// Whether the environment of [`with_flush_to_zero`] is really in effect (a subnormal added to
+/// zero is zero), so that the test below cannot pass on a target where it is not.
+#[test]
+fn the_flush_to_zero_environment_of_the_tests_flushes() {
+    let tiny = std::hint::black_box(f64::from_bits(1));
+    let zero = std::hint::black_box(0.0f64);
+    assert_eq!(
+        with_flush_to_zero(|| std::hint::black_box(tiny + zero)).to_bits(),
+        0
+    );
+    assert_eq!((tiny + zero).to_bits(), 1);
+}
+
+/// Under the environment of `process` (FTZ/DAZ, FZ: design 3.6) the rounding functions are
+/// still the `libm` crate's, a subnormal included (`floor(-tiny)` is `-1.0`, `ceil(tiny)` is
+/// `1.0`, as in the interpreter and the table's wrappers, which work on the bits), in `float`
+/// and in `f32` (whose widening reads a subnormal as zero there).
+#[test]
+fn rounding_under_flush_to_zero_is_libm() {
+    let mut bits = structured_bits();
+    for m in [1u64, 2, 3, 5, 0x0008_0000_0000_0000, 0x000f_ffff_ffff_ffff] {
+        bits.extend([m, m | 1 << 63]);
+    }
+    let singles: Vec<u32> = {
+        let mut v = Vec::new();
+        for m in [
+            1u32,
+            2,
+            3,
+            0x40_0000,
+            0x7f_ffff,
+            0x80_0000,
+            0x3f00_0000,
+            0x3fc0_0000,
+        ] {
+            v.extend([m, m | 0x8000_0000]);
+        }
+        v.extend([0, 0x8000_0000, 0x7f80_0001, 0xffc0_0001]);
+        v
+    };
+    for mode in MODES {
+        let h = mass_harness(mode);
+        for name in &MASS_ROOTS[..4] {
+            let want = libm_of(name);
+            let b = buf_of(&bits);
+            let call = h.prepare(name, &[Arg::Buf(b.clone())]);
+            let mut io = h.new_io();
+            let out = with_flush_to_zero(|| h.run_prepared(&call, &mut io));
+            assert!(matches!(out, Outcome::Unit), "{name}: {out:?}");
+            let bad: Vec<_> = bits
+                .iter()
+                .zip(bits_of(&b))
+                .filter(|&(&x, g)| want(f64::from_bits(x)).to_bits() != g)
+                .map(|(x, g)| format!("{x:#018x} -> {g:#018x}"))
+                .collect();
+            assert!(bad.is_empty(), "{mode:?} {name} under FZ: {bad:?}");
+        }
+        let hs = harness(mode, F32_SRC, &["n_floor", "n_ceil", "n_round"]);
+        for (name, want) in [
+            ("n_floor", libm::floorf as fn(f32) -> f32),
+            ("n_ceil", libm::ceilf),
+            ("n_round", libm::roundf),
+        ] {
+            let bytes: Vec<u8> = singles.iter().flat_map(|b| b.to_le_bytes()).collect();
+            let b = BufObj::from_bytes(ElemKind::F32, &bytes).expect("a buffer");
+            let call = hs.prepare(name, &[Arg::Buf(b.clone())]);
+            let mut io = hs.new_io();
+            let out = with_flush_to_zero(|| hs.run_prepared(&call, &mut io));
+            assert!(matches!(out, Outcome::Unit), "{name}: {out:?}");
+            let bad: Vec<_> = singles
+                .iter()
+                .zip(b.to_bytes().as_chunks::<4>().0)
+                .map(|(x, g)| (*x, u32::from_le_bytes(*g)))
+                .filter(|&(x, g)| want(f32::from_bits(x)).to_bits() != g)
+                .map(|(x, g)| format!("{x:#010x} -> {g:#010x}"))
+                .collect();
+            assert!(bad.is_empty(), "{mode:?} {name} under FZ: {bad:?}");
+        }
+    }
+}

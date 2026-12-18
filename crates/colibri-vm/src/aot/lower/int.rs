@@ -389,12 +389,15 @@ impl Em<'_, '_> {
                 let wide = self.b.ins().fpromote(F64, a);
                 let r = self.float_round(kind, wide);
                 let r = self.b.ins().fdemote(F32, r);
+                // The widening reads a subnormal as a zero under `DAZ` and `FZ` (design 3.6):
+                // `floorf(-tiny)` is `-1.0` all the same, from the bits.
+                let bits = self.b.ins().bitcast(I32, MemFlagsData::new(), a);
+                let r = self.subnormal_round(kind, bits, true, r);
                 // A `nan` does not go through the widening (which would make a signaling one
                 // quiet): `libm::floorf` and `ceilf` give it back as it is, `roundf` makes it
                 // quiet (it adds a half to it).
                 let nan = self.b.ins().fcmp(FloatCC::Unordered, a, a);
                 let kept = if m == NumMethod::Round {
-                    let bits = self.b.ins().bitcast(I32, MemFlagsData::new(), a);
                     let quiet = self.b.ins().bor_imm_s(bits, 0x0040_0000);
                     self.b.ins().bitcast(F32, MemFlagsData::new(), quiet)
                 } else {
