@@ -200,8 +200,8 @@
 //! the width and the sign are in each operation (`lower::int`), which checks the range of its
 //! result as the interpreter does. An `f32` is a single-precision machine value, at
 //! `value.narrow` in a field or an element. A root's parameter of a narrow type is an `i64` from
-//! the host and is checked at the entry (`CONVERT`). Host shims take and return only `int`,
-//! `float` and `bool`.
+//! the host and is checked at the entry (`CONVERT`), and so is a `bool` parameter that is not 0 or
+//! 1. Host shims take and return only `int`, `float` and `bool`.
 //!
 //! Not yet (M2 and later): string values (the messages of a `panic` and an `assert` are the only
 //! strings), and `==`/`is`/`hash` of handles.
@@ -1086,16 +1086,18 @@ pub fn compile_with<M: Module>(
                 &sites,
             );
             let mut pi = 1;
-            // The parameters of a type narrower than 64 bits, which the host passes as an `i64`.
+            // The parameters whose type has fewer values than its machine word: the integer types
+            // narrower than 64 bits (an `i64` the host passes), and `bool` (`None`, a byte).
             let mut narrow = Vec::new();
             for (i, p) in an.params.iter().enumerate() {
                 let n = lower::cl_types(p).len();
                 em.bind_param(i as u16, p, &params[pi..pi + n]);
-                if let Some(colibri_check::types::Ty::Int(t)) =
-                    prog.fns[f.0 as usize].sig.params.get(i)
-                    && t.bits() < 64
-                {
-                    narrow.push((*t, params[pi]));
+                match prog.fns[f.0 as usize].sig.params.get(i) {
+                    Some(colibri_check::types::Ty::Int(t)) if t.bits() < 64 => {
+                        narrow.push((Some(*t), params[pi]));
+                    }
+                    Some(colibri_check::types::Ty::Bool) => narrow.push((None, params[pi])),
+                    _ => {}
                 }
                 pi += n;
             }
@@ -1108,7 +1110,10 @@ pub fn compile_with<M: Module>(
             em.tsan_entry();
             if roots.contains(&f) {
                 for (t, v) in narrow {
-                    em.check_root_param(t, v);
+                    match t {
+                        Some(t) => em.check_root_param(t, v),
+                        None => em.check_root_bool(v),
+                    }
                 }
             }
             #[cfg(test)]

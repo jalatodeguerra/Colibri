@@ -659,3 +659,61 @@ fn inner(a: u8) -> int {
         h.check("outer", &[Arg::Int(x)]);
     }
 }
+
+/// A root's `bool` parameter is a byte from the host, and compiled code takes it to be 0 or 1:
+/// `!b` flips the low bit (`!2` would be 3, true), and `b == c` compares bytes (a byte stored
+/// into a field is a `bool` that the host reads). Any other byte is the `CONVERT`
+/// fault at the entry, on the function's first line, before any of that. A callee is not checked
+/// (its caller passes a valid `bool`).
+#[test]
+fn a_bool_root_parameter_other_than_0_and_1_is_a_fault_at_the_entry() {
+    let src = "\
+fn flip(a: bool, n: int) -> int {
+    if !a { return n }
+    return n + 1
+}
+fn same(a: bool, b: bool) -> bool {
+    return a == b
+}
+fn outer(x: int) -> bool {
+    return inner(x > 0)
+}
+fn inner(a: bool) -> bool {
+    return !a
+}
+";
+    let mut h = Harness::new(src, &["flip", "same", "outer"]);
+    let fault = |h: &Harness, name: &str, args: &[Arg]| match h.run_compiled(name, args).0 {
+        Outcome::Fault(o) => (o.code, o.function, o.line),
+        other => panic!("{name}({args:?}): {other:?}"),
+    };
+    // Valid bools: the interpreter's result.
+    for a in [false, true] {
+        h.check("flip", &[Arg::Bool(a), Arg::Int(5)]);
+        for b in [false, true] {
+            h.check("same", &[Arg::Bool(a), Arg::Bool(b)]);
+        }
+    }
+    for x in [-1, 0, 1] {
+        h.check("outer", &[Arg::Int(x)]);
+    }
+    // A byte that is no bool: a fault, wherever the parameter is and whatever it is used for.
+    for bad in [2, 3, 0x80, 0xff] {
+        let raw = Arg::Int(bad);
+        assert_eq!(
+            fault(&h, "flip", &[raw.clone(), Arg::Int(5)]),
+            (FAULT_CONVERT, "flip".to_string(), 1),
+            "flip({bad})"
+        );
+        assert_eq!(
+            fault(&h, "same", &[Arg::Bool(true), raw.clone()]),
+            (FAULT_CONVERT, "same".to_string(), 5),
+            "same(true, {bad})"
+        );
+        assert_eq!(
+            fault(&h, "same", &[raw, Arg::Bool(true)]),
+            (FAULT_CONVERT, "same".to_string(), 5),
+            "same({bad}, true)"
+        );
+    }
+}

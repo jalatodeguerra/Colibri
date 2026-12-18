@@ -1124,7 +1124,8 @@ declared types of every entry's parameters: `check_handle_param(&plan, fn_id, in
 an `Atomic` or `ParamValues` argument against them with no program loaded (`plan_of(record)` decodes
 the plan once). An entry's parameter of an integer type narrower than `int` (`i8` to `u32`) is
 passed as an `i64`: a value outside the type is the `CONVERT` fault, reported on the line of the
-function's declaration, before the body runs. The reader validates every offset and length
+function's declaration, before the body runs. So is a `bool` parameter whose byte is not 0 or 1 (a
+Rust or C `bool` cannot be, so only a host that builds one by hand can). The reader validates every offset and length
 of the record and never reads past it.
 
 A field is refused **by its declared type**, whatever it holds today: a class with a field of
