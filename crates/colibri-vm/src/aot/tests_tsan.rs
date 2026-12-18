@@ -716,6 +716,43 @@ fn hook_mode_code_is_larger_and_the_off_mode_has_none_of_it() {
 }
 
 #[test]
+fn hook_mode_records_what_ran_not_what_was_asked_for_promotion() {
+    use colibri_rt_abi::hash::BuildOptions;
+    let opts = |tsan: bool, promote: bool| Options {
+        tsan,
+        promote,
+        ..Options::default()
+    };
+    let hash = |o: &Options| {
+        o.program_hash(b"pack", "9.9.9", &[0; 4])
+            .expect("the layout")
+    };
+    // Hook mode never promotes (`em.promote = promote && !tsan`), so the record says off, the
+    // two builds are the same code, and so they have one hash.
+    assert!(!opts(true, true).build_options().promote);
+    assert_eq!(
+        opts(true, true).build_options(),
+        opts(true, false).build_options()
+    );
+    assert_eq!(hash(&opts(true, true)), hash(&opts(true, false)));
+    assert_eq!(opts(true, true).build_options().encode()[1] & 0x10, 0);
+    // A production build still records what it asked for, and the flag still changes its hash.
+    assert!(opts(false, true).build_options().promote);
+    assert!(!opts(false, false).build_options().promote);
+    assert_ne!(hash(&opts(false, true)), hash(&opts(false, false)));
+    // The pass really did not run in the hook-mode build the record describes.
+    let h = hooked_with(SRC, &["big_xs_get", "top"], opts(true, true));
+    assert!(h.compiled.promoted.is_empty());
+    // A record made before (hook mode with promote set) still decodes, to what it says.
+    let old = BuildOptions {
+        promote: true,
+        tsan: true,
+        ..Options::default().build_options()
+    };
+    assert_eq!(BuildOptions::decode(&old.encode()), Some(old));
+}
+
+#[test]
 fn the_hook_mode_object_has_no_undefined_symbol_and_a_hash_of_its_own() {
     use super::{EntrySpec, ObjectSpec, emit_object};
     use colibri_rt_abi::hash::{HashMismatch, ProgramId};

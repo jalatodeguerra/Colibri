@@ -584,7 +584,7 @@ pub struct Options {
     /// [`promote`]). On by default; the tests switch it off to have the unpromoted code to
     /// compare with, and `colibri build-rt --no-promote` does. A build option: the bytes of the
     /// object differ with it, so it is in the program hash ([`Options::build_options`]). Hook
-    /// mode ([`Options::tsan`]) never promotes, whatever this says.
+    /// mode ([`Options::tsan`]) never promotes, whatever this says, and records it as off.
     pub promote: bool,
     /// Hook mode for ThreadSanitizer (design 7.6, row 14): every compiled function calls
     /// `__tsan_func_entry` (with its return address) first and `__tsan_func_exit` before every
@@ -632,13 +632,19 @@ impl Options {
     /// The options that go into the program hash and the object record (design 7.2): every one
     /// that changes the bytes of the object or what its code means. Hook mode is one of them, so
     /// a hook-mode object records a different hash from a production one with no masking; the
-    /// stack and limit options that only decide whether the build is refused are not.
+    /// stack and limit options that only decide whether the build is refused are not. The record
+    /// says what ran, not what was asked: `promote` is recorded as `promote && !tsan`, because
+    /// hook mode skips the pass. (A hook-mode object made before this has `promote` set and a
+    /// hash that covers it; it still decodes and checks against its own record, and is a test
+    /// object that is rebuilt with the tests, so its hash changing is no compatibility concern.)
     pub fn build_options(&self) -> BuildOptions {
         BuildOptions {
             budget: self.budget,
             vectorize: self.vectorize,
             inline: self.inline,
-            promote: self.promote,
+            // What ran: hook mode never promotes, so two hook-mode builds that differ only in
+            // `promote` are the same code and record the same options and hash.
+            promote: self.promote && !self.tsan,
             tsan: self.tsan,
             rt_audit: self.rt_audit,
             runtime_stack: self.runtime_stack,
