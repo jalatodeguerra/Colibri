@@ -30,6 +30,7 @@ fn run_sliced(
             profile: false,
             native_cost_gate: true,
             native_inline: true,
+            observe_floats: false,
         },
     )
 }

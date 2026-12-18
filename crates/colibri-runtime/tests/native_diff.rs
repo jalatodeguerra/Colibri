@@ -6,6 +6,11 @@
 //! left out, as there: a mutation can make them wait or run for ever. Programs that start thread
 //! tasks are compared only as written (a mutation can make their output depend on thread order).
 //!
+//! A host function `observe(x: float)` logs the bits of every float it is given, and the log is
+//! part of what the two runs must agree on: `print` shows every NaN as `nan`, but a host (and C)
+//! reads its sign and payload. No golden program calls `observe`, so `FLOAT_PROGRAMS` below are
+//! compared, and mutated, with the golden ones.
+//!
 //! `COLIBRI_NATIVE_DIFF_STRIDE=1` runs every variant (the default is every third).
 #![cfg(native_tier)]
 
@@ -30,7 +35,8 @@ fn golden_sources() -> Vec<String> {
             }
         }
     }
-    let mut out = Vec::new();
+    // The float programs come first: a divergence in them fails the run at once.
+    let mut out: Vec<String> = FLOAT_PROGRAMS.iter().map(ToString::to_string).collect();
     walk(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden"),
         &mut out,
@@ -38,9 +44,74 @@ fn golden_sources() -> Vec<String> {
     out
 }
 
-/// How a run ended and what it printed.
+/// Programs that give floats to `observe`: NaNs of both signs and of a payload, negated, summed,
+/// multiplied, compared, converted through `f32`, and passed through calls, in loops that
+/// get hot.
+const FLOAT_PROGRAMS: [&str; 3] = [
+    "
+fn prod(a: float, b: float) -> float {
+    return (-a) * (-b)
+}
+fn quot(a: float, b: float) -> float {
+    return (-a) / (-b)
+}
+fn main() {
+    let nan = 0.0 / 0.0
+    for i in 0..300 {
+        let x = float(i % 3) - 1.0
+        observe(prod(nan, x))
+        observe(prod(-nan, x))
+        observe(quot(nan, x))
+        observe(-(-nan * x))
+    }
+}
+",
+    "
+fn mix(a: float, b: float) -> float {
+    let mut x = a
+    let mut y = -b
+    x = x - y
+    y = (-x) * (-y)
+    if x < y { x = -x } else { y = -y }
+    observe(x)
+    return x + y
+}
+fn main() {
+    let inf = 1.0 / 0.0
+    let mut s = 0.0
+    for i in 0..300 {
+        s = s + mix(float(i) - 100.0, inf - inf)
+        observe(mix(0.0 / 0.0, float(i % 7)))
+        observe(mix(inf, -inf))
+    }
+    observe(s)
+    print(s)
+}
+",
+    "
+fn narrow(a: float) -> float {
+    let h = f32(a)
+    return float((-h) * (-h)) - a
+}
+fn main() {
+    let nan = 0.0 / 0.0
+    for i in 0..300 {
+        let x = float(i) * 0.1
+        observe(narrow(x))
+        observe(narrow(nan))
+        observe(narrow(-nan))
+        observe(-0.0 * x)
+    }
+}
+",
+];
+
+/// How a run ended and what it printed, and the bits of the floats the program observed.
 fn run(src: &str, mode: colibri::NativeMode) -> String {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     let out = colibri::SharedBuffer::new();
+    let floats: Rc<RefCell<Vec<u64>>> = Rc::default();
     let mut vm = colibri::Vm::builder()
         .stdout(Box::new(out.clone()))
         .trace_drops(true)
@@ -49,6 +120,9 @@ fn run(src: &str, mode: colibri::NativeMode) -> String {
         .instruction_budget(3_000_000)
         .native(mode)
         .build();
+    let log = Rc::clone(&floats);
+    vm.register_fn("observe", move |x: f64| log.borrow_mut().push(x.to_bits()))
+        .unwrap();
     let result = vm
         .load_source("mutant.colibri", src)
         .and_then(|()| vm.run_main());
@@ -69,7 +143,12 @@ fn run(src: &str, mode: colibri::NativeMode) -> String {
         Err(other) => format!("{other:?}"),
     };
     vm.shutdown();
-    format!("{}--\n{end}", out.contents())
+    let bits: Vec<String> = floats
+        .borrow()
+        .iter()
+        .map(|b| format!("{b:016x}"))
+        .collect();
+    format!("{}--\n{end}\nfloat bits {}", out.contents(), bits.join(" "))
 }
 
 #[test]

@@ -16,8 +16,8 @@
 //! tuples, `match` on integers, float locals and fields, and `break`, `continue` and `return`
 //! from inside loops. Half of the boxed functions are lean (see [`LEAN`]): native code runs
 //! their loops, where the inline paths are. All of them run in the interpreter and as native
-//! code, and must agree on everything a program can see: the output, the panic, its trace and
-//! the steps used.
+//! code, and must agree on everything a program can see: the output, the panic, its trace, the
+//! bits of the floats given to `observe` (a host function) and the steps used.
 //!
 //! Every draw of the generator is one `u16`. [`Rng::seeded`] makes them from a seed and records
 //! them, [`Rng::from_bytes`] reads them (two bytes each, little endian, zero once the bytes are
@@ -388,7 +388,16 @@ impl Gen {
         let name = format!("g{k}");
         let ops = ["+", "-", "*", "/"];
         let lit = |r: &mut Rng| {
-            ["0.5", "1.5", "2.0", "0.1", "3.25", "1000000.0", "0.0"][r.below(7) as usize]
+            [
+                "0.5",
+                "1.5",
+                "2.0",
+                "0.1",
+                "3.25",
+                "1000000.0",
+                "0.0",
+                "(0.0 / 0.0)",
+            ][r.below(8) as usize]
         };
         let mut body = String::new();
         body.push_str(&format!(
@@ -405,6 +414,12 @@ impl Gen {
                 },
             );
             let op = ops[self.rng.below(4) as usize];
+            // Either operand may be negated: `(-x) * (-y)` is the shape Cranelift rewrites to
+            // `x * y`, which changes the sign of a NaN (see `observe` below).
+            let neg = |rng: &mut Rng, e: String| {
+                if rng.chance(40) { format!("(-{e})") } else { e }
+            };
+            let (l, r) = (neg(&mut self.rng, l.to_string()), neg(&mut self.rng, r));
             if self.rng.chance(25) {
                 let cmp = ["<", ">", "<=", ">="][self.rng.below(4) as usize];
                 body.push_str(&format!("    if x {cmp} y {{ {target} = {l} {op} {r} }} else {{ {target} = {r} {op} {l} }}\n"));
@@ -412,7 +427,9 @@ impl Gen {
                 body.push_str(&format!("    {target} = {l} {op} {r}\n"));
             }
         }
-        body.push_str("    return x + y\n}\n");
+        // The host sees the bits of a float (a NaN's sign and payload included), which `print`
+        // does not show: `observe` logs them, and `same` compares the logs.
+        body.push_str("    observe(x)\n    observe(y)\n    return x + y\n}\n");
         self.out.push_str(&body);
     }
 
@@ -914,7 +931,11 @@ impl Gen {
             ));
         }
         g.out
-            .push_str("        ft = ft + g0(float(i), float(i % 5) + 0.5) % 100.0\n    }\n");
+            .push_str("        ft = ft + g0(float(i), float(i % 5) + 0.5) % 100.0\n");
+        g.out
+            .push_str("        observe(g0(0.0 / 0.0, float(i % 5) - 2.0))\n");
+        g.out
+            .push_str("        observe(g0(float(i), 0.0 / 0.0))\n    }\n");
         g.out.push_str("    print(t)\n    print(ft)\n}\n");
         (g.out, g.rng.recorded().to_vec())
     }
@@ -960,6 +981,7 @@ fn opts_with(budget: Option<u64>, stress: u32, base: u64) -> Options {
         max_call_depth: 200,
         instruction_budget: budget.or(Some(base)),
         native_stress: stress,
+        observe_floats: true,
         ..Options::default()
     }
 }
@@ -971,6 +993,21 @@ pub fn same(a: &Outcome, b: &Outcome) -> Result<(), String> {
     }
     if a.panic != b.panic {
         return Err(format!("panic: {:?} against {:?}", a.panic, b.panic));
+    }
+    if a.floats != b.floats {
+        let at = a
+            .floats
+            .iter()
+            .zip(&b.floats)
+            .position(|(x, y)| x != y)
+            .unwrap_or(a.floats.len().min(b.floats.len()));
+        return Err(format!(
+            "float bits: {} against {} observed, the first difference at #{at}: {:?} against {:?}",
+            a.floats.len(),
+            b.floats.len(),
+            a.floats.get(at).map(|x| format!("{x:#018x}")),
+            b.floats.get(at).map(|x| format!("{x:#018x}")),
+        ));
     }
     if a.trace != b.trace {
         return Err(format!("trace: {:?} against {:?}", a.trace, b.trace));
