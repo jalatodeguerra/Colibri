@@ -54,15 +54,16 @@
 //! target, and for `f32` too, compares, selects and integer bit operations ([`Em::float_min_max`]),
 //! never Cranelift's `fmin` and `fmax`:
 //!
-//! * a nonzero constant that is not a NaN as the second operand (`x.min(1.0).max(-1.0)`): one
-//!   compare and one select, which is `minsd` or `maxsd` on x86-64. A NaN `x` gives the constant,
-//!   equal values are the same number, and there is no zero to tell apart.
+//! * a constant as the second operand that is neither zero, nor subnormal, nor a NaN
+//!   (`x.min(1.0).max(-1.0)`): one compare and one select, which is `minsd` or `maxsd` on x86-64.
+//!   A NaN `x` gives the constant, equal values are the same number, and there is no zero to tell
+//!   apart.
 //! * otherwise `a` and `b`, two compare-and-selects of that kind, `a` falling to `y` and `b` to
 //!   `x` when the compare is false (a NaN, or equal). With no NaN and distinct operands `a == b`
-//!   is the answer; with equal operands `a | b` (`min`) or `a & b` (`max`) of the bits is the
-//!   answer for zeros of both signs (the sign bit decides) and the number itself otherwise; a NaN
-//!   `x` gives `a` (which is `y`), a NaN `y` gives `b` (which is `x`). The selects of the end are
-//!   on integers (conditional moves, no branch on data).
+//!   is the answer; with equal operands `b` (which is `x`) when its sign is the one the rule
+//!   wants (negative for `min`, positive for `max`) and `a` (`y`) otherwise; a NaN `x` gives `a`,
+//!   a NaN `y` gives `b`. The selects of the end are on integers (conditional moves, no branch on
+//!   data).
 //!
 //! # Subnormals under `FZ` and `DAZ`
 //!
@@ -72,6 +73,9 @@
 //! a negative subnormal and `ceil` of a positive one get `libm`'s `-1.0` and `1.0` from a compare
 //! of the bits ([`Em::subnormal_round`]); `trunc` and `round` of a subnormal are its zero anyway.
 //! So the rounding functions are `libm`'s in that environment too, as the table's wrappers were.
+//! `min` and `max` compare there as every float operation does, a subnormal as a zero, as the
+//! wrappers did: the result is the operand the rule picks for those zeros, or (`minsd` and
+//! `maxsd` under `DAZ`) that zero itself; never bits of both operands.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I32, I64};
@@ -370,7 +374,8 @@ impl Em<'_, '_> {
         self.b.ins().select(tiny, one, r)
     }
 
-    /// Whether `v` is the result of a float constant that is neither zero nor a NaN.
+    /// Whether `v` is the result of a float constant that is neither zero, nor subnormal, nor a
+    /// NaN (a subnormal one would be a zero to the compare under `DAZ` and `FZ`, design 3.6).
     fn nonzero_constant(&self, v: Value, single: bool) -> bool {
         let dfg = &self.b.func.dfg;
         let v = dfg.resolve_aliases(v);
@@ -386,7 +391,7 @@ impl Em<'_, '_> {
                 },
             ) => {
                 let c = f64::from_bits(imm.bits());
-                !c.is_nan() && c != 0.0
+                c.is_normal() || c.is_infinite()
             }
             (
                 true,
@@ -396,7 +401,7 @@ impl Em<'_, '_> {
                 },
             ) => {
                 let c = f32::from_bits(imm.bits());
-                !c.is_nan() && c != 0.0
+                c.is_normal() || c.is_infinite()
             }
             _ => false,
         }
@@ -417,10 +422,14 @@ impl Em<'_, '_> {
         let int = if single { I32 } else { I64 };
         let ia = self.b.ins().bitcast(int, MemFlagsData::new(), a);
         let ib = self.b.ins().bitcast(int, MemFlagsData::new(), b);
+        // Equal: `x` (which is `b`) when it has the sign the rule wants, else `y` (`a`). Not
+        // `a | b` (`min`) or `a & b`, which is the same for two zeros but, where a compare reads
+        // a subnormal as a zero (`FZ` on aarch64, design 3.6), gives bits of neither operand.
+        let x_negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, ib, 0);
         let both = if min {
-            self.b.ins().bor(ia, ib)
+            self.b.ins().select(x_negative, ib, ia)
         } else {
-            self.b.ins().band(ia, ib)
+            self.b.ins().select(x_negative, ia, ib)
         };
         let x_nan = self.b.ins().fcmp(FloatCC::Unordered, x, x);
         let y_nan = self.b.ins().fcmp(FloatCC::Unordered, y, y);
@@ -449,8 +458,8 @@ impl Em<'_, '_> {
             };
             return self.table_f2(slot, x, y);
         }
-        // A nonzero number that is not a NaN as the second operand (`x.min(1.0).max(-1.0)`, the
-        // clip of a sample): a NaN `x` gives the constant, equal values are the same number, and
+        // A number that is neither zero, nor subnormal, nor a NaN as the second operand
+        // (`x.min(1.0).max(-1.0)`, the clip of a sample): a NaN `x` gives the constant, equal values are the same number, and
         // there is no zero to tell apart: one compare and one select (`minsd` or `maxsd` on x86-64,
         // `fcsel` on aarch64). (A constant receiver is a loop-carried value to the builder, which
         // the lowering does not see through: the general sequence.)

@@ -816,12 +816,32 @@ fn the_flush_to_zero_environment_of_the_tests_flushes() {
     assert_eq!((tiny + zero).to_bits(), 1);
 }
 
+/// `x` with a subnormal flushed to the zero of its sign, as `DAZ` and `FZ` read an operand.
+fn flushed(x: u64) -> u64 {
+    if x & 0x7ff0_0000_0000_0000 == 0 {
+        x & 1 << 63
+    } else {
+        x
+    }
+}
+
+const TINY_SRC: &str = r#"
+fn k_tiny_min(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = a[i].min(4.9e-324)
+        i += 1 } }
+fn k_tiny_max(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = a[i].max(-4.9e-324)
+        i += 1 } }
+"#;
+
 /// Under the environment of `process` (FTZ/DAZ, FZ: design 3.6) the rounding functions are
 /// still the `libm` crate's, a subnormal included (`floor(-tiny)` is `-1.0`, `ceil(tiny)` is
 /// `1.0`, as in the interpreter and the table's wrappers, which work on the bits), in `float`
-/// and in `f32` (whose widening reads a subnormal as zero there).
+/// and in `f32` (whose widening reads a subnormal as zero there). `min` and `max` compare as
+/// every float operation does there, a subnormal as a zero, and give one of the operands (or
+/// that zero): never bits of both.
 #[test]
-fn rounding_under_flush_to_zero_is_libm() {
+fn rounding_and_min_max_under_flush_to_zero_keep_the_rule() {
     let mut bits = structured_bits();
     for m in [1u64, 2, 3, 5, 0x0008_0000_0000_0000, 0x000f_ffff_ffff_ffff] {
         bits.extend([m, m | 1 << 63]);
@@ -843,6 +863,31 @@ fn rounding_under_flush_to_zero_is_libm() {
         v.extend([0, 0x8000_0000, 0x7f80_0001, 0xffc0_0001]);
         v
     };
+    let pairs: Vec<u64> = {
+        let mut v: Vec<u64> = [
+            0u64,
+            1,
+            2,
+            3,
+            5,
+            0x000f_ffff_ffff_ffff,
+            0x0010_0000_0000_0000,
+        ]
+        .into_iter()
+        .flat_map(|b| [b, b | 1 << 63])
+        .collect();
+        v.extend([
+            0.75f64.to_bits(),
+            (-0.75f64).to_bits(),
+            1.0f64.to_bits(),
+            0x7ff4_0000_0000_0001,
+        ]);
+        v
+    };
+    let (xs, ys): (Vec<u64>, Vec<u64>) = pairs
+        .iter()
+        .flat_map(|&a| pairs.iter().map(move |&b| (a, b)))
+        .unzip();
     for mode in MODES {
         let h = mass_harness(mode);
         for name in &MASS_ROOTS[..4] {
@@ -857,6 +902,85 @@ fn rounding_under_flush_to_zero_is_libm() {
                 .zip(bits_of(&b))
                 .filter(|&(&x, g)| want(f64::from_bits(x)).to_bits() != g)
                 .map(|(x, g)| format!("{x:#018x} -> {g:#018x}"))
+                .collect();
+            assert!(bad.is_empty(), "{mode:?} {name} under FZ: {bad:?}");
+        }
+        for (name, rule) in [
+            ("m_min", colibri_core::num::fmin as fn(f64, f64) -> f64),
+            ("m_max", colibri_core::num::fmax),
+        ] {
+            let (a, b) = (buf_of(&xs), buf_of(&ys));
+            let o = buf_of(&vec![0; xs.len()]);
+            // The arguments live until the call is made (`prepare` takes the buffers' addresses).
+            let args = [Arg::Buf(a), Arg::Buf(b), Arg::Buf(o.clone())];
+            let call = h.prepare(name, &args);
+            let mut io = h.new_io();
+            let out = with_flush_to_zero(|| h.run_prepared(&call, &mut io));
+            assert!(matches!(out, Outcome::Unit), "{name}: {out:?}");
+            let got = bits_of(&o);
+            let bad: Vec<_> = (0..xs.len())
+                .filter(|&i| {
+                    let (x, y, g) = (xs[i], ys[i], got[i]);
+                    let want = rule(f64::from_bits(flushed(x)), f64::from_bits(flushed(y)));
+                    ![x, y, flushed(x), flushed(y)].contains(&g) || flushed(g) != want.to_bits()
+                })
+                .map(|i| format!("{:#018x} {:#018x} -> {:#018x}", xs[i], ys[i], got[i]))
+                .collect();
+            assert!(bad.is_empty(), "{mode:?} {name} under FZ: {bad:?}");
+        }
+        for (name, rule) in [
+            (
+                "k_min",
+                (|x| colibri_core::num::fmin(x, 0.75)) as fn(f64) -> f64,
+            ),
+            ("k_max", |x| colibri_core::num::fmax(x, -0.75)),
+            ("k_clip", |x| {
+                colibri_core::num::fmax(colibri_core::num::fmin(x, 0.75), -0.75)
+            }),
+        ] {
+            let (a, o) = (buf_of(&pairs), buf_of(&vec![0; pairs.len()]));
+            let args = [Arg::Buf(a), Arg::Buf(o.clone())];
+            let call = h.prepare(name, &args);
+            let mut io = h.new_io();
+            let out = with_flush_to_zero(|| h.run_prepared(&call, &mut io));
+            assert!(matches!(out, Outcome::Unit), "{name}: {out:?}");
+            let got = bits_of(&o);
+            let bad: Vec<_> = (0..pairs.len())
+                .filter(|&i| {
+                    let (x, g) = (pairs[i], got[i]);
+                    let want = rule(f64::from_bits(flushed(x)));
+                    flushed(g) != want.to_bits()
+                })
+                .map(|i| format!("{:#018x} -> {:#018x}", pairs[i], got[i]))
+                .collect();
+            assert!(bad.is_empty(), "{mode:?} {name} under FZ: {bad:?}");
+        }
+        // A subnormal constant is a zero to the compare: not the one-select form.
+        let ht = harness(mode, TINY_SRC, &["k_tiny_min", "k_tiny_max"]);
+        let tiny = f64::from_bits(1);
+        for (name, rule) in [
+            (
+                "k_tiny_min",
+                (|x| colibri_core::num::fmin(x, 0.0)) as fn(f64) -> f64,
+            ),
+            ("k_tiny_max", |x| colibri_core::num::fmax(x, -0.0)),
+        ] {
+            let (a, o) = (buf_of(&pairs), buf_of(&vec![0; pairs.len()]));
+            let args = [Arg::Buf(a), Arg::Buf(o.clone())];
+            let call = ht.prepare(name, &args);
+            let mut io = ht.new_io();
+            let out = with_flush_to_zero(|| ht.run_prepared(&call, &mut io));
+            assert!(matches!(out, Outcome::Unit), "{name}: {out:?}");
+            let got = bits_of(&o);
+            let bad: Vec<_> = (0..pairs.len())
+                .filter(|&i| {
+                    let (x, g) = (pairs[i], got[i]);
+                    let c = if name == "k_tiny_min" { tiny } else { -tiny };
+                    let want = rule(f64::from_bits(flushed(x)));
+                    ![x, flushed(x), c.to_bits(), flushed(c.to_bits())].contains(&g)
+                        || flushed(g) != want.to_bits()
+                })
+                .map(|i| format!("{:#018x} -> {:#018x}", pairs[i], got[i]))
                 .collect();
             assert!(bad.is_empty(), "{mode:?} {name} under FZ: {bad:?}");
         }
