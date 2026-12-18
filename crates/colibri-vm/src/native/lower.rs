@@ -1817,6 +1817,13 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             Op::NegF { d, a } => {
                 let x = self.use_f(a);
+                // `fneg`, not the sign-bit `bxor` of `aot/lower.rs::float_neg`. Cranelift's optimiser
+                // rewrites `fmul(fneg x, fneg y)` to `fmul(x, y)`, which flips the sign of a NaN product. No
+                // program can see that here: a NaN prints as `nan` whatever its sign, no `float` method or
+                // conversion reads it, floats are not `Map` keys or `Hash`, and the host reads no `float` of
+                // this tier (activated roots run with the tier off). An AOT root writes into host buffers,
+                // which is why `float_neg` exists. If an operation that reads the sign of a NaN is ever added
+                // (a `copysign`, a `to_bits`), emit `bxor` here too.
                 let r = self.b.ins().fneg(x);
                 self.def_f(d, r);
             }
