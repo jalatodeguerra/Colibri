@@ -202,6 +202,8 @@ fn placements(h: &mut Harness, shape: &str) -> Vec<f64> {
             },
         )
     };
+    // Only Linux adds the copies (an unused `mut` elsewhere: CI's clippy on macOS and Windows).
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut out = vec![run_at(h.code_of(shape))];
     #[cfg(target_os = "linux")]
     {
