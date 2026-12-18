@@ -4,10 +4,10 @@
 //! here libFuzzer's coverage steers it): lists, strings, structs, classes, closures and scalar
 //! code. The program runs in the interpreter and as native code (`always`, with no exit stress or
 //! with an exit every instruction or every 7th: one of the three, chosen by the input), with no
-//! budget and with one that cuts it (100,000 steps at most), and the runs
-//! must agree on the output, the panic text, the trace, the number of steps and the bits of the
-//! floats given to a host function (`observe`: a NaN's sign and payload are not in the output). A program that
-//! does not compile is a bug of the generator, and a compiler that panics is a bug of the tier.
+//! budget and with one that cuts it (100,000 steps at most), and the runs must agree on the
+//! output, the panic text, the trace, the number of steps and the bits of the floats given to a
+//! host function (`observe`: a NaN's sign and payload are not in the output). A program that does
+//! not compile is a bug of the generator, and a compiler that panics is a bug of the tier.
 //!
 //! Built with the `native` feature of this crate (`cargo fuzz build --features native
 //! native_diff`).

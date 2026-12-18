@@ -415,7 +415,7 @@ impl Gen {
             );
             let op = ops[self.rng.below(4) as usize];
             // Either operand may be negated: `(-x) * (-y)` is the shape Cranelift rewrites to
-            // `x * y`, which changes the sign of a NaN (see `observe` below).
+            // `x * y`, which changes the sign of a NaN (`main` observes the results).
             let neg = |rng: &mut Rng, e: String| {
                 if rng.chance(40) { format!("(-{e})") } else { e }
             };
@@ -427,9 +427,10 @@ impl Gen {
                 body.push_str(&format!("    {target} = {l} {op} {r}\n"));
             }
         }
-        // The host sees the bits of a float (a NaN's sign and payload included), which `print`
-        // does not show: `observe` logs them, and `same` compares the logs.
-        body.push_str("    observe(x)\n    observe(y)\n    return x + y\n}\n");
+        // No `observe` here: the native tier has no lowering of a host call, so the code would
+        // leave at it, and the rest of the function (its `return`) would never run natively.
+        // `main` observes what the function returns (see `program`).
+        body.push_str("    return x + y\n}\n");
         self.out.push_str(&body);
     }
 
@@ -932,6 +933,10 @@ impl Gen {
         }
         g.out
             .push_str("        ft = ft + g0(float(i), float(i % 5) + 0.5) % 100.0\n");
+        // The host sees the bits of a float (a NaN's sign and payload included), which `print`
+        // does not show: `observe` logs them, and `same` compares the logs. The calls are here,
+        // not in `g0`, so that `g0` runs as native code to its `return` (native code leaves at
+        // a host call) and hands its result back natively.
         g.out
             .push_str("        observe(g0(0.0 / 0.0, float(i % 5) - 2.0))\n");
         g.out
