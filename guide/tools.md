@@ -695,10 +695,11 @@ a register; every store stays where it is, so a fault, a `break`, a `return` and
 behave exactly as without it. A call of a math function that the compiler makes through the
 run-time table (`sin`, `exp`, `pow`, `floor`, `min`, `max`, the `%` of two floats and the like) is
 not such a call: it reads and writes no object and cannot fault. `math.gcd`, which can fault, the
-buffer operations and the host functions are. Where the target has no float register that a call
-leaves alone (x86-64 Linux), a `float` or `f32` field is not kept in a register across such a call,
-since it would only be spilled to the stack; integer and `bool` fields are. On aarch64 and Windows
-x64 all of them are, up to eight floats in a loop. The build prints how many fields it promoted, and
+buffer operations and the host functions are. Integer and `bool` fields are kept across such a
+call on every target. A `float` or `f32` field is kept across it on Windows x64 (in a register the
+call leaves alone) and on aarch64 (saved to the stack around the call, which measured faster there),
+up to eight floats in a loop; on x86-64 Linux and macOS it stays in memory in such a loop, since it
+would only be saved to the stack, with no gain. The build prints how many fields it promoted, and
 `--no-promote` turns it off (the object, and its program hash, then differ). It is also off with
 `--tsan`.
 

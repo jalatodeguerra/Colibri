@@ -140,26 +140,37 @@
 //! A promoted field is a value that lives in a register across the loop, and so across the
 //! call. A register that the callee may clobber (caller-saved) cannot keep it: the register
 //! allocator spills it to the stack before the call and reloads it after, in every iteration. For
-//! an `f64` that makes the loop-carried chain go through a stack slot instead of the object:
-//! the same store-to-load forwarding as the unpromoted code, with more moves (measured: 0 to 5 %
-//! slower, shapes (f) and (g) of `bench_promotion`). Whether that happens is a property of the
-//! calling convention of the **target the object is built for** (`isa.triple()` and its default
-//! call convention, the ones of the object, never the host's):
+//! an `f64` that makes the loop-carried chain go through a stack slot instead of the object.
+//! Which float registers a call leaves alone is a property of the calling convention of the
+//! **target the object is built for** *as Cranelift 0.138 models it* (`isa.triple()` and its
+//! default call convention, the ones of the object, never the host's), and whether a spilled
+//! chain is slower or faster than the object's was measured (`bench_promotion`, shapes (f) to (h),
+//! on x86-64 Linux, Windows x64 and Apple M1 machines):
 //!
-//! | target | callee-saved float registers | a float field across a pure call |
-//! |---|---|---|
-//! | x86-64 System V | none | not promoted (the call acts as a barrier for it) |
-//! | x86-64 Windows | `xmm6`-`xmm15` (10) | promoted |
-//! | aarch64 | `d8`-`d15` (8) | promoted |
-//! | any other | unknown | not promoted |
+//! | target | float registers a call leaves alone (Cranelift) | measured | a float field across a pure call |
+//! |---|---|---|---|
+//! | x86-64 System V (Linux, macOS) | none | spilled: no gain, 0 to 5 % slower | not promoted (the call acts as a barrier for it) |
+//! | x86-64 Windows | `xmm6`-`xmm15` (10) | kept in registers: (f) 1.14x to 1.02x of Rust | promoted |
+//! | aarch64 | none: AAPCS64 keeps the low halves of `v8`-`v15`, but Cranelift treats every vector register as clobbered at a call (regalloc2 has no partial registers) | spilled, yet faster on Apple M1: (g) 2.0x to 1.5x of Rust, (f) and (h) unchanged | promoted |
+//! | any other | unknown | not measured | not promoted |
+//!
+//! So aarch64 is on the promoting side by measurement, not by its ABI (the disassembly of an
+//! aarch64 object shows every promoted float stored to a stack slot before the call and loaded
+//! after it). Per iteration the promoted loop reloads a stack slot where the unpromoted one
+//! reloads the field block's pointer and the field; why the Apple core gains from that and the
+//! x86-64 ones measured did not was not established. Only one aarch64 core (Apple M1) was
+//! measured; a Linux aarch64 core, or a Cranelift that models the callee-saved halves of
+//! `v8`-`v15`, is a reason to measure again.
 //!
 //! Integer, `bool` and pointer-width fields live in general registers, which every target has
-//! callee-saved ones of (`rbx`, `r12`-`r15` on System V), so they are promoted across a pure call
-//! everywhere. The decision is per field and per loop: a loop with no pure call promotes as before.
-//! On a target that has callee-saved float registers there are only 8 to 10 of them, and the loop
-//! needs some for its own temporaries: at most [`FLOATS_ACROSS_CALL`] (8, the aarch64 number)
-//! float fields are promoted in a loop that has a pure call, in the order of their tags (a
-//! deterministic choice); the rest stay in memory. A simple cap, not a model of the allocator.
+//! callee-saved ones of (`rbx`, `r12`-`r15` on System V, `x19`-`x28` on aarch64), so they are
+//! promoted across a pure call everywhere. The decision is per field and per loop: a loop with no
+//! pure call promotes as before. Where floats are promoted across a pure call, at most
+//! [`FLOATS_ACROSS_CALL`] (8) of them are, in a loop that has one, in the order of their tags (a
+//! deterministic choice); the rest stay in memory. On Windows x64 that leaves two of the ten
+//! callee-saved `xmm` registers for the loop's own values; on aarch64 it bounds the spill
+//! traffic of an iteration. A simple cap, not a model of the allocator (a loop nested in a
+//! promoted one has a cap of its own).
 //!
 //! What is **not** pure, with the reason: `gcd` (`rt_gcd` takes the `IoBlock` and writes the
 //! fault record on `OVERFLOW`: an effect the caller completes with its own function and line),
@@ -235,8 +246,8 @@ pub(super) const DISPATCH: u32 = 4;
 /// The tag of the load of the function pointer of a call to a pure math wrapper through the
 /// run-time table (see "Pure calls" in the module documentation).
 pub(super) const PURE_CALL: u32 = 5;
-/// The most float fields promoted in one loop that has a pure call, on a target that has callee-saved
-/// float registers (see "Pure calls and the target").
+/// The most float fields promoted in one loop that has a pure call, on a target where floats are
+/// promoted across one (see "Pure calls and the target").
 pub(super) const FLOATS_ACROSS_CALL: usize = 8;
 
 /// The slots of the run-time table whose wrappers are pure (see "Pure calls"): the math range
@@ -313,10 +324,10 @@ struct Plan {
     ty: Type,
 }
 
-/// Whether a float value kept in a register survives a call on the target of `isa` (it has
-/// callee-saved float registers): aarch64 and x86-64 Windows. System V x86-64 and any target not
-/// listed: no.
-pub(super) fn floats_survive_calls(isa: &dyn cranelift_codegen::isa::TargetIsa) -> bool {
+/// Whether float fields are promoted across a pure call on the target of `isa` (see "Pure calls
+/// and the target"): x86-64 Windows (the floats stay in `xmm6`-`xmm15`) and aarch64 (spilled, but
+/// measured faster). System V x86-64 and any target not listed: no.
+pub(super) fn floats_cross_pure_calls(isa: &dyn cranelift_codegen::isa::TargetIsa) -> bool {
     use cranelift_codegen::isa::CallConv;
     let arch = isa.triple().architecture.to_string();
     if arch.starts_with("aarch64") {
@@ -344,7 +355,7 @@ pub(super) fn run(
     cctx.compute_domtree();
     cctx.eliminate_unreachable_code(isa)?;
     cctx.remove_constant_phis(isa)?;
-    let floats_survive = floats_survive_calls(isa);
+    let floats_cross = floats_cross_pure_calls(isa);
     let func = &mut cctx.func;
     let mut stats = Stats::default();
     let mut tried: HashSet<Block> = HashSet::new();
@@ -364,7 +375,7 @@ pub(super) fn run(
             break;
         };
         tried.insert(la.loop_header(lp));
-        if let Some(s) = promote_loop(func, &cfg, &la, lp, floats_survive) {
+        if let Some(s) = promote_loop(func, &cfg, &la, lp, floats_cross) {
             stats.loops += 1;
             stats.fields += s.0;
             stats.loads += s.1;
@@ -694,7 +705,7 @@ fn promote_loop(
     cfg: &ControlFlowGraph,
     la: &LoopAnalysis,
     lp: Loop,
-    floats_survive: bool,
+    floats_cross: bool,
 ) -> Option<(u32, u32)> {
     let header = la.loop_header(lp);
     if func.layout.entry_block() == Some(header) {
@@ -748,9 +759,8 @@ fn promote_loop(
             continue;
         }
         let first = accs[0];
-        // A float held across a pure call is spilled where the target has no callee-saved
-        // float register.
-        if scan.pure_call && first.ty.is_float() && !floats_survive {
+        // A float held across a pure call: only where the target gains from it.
+        if scan.pure_call && first.ty.is_float() && !floats_cross {
             continue;
         }
         if accs.iter().any(|a| a.off != first.off || a.ty != first.ty) {
@@ -775,7 +785,7 @@ fn promote_loop(
             ty: first.ty,
         });
     }
-    if scan.pure_call && floats_survive {
+    if scan.pure_call && floats_cross {
         let mut floats = 0;
         plans.retain(|p| {
             if !p.ty.is_float() {

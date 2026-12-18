@@ -290,8 +290,8 @@ fn grab_make() {
     #[test]
     fn math_calls_in_a_field_loop_are_promoted_across_except_gcd() {
         // phase and inc are read, out is read and written, n is an integer counter. The three
-        // floats are kept in registers across the calls only where the target has callee-saved
-        // float registers (not System V x86-64); the counter everywhere.
+        // floats are promoted across the calls on Windows x64 and aarch64, not on System V
+        // x86-64 (where they would only be spilled); the counter everywhere.
         let pure_body = "            self.out = self.out + math.floor(self.phase * 3.0) + math.log(self.phase + 2.0, 2.0)\n\
              \x20           self.out = self.out + math.fract(self.inc * 5.0) + self.phase.sin() + self.out.min(1.0)\n\
              \x20           self.n = self.n + 1";

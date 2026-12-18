@@ -16,12 +16,11 @@ use super::harness::Setup;
 use super::tests::{Arg, Harness, Outcome, contents};
 use super::{INLINE_MAX, Options};
 
-/// Whether a float kept in a register survives a call on the host's target: whether the fields
-/// of type float are promoted across a pure math call here (`promote`, "Pure calls and the
-/// target"). The programs are compiled for the host to be run.
+/// Whether the fields of type float are promoted across a pure math call on the host's target
+/// (`promote`, "Pure calls and the target"). The programs are compiled for the host to be run.
 fn floats_across_calls() -> bool {
     use cranelift_module::Module;
-    super::promote::floats_survive_calls(super::harness::jit_module().isa())
+    super::promote::floats_cross_pure_calls(super::harness::jit_module().isa())
 }
 
 fn opts(promote: bool, inline: u16) -> Options {
@@ -697,8 +696,8 @@ fn a_pure_math_call_in_the_loop_does_not_stop_the_promotion() {
     let floats = floats_across_calls();
     let w = ways("pure math", PURE_MATH, &PURE_ROOTS, &["mk_osc"]);
     for r in [w.on(), w.no_inlining(), w.all_inlined()] {
-        // On a target with no callee-saved float register (System V x86-64) the float fields
-        // stay in memory across the call and only the integer counter is promoted: `full` is
+        // On a target that does not promote floats across a pure call (System V x86-64, where
+        // they would only be spilled) the float fields stay in memory across the call and only the integer counter is promoted: `full` is
         // the count with the floats, `ints` the integers among them.
         let want = |full: u32, ints: u32| if floats { full } else { ints };
         // phase (read, written), inc, gain, out (read, written): 4.
@@ -795,7 +794,7 @@ fn every_math_function_the_source_reaches_is_a_pure_call() {
     for r in [w.on(), w.no_inlining()] {
         for f in &roots {
             // phase and gain are read, out is read and written; `rem32`: h and out. All are
-            // floats: none where a float does not survive the call.
+            // floats: none where floats are not promoted across a call.
             let want = match (floats_across_calls(), *f == "rem32") {
                 (false, _) => 0,
                 (true, true) => 2,
@@ -939,7 +938,7 @@ fn a_math_call_next_to_a_real_barrier_leaves_the_loop_unpromoted() {
         r.assert_clean(&format!("math and barriers (promote {way})"));
         assert!(r.calls >= 40, "{r:?}");
         if way {
-            // `Proc.x` (float) and `Proc.n` (int); the float only where it survives the call.
+            // `Proc.x` (float) and `Proc.n` (int); the float only where floats cross the call.
             let want = if floats_across_calls() { 2 } else { 1 };
             assert_eq!(fields_in(&r, "math_only"), want, "{:?}", r.promoted);
             for f in ["math_atomic", "math_ring", "math_shim"] {
@@ -1957,11 +1956,11 @@ mod pass {
         }
     }
 
-    /// A float field across a pure call is promoted where the calling convention of the target
-    /// has callee-saved float registers (aarch64, Windows x64) and not where it has none (System
-    /// V x86-64): the decision comes from the ISA the function is compiled for, not the host.
+    /// A float field across a pure call is promoted on Windows x64 (it stays in a callee-saved
+    /// `xmm` register) and aarch64 (spilled, measured faster), and not on System V x86-64 (spilled,
+    /// no gain): the decision comes from the ISA the function is compiled for, not the host.
     #[test]
-    fn a_float_field_is_promoted_across_a_pure_call_only_where_a_float_register_survives_calls() {
+    fn a_float_field_is_promoted_across_a_pure_call_only_on_the_targets_that_gain() {
         for (triple, promoted) in [
             ("x86_64-unknown-linux-gnu", false),
             ("x86_64-pc-windows-msvc", true),
@@ -1981,8 +1980,8 @@ mod pass {
         }
     }
 
-    /// A loop of ten float fields and one integer field around a pure call: on a target with
-    /// callee-saved float registers at most `FLOATS_ACROSS_CALL` floats are promoted, plus the
+    /// A loop of ten float fields and one integer field around a pure call: on a target that
+    /// promotes floats across one at most `FLOATS_ACROSS_CALL` floats are promoted, plus the
     /// integer; with no pure call every field is.
     #[test]
     fn the_floats_promoted_across_a_pure_call_are_capped() {

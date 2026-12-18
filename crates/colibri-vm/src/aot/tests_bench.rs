@@ -814,7 +814,8 @@ fn the_oscillators_with_a_math_call_agree_with_rust() {
             ..Setup::default()
         };
         let mut h = Harness::build(&setup, CALLS_SRC, &CALL_NAMES).expect("the build");
-        // The loops carry `phase`, `inc` and `gain` in registers across the call.
+        // The loops carry `phase`, `inc` and `gain` across the call where floats are promoted
+        // across one.
         for shape in ["osc_sin", "osc_saw", "osc_cnt"] {
             let fields: u32 = h
                 .compiled
@@ -823,9 +824,10 @@ fn the_oscillators_with_a_math_call_agree_with_rust() {
                 .filter(|(f, _)| h.program.fns[f.0 as usize].name == shape)
                 .map(|(_, s)| s.fields)
                 .sum();
-            // All three are floats: kept in a register across the call only where one survives.
+            // All three are floats: promoted across the call only on the targets that do that
+            // (Windows x64, aarch64; not System V x86-64).
             let module = super::harness::jit_module();
-            let floats = super::promote::floats_survive_calls({
+            let floats = super::promote::floats_cross_pure_calls({
                 use cranelift_module::Module;
                 module.isa()
             });
