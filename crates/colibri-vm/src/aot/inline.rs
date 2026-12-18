@@ -52,7 +52,8 @@
 //!
 //! The bound is computed from what the compiled code does, not from the source's call graph:
 //! [`calls_of`] reads the calls that are left in a function after inlining, and a function that
-//! took a callee inherits its use of the run-time table (`uses_table`).
+//! took a callee inherits its use of the run-time table (what the emission of each body called,
+//! `table_use` in `compile_with`).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

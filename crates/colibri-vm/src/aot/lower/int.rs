@@ -18,6 +18,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
 
+use super::round::RoundKind;
 use super::{Em, int_range};
 
 impl Em<'_, '_> {
@@ -367,43 +368,12 @@ impl Em<'_, '_> {
         self.b.block_params(done)[0]
     }
 
-    /// `x.min(y)` and `x.max(y)` of two `f32`s, as `colibri_core::num`'s `fmin32` and `fmax32`
-    /// (a `nan` operand is ignored, the other is the result as it is; for equal zeros the one that
-    /// has the sign the method wants), in selects of the operands themselves: the widening that
-    /// the `float` functions of the table would need makes a signaling `nan` quiet.
-    fn f32_min_max(&mut self, min: bool, x: Value, y: Value) -> Value {
-        let x_nan = self.b.ins().fcmp(FloatCC::Unordered, x, x);
-        let y_nan = self.b.ins().fcmp(FloatCC::Unordered, y, y);
-        let (first, second) = if min {
-            (FloatCC::LessThan, FloatCC::GreaterThan)
-        } else {
-            (FloatCC::GreaterThan, FloatCC::LessThan)
-        };
-        let x_wins = self.b.ins().fcmp(first, x, y);
-        let y_wins = self.b.ins().fcmp(second, x, y);
-        let bits = self.b.ins().bitcast(I32, MemFlagsData::new(), x);
-        // Equal (or both zero): `min` keeps `x` when it is the negative one, `max` when it is not.
-        let keeps_x = if min {
-            self.b.ins().icmp_imm_s(IntCC::SignedLessThan, bits, 0)
-        } else {
-            self.b
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bits, 0)
-        };
-        let tie = self.b.ins().select(keeps_x, x, y);
-        let ordered = self.b.ins().select(y_wins, y, tie);
-        let x_or_nan = self.b.ins().bor(y_nan, x_wins);
-        let r = self.b.ins().select(x_or_nan, x, ordered);
-        self.b.ins().select(x_nan, y, r)
-    }
-
     /// A method of an `f32` (`colibri_core::num::method`): the operations that are exact in single
-    /// precision are the instruction (`abs`, `sqrt`, a compare); `floor`, `ceil` and `round` go
-    /// through the table's `f64` functions (the argument widened, the result, which is exact,
+    /// precision are the instruction (`abs`, `sqrt`, a compare); `floor`, `ceil` and `round` are
+    /// the `f64` ones ([`Em::float_round`]: the argument widened, the result, which is exact,
     /// narrowed) for a number, and give the `nan` back as `libm::floorf` and the others do;
     /// `min` and `max` are selects of the operands.
     pub(super) fn f32_method(&mut self, m: NumMethod, args: &[Value], pc: usize) -> Value {
-        let sl = self.ct.slots;
         let a = args[0];
         match m {
             NumMethod::Abs => self.b.ins().fabs(a),
@@ -411,13 +381,13 @@ impl Em<'_, '_> {
             NumMethod::IsNan => self.b.ins().fcmp(FloatCC::Unordered, a, a),
             NumMethod::Clamp => self.float_clamp(a, args[1], args[2], pc),
             NumMethod::Floor | NumMethod::Ceil | NumMethod::Round => {
-                let slot = match m {
-                    NumMethod::Floor => sl.floor,
-                    NumMethod::Ceil => sl.ceil,
-                    _ => sl.round,
+                let kind = match m {
+                    NumMethod::Floor => RoundKind::Floor,
+                    NumMethod::Ceil => RoundKind::Ceil,
+                    _ => RoundKind::Round,
                 };
                 let wide = self.b.ins().fpromote(F64, a);
-                let r = self.table_f1(slot, wide);
+                let r = self.float_round(kind, wide);
                 let r = self.b.ins().fdemote(F32, r);
                 // A `nan` does not go through the widening (which would make a signaling one
                 // quiet): `libm::floorf` and `ceilf` give it back as it is, `roundf` makes it
@@ -432,7 +402,9 @@ impl Em<'_, '_> {
                 };
                 self.b.ins().select(nan, kept, r)
             }
-            NumMethod::Min | NumMethod::Max => self.f32_min_max(m == NumMethod::Min, a, args[1]),
+            NumMethod::Min | NumMethod::Max => {
+                self.float_min_max(m == NumMethod::Min, a, args[1], true)
+            }
             other => unreachable!("the analysis refused {other:?} on an f32"),
         }
     }

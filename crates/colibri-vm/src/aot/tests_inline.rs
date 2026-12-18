@@ -885,13 +885,13 @@ fn what_a_program_is_charged_does_not_depend_on_inlining() {
 #[test]
 fn the_bound_of_inlined_code_is_of_the_code_that_is_left() {
     // `top` calls `small` (inlined) and `big` (a frame of several KiB, kept out of line by its
-    // size); `small` calls the table (`floor`).
+    // size); `small` calls the table (`sin`; `floor` is in line, row 20).
     let src = format!(
         "{}{}",
         super::tests::wide_function("big", 600),
         r#"
 fn small(x: float) -> float {
-    return x.floor() + 1.0
+    return x.sin() + 1.0
 }
 fn top(x: float) -> float {
     return small(x) + big(x)

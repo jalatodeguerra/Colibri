@@ -1302,9 +1302,10 @@ fn every_math_op_is_the_libm_function_bit_for_bit() {
     assert!(h.compiled.stack.bound >= super::RUNTIME_STACK);
 }
 
-/// The float methods: the rounding ones through the table (never Cranelift's own, which is a
-/// libcall on the baseline), `sqrt` and `abs` as instructions, `min`/`max` by the rule of design 4,
-/// `clamp` with its fault.
+/// The float methods: the rounding ones in line (the `libm` algorithm on the bits or `frint*`,
+/// never Cranelift's own `floor` on x86-64, which is a libcall on the baseline: row 20,
+/// `tests_round`), `sqrt` and `abs` as instructions, `min`/`max` by the rule of design 4, `clamp`
+/// with its fault.
 #[test]
 fn float_methods_are_the_interpreters_bit_for_bit() {
     let src = r#"
@@ -2089,7 +2090,7 @@ fn mid(x: float) -> float {
 }
 @realtime
 fn rounds(x: float) -> float {
-    return x.floor() + mid(x)
+    return x.sin() + mid(x)
 }
 @realtime
 fn top(x: float) -> float {
@@ -2118,7 +2119,7 @@ fn top2(x: float) -> float {
     // `top` calls `mid` -> `leaf` and `big`: the deeper of the two paths, no table in it.
     let deepest = f("top") + (f("mid") + f("leaf")).max(f("big") + f("big_one"));
     assert_eq!(bound_of("top"), deepest);
-    // `rounds` calls the table (`floor`): the run-time functions below its frame are counted,
+    // `rounds` calls the table (`sin`; `floor` is in line): the run-time functions below its frame are counted,
     // and the path through `mid` is shorter than that allowance.
     let below = (f("mid") + f("leaf")).max(super::RUNTIME_STACK);
     assert_eq!(bound_of("top2"), f("top2") + f("rounds") + below);

@@ -13,6 +13,7 @@ use colibri_rt_abi::{FAULT_BOUNDS, FAULT_FROZEN_WRITE, FAULT_NONE, FAULT_OVERFLO
 
 use super::diff::{Report, Spec, run_program};
 use super::harness::Setup;
+use super::lower::RoundMode;
 use super::tests::{Arg, Harness, Outcome, contents};
 use super::{INLINE_MAX, Options};
 
@@ -24,9 +25,17 @@ fn floats_across_calls() -> bool {
 }
 
 fn opts(promote: bool, inline: u16) -> Options {
+    opts_round(promote, inline, RoundMode::Auto)
+}
+
+/// [`opts`] with a lowering of the rounding functions and `min`/`max` (row 20): `Table` is the
+/// calls of rows 19 and before, which is what the tests of the pure-call exemption of those slots
+/// need, as the default has none.
+fn opts_round(promote: bool, inline: u16, round: RoundMode) -> Options {
     Options {
         promote,
         inline,
+        round,
         ..Options::default()
     }
 }
@@ -69,11 +78,22 @@ fn fields_in(r: &Report, f: &str) -> u32 {
 }
 
 fn run_ways(what: &str, src: &str, roots: &[&str], makers: &[&str], setup: fn() -> Setup) -> Ways {
+    run_ways_round(what, src, roots, makers, setup, RoundMode::Auto)
+}
+
+fn run_ways_round(
+    what: &str,
+    src: &str,
+    roots: &[&str],
+    makers: &[&str],
+    setup: fn() -> Setup,
+    round: RoundMode,
+) -> Ways {
     let mut reports = Vec::new();
     for (way, promote, inline) in WAYS {
         let mut spec = Spec::new(roots, makers);
         spec.cap = 300;
-        spec.options = opts(promote, inline);
+        spec.options = opts_round(promote, inline, round);
         let r = run_program(src, &spec, setup());
         r.assert_clean(&format!("{what} ({way})"));
         assert!(r.calls > 0, "{what} ({way}): nothing was called");
@@ -691,37 +711,60 @@ const PURE_ROOTS: [&str; 10] = [
 /// A call of a math wrapper in the loop is no barrier: the fields are promoted, with the calls
 /// left (inlining off) as with them inlined, and the results are the interpreter's, bit for
 /// bit, in every way. A call that writes memory (a buffer kernel) still stops the promotion.
+/// `floor`, `ceil`, `trunc`, `round`, `min` and `max` are calls only in the `Table` lowering
+/// (row 20); the other lowerings have a test of their own below.
 #[test]
 fn a_pure_math_call_in_the_loop_does_not_stop_the_promotion() {
     let floats = floats_across_calls();
-    let w = ways("pure math", PURE_MATH, &PURE_ROOTS, &["mk_osc"]);
-    for r in [w.on(), w.no_inlining(), w.all_inlined()] {
-        // On a target that does not promote floats across a pure call (System V x86-64, where
-        // they would only be spilled) the float fields stay in memory across the call and only the integer counter is promoted: `full` is
-        // the count with the floats, `ints` the integers among them.
-        let want = |full: u32, ints: u32| if floats { full } else { ints };
-        // phase (read, written), inc, gain, out (read, written): 4.
-        assert_eq!(fields_in(r, "sine"), want(4, 0), "{:?}", r.promoted);
-        assert_eq!(fields_in(r, "cos_exp"), want(4, 0), "{:?}", r.promoted);
-        // And the counter.
-        assert_eq!(fields_in(r, "pow_tanh"), want(5, 1), "{:?}", r.promoted);
-        assert_eq!(fields_in(r, "rounding"), want(4, 0), "{:?}", r.promoted);
-        assert_eq!(fields_in(r, "min_max"), want(4, 0), "{:?}", r.promoted);
-        // `inc` is read, `gain` is not.
-        assert_eq!(fields_in(r, "remainder"), want(3, 0), "{:?}", r.promoted);
-        assert_eq!(fields_in(r, "everything"), want(5, 1), "{:?}", r.promoted);
-        // The faulting loop has its fields promoted too (and the counter): the stores stay.
-        assert_eq!(
-            fields_in(r, "overflow_after_math"),
-            want(4, 1),
-            "{:?}",
-            r.promoted
+    for round in [RoundMode::Table, RoundMode::Auto] {
+        let w = run_ways_round(
+            "pure math",
+            PURE_MATH,
+            &PURE_ROOTS,
+            &["mk_osc"],
+            Setup::default,
+            round,
         );
-        // `o` and `p` may be one object: `Osc.phase` is read and written through `p` only, `out`
-        // and `inc` through `o` only.
-        assert_eq!(fields_in(r, "two_objects"), want(3, 0), "{:?}", r.promoted);
-        // A call that writes memory (a buffer kernel) is still a barrier.
-        assert_eq!(fields_in(r, "kernel_in_loop"), 0, "{:?}", r.promoted);
+        for r in [w.on(), w.no_inlining(), w.all_inlined()] {
+            // On a target that does not promote floats across a pure call (System V x86-64, where
+            // they would only be spilled) the float fields stay in memory across the call and only
+            // the integer counter is promoted: `full` is the count with the floats, `ints` the
+            // integers among them. A loop with no call left has all of them on every target.
+            let want = |full: u32, ints: u32| if floats { full } else { ints };
+            let no_call = |full: u32| if round == RoundMode::Auto { full } else { 0 };
+            // phase (read, written), inc, gain, out (read, written): 4.
+            assert_eq!(fields_in(r, "sine"), want(4, 0), "{:?}", r.promoted);
+            assert_eq!(fields_in(r, "cos_exp"), want(4, 0), "{:?}", r.promoted);
+            // And the counter.
+            assert_eq!(fields_in(r, "pow_tanh"), want(5, 1), "{:?}", r.promoted);
+            assert_eq!(
+                fields_in(r, "rounding"),
+                want(4, 0).max(no_call(4)),
+                "{round:?}: {:?}",
+                r.promoted
+            );
+            assert_eq!(
+                fields_in(r, "min_max"),
+                want(4, 0).max(no_call(4)),
+                "{round:?}: {:?}",
+                r.promoted
+            );
+            // `inc` is read, `gain` is not.
+            assert_eq!(fields_in(r, "remainder"), want(3, 0), "{:?}", r.promoted);
+            assert_eq!(fields_in(r, "everything"), want(5, 1), "{:?}", r.promoted);
+            // The faulting loop has its fields promoted too (and the counter): the stores stay.
+            assert_eq!(
+                fields_in(r, "overflow_after_math"),
+                want(4, 1),
+                "{:?}",
+                r.promoted
+            );
+            // `o` and `p` may be one object: `Osc.phase` is read and written through `p` only,
+            // `out` and `inc` through `o` only.
+            assert_eq!(fields_in(r, "two_objects"), want(3, 0), "{:?}", r.promoted);
+            // A call that writes memory (a buffer kernel) is still a barrier.
+            assert_eq!(fields_in(r, "kernel_in_loop"), 0, "{:?}", r.promoted);
+        }
     }
 }
 
@@ -790,17 +833,30 @@ fn every_math_function_the_source_reaches_is_a_pure_call() {
     );
     let mut roots: Vec<&str> = bodies.iter().map(|(n, _)| n.as_str()).collect();
     roots.push("rem32");
-    let w = ways("every pure call", &src, &roots, &["mk_osc"]);
-    for r in [w.on(), w.no_inlining()] {
-        for f in &roots {
-            // phase and gain are read, out is read and written; `rem32`: h and out. All are
-            // floats: none where floats are not promoted across a call.
-            let want = match (floats_across_calls(), *f == "rem32") {
-                (false, _) => 0,
-                (true, true) => 2,
-                (true, false) => 3,
-            };
-            assert_eq!(fields_in(r, f), want, "{f}: {:?}", r.promoted);
+    // The `Table` lowering has a call for every slot of the list; the default has none for
+    // `floor`, `ceil`, `trunc`, `round`, `min` and `max`, which are promoted on every target.
+    for round in [RoundMode::Table, RoundMode::Auto] {
+        let w = run_ways_round(
+            "every pure call",
+            &src,
+            &roots,
+            &["mk_osc"],
+            Setup::default,
+            round,
+        );
+        for r in [w.on(), w.no_inlining()] {
+            for f in &roots {
+                // phase and gain are read, out is read and written; `rem32`: h and out. All are
+                // floats: none where floats are not promoted across a call.
+                let inline = round == RoundMode::Auto
+                    && ["u_trunc", "u_floor", "u_ceil", "u_round", "b_min", "b_max"].contains(f);
+                let want = match (floats_across_calls() || inline, *f == "rem32") {
+                    (false, _) => 0,
+                    (true, true) => 2,
+                    (true, false) => 3,
+                };
+                assert_eq!(fields_in(r, f), want, "{round:?} {f}: {:?}", r.promoted);
+            }
         }
     }
 }

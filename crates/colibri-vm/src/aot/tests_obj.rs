@@ -205,7 +205,8 @@ fn process(v: Voice, buf: List[float]) {
 
 /// The vector loops (`SliceMut[f32]` and `Buffer[float]`, with the vectorizer) and the float
 /// methods whose instruction needs SSE4.1 on x86-64 (`floor`, `ceil`, `round`, `trunc` of the
-/// baseline are libcalls in Cranelift; the compiler reaches them through the table).
+/// baseline are libcalls in Cranelift; the compiler has them in line, as integer operations on
+/// the bits there, row 20).
 const LOOPS: &str = r#"
 fn gain64(b: Buffer[float], g: float) { for i in 0..b.len() { b[i] = b[i] * g } }
 fn gain32(b: SliceMut[f32], g: float) { for i in 0..b.len() { b[i] = f32(float(b[i]) * g) } }
@@ -857,7 +858,7 @@ fn control_an_outline_stack_probe_is_an_undefined_symbol() {
 fn control_a_cranelift_libcall_is_an_undefined_symbol() {
     // On the SSE2 baseline `floor` is a call of the C library's `floor`; with SSE4.1 it is one
     // instruction. That is why the baseline is what the objects are built for and why the
-    // compiler reaches the rounding functions through the table.
+    // compiler does not use Cranelift's `floor` there (row 20: integer operations on the bits).
     let make = |isa_flags: &[&str]| {
         let mut m = raw_module(Target::X86_64LinuxGnu, &INLINE, isa_flags, false);
         let sig = sig_f64(&m);
