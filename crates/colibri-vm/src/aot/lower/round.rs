@@ -60,9 +60,11 @@
 //!   apart.
 //! * otherwise `a` and `b`, two compare-and-selects of that kind, `a` falling to `y` and `b` to
 //!   `x` when the compare is false (a NaN, or equal). With no NaN and distinct operands `a == b`
-//!   is the answer; with equal operands `b` (which is `x`) when its sign is the one the rule
-//!   wants (negative for `min`, positive for `max`) and `a` (`y`) otherwise; a NaN `x` gives `a`,
-//!   a NaN `y` gives `b`. The selects of the end are on integers (conditional moves, no branch on
+//!   is the answer; with equal operands `a | b` (`min`) or `a & b` (`max`) of the bits on
+//!   x86-64, which is the zero of the rule's sign for two zeros and the number itself otherwise,
+//!   and on aarch64 `b` (which is `x`) when its sign is the one the rule wants (negative for
+//!   `min`, positive for `max`) and `a` (`y`) otherwise (see below); a NaN `x` gives `a`, a NaN
+//!   `y` gives `b`. The selects of the end are on integers (conditional moves, no branch on
 //!   data).
 //!
 //! # Subnormals under `FZ` and `DAZ`
@@ -74,8 +76,9 @@
 //! of the bits ([`Em::subnormal_round`]); `trunc` and `round` of a subnormal are its zero anyway.
 //! So the rounding functions are `libm`'s in that environment too, as the table's wrappers were.
 //! `min` and `max` compare there as every float operation does, a subnormal as a zero, as the
-//! wrappers did: the result is the operand the rule picks for those zeros, or (`minsd` and
-//! `maxsd` under `DAZ`) that zero itself; never bits of both operands.
+//! wrappers did: the result is the operand the rule picks for those zeros (aarch64's `fcsel`
+//! keeps the bits, so equal operands are chosen by the sign there, not combined), or (`minsd`
+//! and `maxsd` under `DAZ`) that zero itself; never bits of both operands.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I32, I64};
@@ -140,6 +143,13 @@ impl RoundLowering {
         } else {
             RoundLowering::Table
         }
+    }
+
+    /// Whether the compare-and-selects of `min` and `max` give an operand as the compare read it
+    /// (a subnormal as a zero under `DAZ`): x86-64, where they are `minsd` and `maxsd`
+    /// (`Em::select_flushes`).
+    pub(in crate::aot) fn select_flushes(isa: &dyn TargetIsa) -> bool {
+        isa.triple().architecture.to_string().starts_with("x86_64")
     }
 
     /// The lowering for `isa` under the test option `mode`.
@@ -422,14 +432,24 @@ impl Em<'_, '_> {
         let int = if single { I32 } else { I64 };
         let ia = self.b.ins().bitcast(int, MemFlagsData::new(), a);
         let ib = self.b.ins().bitcast(int, MemFlagsData::new(), b);
-        // Equal: `x` (which is `b`) when it has the sign the rule wants, else `y` (`a`). Not
-        // `a | b` (`min`) or `a & b`, which is the same for two zeros but, where a compare reads
-        // a subnormal as a zero (`FZ` on aarch64, design 3.6), gives bits of neither operand.
-        let x_negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, ib, 0);
-        let both = if min {
-            self.b.ins().select(x_negative, ib, ia)
-        } else {
-            self.b.ins().select(x_negative, ia, ib)
+        // Equal operands: `a | b` (`min`) or `a & b` (`max`) is the zero of the rule's sign for
+        // two zeros and the number itself otherwise. Where a compare reads a subnormal as a
+        // zero (`DAZ`, `FZ`: design 3.6) two different subnormals are equal too: x86-64's
+        // `minsd` and `maxsd` give them as the zeros they were read as, so the combination is
+        // still a zero of the rule's sign, but aarch64's `fcsel` gives their bits, which `|`
+        // would mix: there `x` (which is `b`) when it has the sign the rule wants, else `y`
+        // (`a`), one more instruction (8 % of a clip on x86-64, where it is not needed).
+        let both = match (self.select_flushes, min) {
+            (true, true) => self.b.ins().bor(ia, ib),
+            (true, false) => self.b.ins().band(ia, ib),
+            (false, _) => {
+                let x_negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, ib, 0);
+                if min {
+                    self.b.ins().select(x_negative, ib, ia)
+                } else {
+                    self.b.ins().select(x_negative, ia, ib)
+                }
+            }
         };
         let x_nan = self.b.ins().fcmp(FloatCC::Unordered, x, x);
         let y_nan = self.b.ins().fcmp(FloatCC::Unordered, y, y);

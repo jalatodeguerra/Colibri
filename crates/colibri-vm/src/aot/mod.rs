@@ -1098,6 +1098,7 @@ pub fn compile_with<M: Module>(
             em.tsan = options.tsan;
             em.promote = options.promote && !options.tsan;
             em.round = lower::round_lowering(module.isa(), options);
+            em.select_flushes = lower::select_flushes(module.isa());
             em.tsan_entry();
             if roots.contains(&f) {
                 for (t, v) in narrow {

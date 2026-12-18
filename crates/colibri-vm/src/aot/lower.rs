@@ -224,6 +224,10 @@ pub(super) struct Em<'a, 'b> {
     /// How `floor`, `ceil`, `trunc`, `round`, `min` and `max` of floats are lowered (see
     /// [`round`]).
     pub round: round::RoundLowering,
+    /// Whether a float compare-and-select gives the operand as the compare read it, a subnormal
+    /// as a zero under `DAZ` (x86-64's `minsd` and `maxsd`); `min` and `max` combine the bits
+    /// of equal operands only then (see [`round`]).
+    pub select_flushes: bool,
     /// Whether any call through the table was emitted (the stack bound counts the run-time
     /// functions below a frame that made one).
     pub table_used: bool,
@@ -278,6 +282,11 @@ pub enum Mutation {
     MathNotPure,
 }
 
+/// Whether `min` and `max` may combine the bits of equal operands on `isa` ([`Em::select_flushes`]).
+pub(super) fn select_flushes(isa: &dyn cranelift_codegen::isa::TargetIsa) -> bool {
+    round::RoundLowering::select_flushes(isa)
+}
+
 /// How the rounding functions and `min` and `max` of floats are lowered for `isa` under `options`.
 pub(super) fn round_lowering(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
@@ -323,6 +332,7 @@ impl<'a, 'b> Em<'a, 'b> {
             tsan: false,
             promote: false,
             round: round::RoundLowering::Table,
+            select_flushes: false,
             table_used: false,
             vectorize: true,
             vectorized: Vec::new(),

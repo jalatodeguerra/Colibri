@@ -984,6 +984,49 @@ fn rounding_and_min_max_under_flush_to_zero_keep_the_rule() {
                 .collect();
             assert!(bad.is_empty(), "{mode:?} {name} under FZ: {bad:?}");
         }
+        // The same for `f32` (the pair form on 32 bits).
+        let he = harness(mode, EDGE_SRC, &EDGE_ROOTS);
+        let flushed32 = |x: u32| {
+            if x & 0x7f80_0000 == 0 {
+                x & 0x8000_0000
+            } else {
+                x
+            }
+        };
+        let small: Vec<u32> = [0u32, 1, 2, 3, 0x7f_ffff, 0x80_0000, 0x3f00_0000]
+            .into_iter()
+            .flat_map(|b| [b, b | 0x8000_0000])
+            .chain([0x7fc0_0001, 0xffa0_0001])
+            .collect();
+        for name in ["s_min", "s_max"] {
+            for &x in &small {
+                for &y in &small {
+                    let args = [Arg::F32(f32::from_bits(x)), Arg::F32(f32::from_bits(y))];
+                    let call = he.prepare(name, &args);
+                    let mut io = he.new_io();
+                    let out = with_flush_to_zero(|| he.run_prepared(&call, &mut io));
+                    let Outcome::F32(g) = out else {
+                        panic!("{name}: {out:?}")
+                    };
+                    // The language's rule (`colibri_core::num`'s `fmin32`, `fmax32`) on the
+                    // operands as the environment reads them.
+                    let (fx, fy) = (f32::from_bits(flushed32(x)), f32::from_bits(flushed32(y)));
+                    let min = name == "s_min";
+                    let x_wins = if fx.is_nan() {
+                        false
+                    } else if fy.is_nan() || fx != fy {
+                        fy.is_nan() || (fx < fy) == min
+                    } else {
+                        fx.is_sign_negative() == min
+                    };
+                    let want = flushed32(if x_wins { x } else { y });
+                    assert!(
+                        [x, y, flushed32(x), flushed32(y)].contains(&g) && flushed32(g) == want,
+                        "{mode:?} {name}({x:#010x}, {y:#010x}) under FZ: {g:#010x}"
+                    );
+                }
+            }
+        }
         let hs = harness(mode, F32_SRC, &["n_floor", "n_ceil", "n_round"]);
         for (name, want) in [
             ("n_floor", libm::floorf as fn(f32) -> f32),
