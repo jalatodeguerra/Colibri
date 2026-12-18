@@ -806,6 +806,84 @@ fn every_math_function_the_source_reaches_is_a_pure_call() {
     }
 }
 
+/// The pure slots are exactly the slots of the table's float wrappers. Each entry of
+/// `promote::PURE_SLOTS` holds, in the table the runtime fills, a function of the type
+/// `extern "C" fn(f64) -> f64` or `fn(f64, f64) -> f64` of `rt.rs` (the types are checked by the
+/// compiler here, the addresses against the table); every other slot of the table (`gcd`, which
+/// takes the `IoBlock`, the kernels, the hooks) is not in the list; and every slot the lowering
+/// calls as pure (`table_f1` and `table_f2`, the numbers of the layout) is in it.
+#[test]
+fn the_pure_slots_are_the_float_wrappers_of_the_table_and_no_other_slot() {
+    use super::promote::{PURE_SLOTS, is_pure_slot};
+    use colibri_rt_abi::rt::*;
+    use colibri_rt_abi::slot;
+    let unary: [(u32, extern "C" fn(f64) -> f64); 20] = [
+        (slot::SIN, rt_sin),
+        (slot::COS, rt_cos),
+        (slot::TAN, rt_tan),
+        (slot::ASIN, rt_asin),
+        (slot::ACOS, rt_acos),
+        (slot::ATAN, rt_atan),
+        (slot::SINH, rt_sinh),
+        (slot::COSH, rt_cosh),
+        (slot::TANH, rt_tanh),
+        (slot::EXP, rt_exp),
+        (slot::EXP2, rt_exp2),
+        (slot::LN, rt_ln),
+        (slot::LOG2, rt_log2),
+        (slot::LOG10, rt_log10),
+        (slot::CBRT, rt_cbrt),
+        (slot::TRUNC, rt_trunc),
+        (slot::FLOOR, rt_floor),
+        (slot::CEIL, rt_ceil),
+        (slot::NEAREST, rt_nearest),
+        (slot::ROUND, rt_round),
+    ];
+    let binary: [(u32, extern "C" fn(f64, f64) -> f64); 7] = [
+        (slot::ATAN2, rt_atan2),
+        (slot::POW, rt_pow),
+        (slot::HYPOT, rt_hypot),
+        (slot::FMIN, rt_fmin),
+        (slot::FMAX, rt_fmax),
+        (slot::FMOD, rt_fmod),
+        (slot::LOG, rt_log),
+    ];
+    let wrappers: std::collections::BTreeMap<u32, *const ()> = unary
+        .iter()
+        .map(|(s, f)| (*s, *f as *const ()))
+        .chain(binary.iter().map(|(s, f)| (*s, *f as *const ())))
+        .collect();
+    assert_eq!(wrappers.len(), unary.len() + binary.len(), "a slot twice");
+    let mut b = RtTableBuilder::new();
+    b.with_math().with_buffers();
+    let table = b.finish();
+    for s in 0..slot::HOST {
+        match wrappers.get(&s) {
+            Some(f) => {
+                assert!(
+                    is_pure_slot(s),
+                    "the float wrapper of slot {s} is not in the list"
+                );
+                assert_eq!(table.get(s), *f, "slot {s} of the table");
+            }
+            None => assert!(!is_pure_slot(s), "slot {s} is listed pure"),
+        }
+    }
+    assert_eq!(PURE_SLOTS.len(), wrappers.len());
+    assert!(!is_pure_slot(slot::GCD) && !table.get(slot::GCD).is_null());
+    // The slots of the layout the lowering passes to `table_f1` and `table_f2`.
+    let sl = super::contract::Contract::running()
+        .expect("the layout")
+        .slots;
+    let wrapped = [
+        sl.floor, sl.ceil, sl.round, sl.fmin, sl.fmax, sl.fmod, sl.log,
+    ];
+    for s in sl.math.iter().chain(&wrapped) {
+        assert!(is_pure_slot(*s), "slot {s}");
+    }
+    assert!(!is_pure_slot(sl.gcd) && !is_pure_slot(sl.buf_fill) && !is_pure_slot(sl.host));
+}
+
 const PURE_NEXT_TO_BARRIER: &str = r#"
 class Proc { level: Atomic[float], out: Ring[int], x: float, n: int }
 fn make_proc() -> Proc {
@@ -1787,26 +1865,53 @@ mod pass {
         indirect_call_of(F64, make)
     }
 
-    /// [`indirect_call`] on a field of type `ty` (`F64` or `I64`).
+    /// [`indirect_call`] on a field of type `ty` (`F64` or `I64`); the call is always of an
+    /// `f64 -> f64` function (an integer field goes through a conversion).
     fn indirect_call_of(
         ty: cranelift_codegen::ir::Type,
         make: impl FnOnce(&mut FunctionBuilder, &Env) -> Value,
     ) -> Context {
-        counted(|b, e| {
+        indirect_call_sig(ty, &[F64], &[F64], make)
+    }
+
+    /// [`indirect_call_of`] with a call of the signature `params -> returns` (an argument of
+    /// another type than the field's is the field's address).
+    fn indirect_call_sig(
+        ty: cranelift_codegen::ir::Type,
+        params: &[cranelift_codegen::ir::Type],
+        returns: &[cranelift_codegen::ir::Type],
+        make: impl FnOnce(&mut FunctionBuilder, &Env) -> Value,
+    ) -> Context {
+        let (params, returns) = (params.to_vec(), returns.to_vec());
+        counted(move |b, e| {
             let fl = tagged(b, field(0));
             let v = b.ins().load(ty, fl, e.o, 8);
             let callee = make(b, e);
             let sig = b.func.import_signature({
                 let mut s = Signature::new(CallConv::SystemV);
-                s.params.push(AbiParam::new(ty));
-                s.returns.push(AbiParam::new(ty));
+                s.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+                s.returns.extend(returns.iter().map(|t| AbiParam::new(*t)));
                 s
             });
-            let call = b.ins().call_indirect(sig, callee, &[v]);
-            let r = b.inst_results(call)[0];
+            let x = if ty == F64 {
+                v
+            } else {
+                b.ins().fcvt_from_sint(F64, v)
+            };
+            let args: Vec<Value> = params
+                .iter()
+                .map(|t| if *t == F64 { x } else { e.o })
+                .collect();
+            let call = b.ins().call_indirect(sig, callee, &args);
+            let r = match b.inst_results(call).first().copied() {
+                Some(r) if b.func.dfg.value_type(r) == F64 => r,
+                Some(r) => b.ins().fcvt_from_sint(F64, r),
+                None => x,
+            };
             let w = if ty == F64 {
                 b.ins().fadd(v, r)
             } else {
+                let r = b.ins().fcvt_to_sint_sat(I64, r);
                 b.ins().iadd(v, r)
             };
             b.ins().store(fl, w, e.o, 8);
@@ -1953,6 +2058,41 @@ mod pass {
             let before = loads_in_loops(&ctx);
             assert_eq!(promote(&mut ctx), Stats::default(), "{what}");
             assert_eq!(loads_in_loops(&ctx), before, "{what}: the loads stay");
+        }
+    }
+
+    /// The pointer of the call is tagged pure, but the function it calls takes or gives
+    /// something that is not a float (an address, the `IoBlock`, an integer): a barrier. Only a
+    /// function of floats to floats is exempt, whatever the tag says.
+    #[test]
+    fn a_pure_tagged_call_of_a_function_that_is_not_floats_to_floats_is_a_barrier() {
+        // Windows x64, where a float field is promoted across a pure call too.
+        let isa = isa_of("x86_64-pc-windows-msvc");
+        for (what, params, returns) in [
+            ("an address and a float in", &[I64, F64][..], &[F64][..]),
+            ("only an address in", &[I64][..], &[F64][..]),
+            ("an integer out", &[F64][..], &[I64][..]),
+            ("nothing out", &[F64][..], &[][..]),
+            ("two out", &[F64][..], &[F64, F64][..]),
+        ] {
+            for ty in [F64, I64] {
+                let mut ctx = indirect_call_sig(ty, params, returns, pure_pointer);
+                let before = loads_in_loops(&ctx);
+                assert_eq!(
+                    promote_for(&mut ctx, &*isa),
+                    Stats::default(),
+                    "{what}, field {ty}"
+                );
+                assert_eq!(loads_in_loops(&ctx), before, "{what}: the loads stay");
+            }
+        }
+        // The control: the same loops with an `f64 -> f64` or `(f64, f64) -> f64` call are
+        // promoted.
+        for params in [&[F64][..], &[F64, F64][..]] {
+            for ty in [F64, I64] {
+                let mut ctx = indirect_call_sig(ty, params, &[F64], pure_pointer);
+                assert_eq!(promote_for(&mut ctx, &*isa), ONE, "{params:?}, field {ty}");
+            }
         }
     }
 

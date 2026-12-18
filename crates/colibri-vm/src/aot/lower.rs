@@ -768,6 +768,12 @@ impl<'a, 'b> Em<'a, 'b> {
         args: &[Value],
         pure: bool,
     ) -> Option<Value> {
+        // Only a slot of a pure wrapper is ever tagged, whatever the caller says.
+        debug_assert!(
+            !pure || promote::is_pure_slot(slot),
+            "slot {slot} is not a pure math wrapper"
+        );
+        let pure = pure && promote::is_pure_slot(slot);
         #[cfg(test)]
         let pure = pure && self.mutation != Mutation::MathNotPure;
         let ro = flags().with_readonly(true);

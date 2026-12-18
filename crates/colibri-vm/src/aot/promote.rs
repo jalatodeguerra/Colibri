@@ -107,9 +107,14 @@
 //! of one or two `float`s that returns a `float`), and says so by tagging the load of the
 //! function pointer out of the table with [`PURE_CALL`]. The pass looks at the callee of each
 //! `call_indirect`: only an instruction whose callee is *directly* the result of a load with that
-//! tag is exempt. Anything else (a `call`, a `call_indirect` of any other callee, an untagged
-//! pointer, a pointer that went through an arithmetic instruction) stays a barrier. The tag
-//! survives inlining like the others, so a pure call inside an inlined body is still pure.
+//! tag, and whose signature takes only floats and gives one float, is exempt. Anything else (a
+//! `call`, a `call_indirect` of any other callee, an untagged pointer, a pointer that went through
+//! an arithmetic instruction, a tagged pointer called with an address or an integer) stays a
+//! barrier. The tag survives inlining like the others, so a pure call inside an inlined body is
+//! still pure. Two guards keep the tag on the right slots: the lowering tags only a slot of
+//! [`PURE_SLOTS`] (a test checks that list against the table the runtime fills: exactly the
+//! `f64` wrappers), and the signature check above means that even a wrongly tagged call of
+//! `gcd`, a kernel or a shim (each takes the `IoBlock`) would stay a barrier.
 //!
 //! Why such a call may not matter to a promoted field, for each of the wrappers (the list is the
 //! slots `sin cos tan asin acos atan sinh cosh tanh exp exp2 ln log2 log10 cbrt trunc floor ceil
@@ -233,6 +238,24 @@ pub(super) const PURE_CALL: u32 = 5;
 /// The most float fields promoted in one loop that has a pure call, on a target that has callee-saved
 /// float registers (see "Pure calls and the target").
 pub(super) const FLOATS_ACROSS_CALL: usize = 8;
+
+/// The slots of the run-time table whose wrappers are pure (see "Pure calls"): the math range
+/// without `gcd`. The lowering tags a call [`PURE_CALL`] only through one of these, and a test
+/// checks the list against the table the runtime fills (each is an `extern "C" fn(f64) -> f64`
+/// or `fn(f64, f64) -> f64` wrapper, and no other slot is). A new slot is pure only by being
+/// added here, after reading its wrapper.
+pub(super) const PURE_SLOTS: [u32; 27] = {
+    use colibri_rt_abi::slot::*;
+    [
+        SIN, COS, TAN, ASIN, ACOS, ATAN, ATAN2, SINH, COSH, TANH, EXP, EXP2, LN, LOG2, LOG10, POW,
+        HYPOT, CBRT, TRUNC, FLOOR, CEIL, NEAREST, ROUND, FMIN, FMAX, LOG, FMOD,
+    ]
+};
+
+/// Whether `slot` is one of [`PURE_SLOTS`].
+pub(super) fn is_pure_slot(slot: u32) -> bool {
+    PURE_SLOTS.contains(&slot)
+}
 /// The first tag of a class field.
 const FIELD0: u32 = 16;
 
@@ -384,17 +407,31 @@ pub(super) fn strip(func: &mut Function) {
     }
 }
 
-/// Whether `inst` is a `call_indirect` whose callee is the result of a load tagged [`PURE_CALL`]:
-/// a call of a pure math wrapper (see "Pure calls" in the module documentation).
+/// Whether `inst` is a `call_indirect` whose callee is the result of a load tagged [`PURE_CALL`]
+/// and whose arguments and one result are all floats: a call of a pure math wrapper (see "Pure
+/// calls" in the module documentation). The second part makes the argument of "Pure calls"
+/// (no pointer goes in, so no memory can be named) a property of the instruction: a tag on the
+/// pointer of a function that takes the `IoBlock` or any other address would still leave a
+/// barrier.
 fn is_pure_call(func: &Function, inst: Inst) -> bool {
     let InstructionData::CallIndirect {
         opcode: Opcode::CallIndirect,
         args,
-        ..
+        sig_ref,
     } = &func.dfg.insts[inst]
     else {
         return false;
     };
+    let sig = &func.dfg.signatures[*sig_ref];
+    if sig.returns.len() != 1
+        || !sig
+            .params
+            .iter()
+            .chain(&sig.returns)
+            .all(|p| p.value_type.is_float())
+    {
+        return false;
+    }
     let Some(callee) = args.as_slice(&func.dfg.value_lists).first() else {
         return false;
     };
