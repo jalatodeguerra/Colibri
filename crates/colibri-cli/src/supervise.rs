@@ -592,12 +592,35 @@ mod tests {
         // The test process may have been started with `SIGINT` ignored (a non-interactive shell
         // does that to a command it runs with `&`), and `ignore_interrupts` leaves a signal that
         // was ignored at start alone, as it must. Start from the default, as under a test runner
-        // in the foreground, so that the test does not depend on how it was launched.
-        // SAFETY: only sets the disposition of two signals of this process.
-        unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        // in the foreground, so that the test does not depend on how it was launched, and put
+        // back what the process had when the test ends, passed or failed. (No other test of this
+        // binary touches these two signals or `INTERRUPTED`, so running in parallel is no race.)
+        struct Restore([(libc::c_int, libc::sigaction); 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (signal, old) in &self.0 {
+                    // SAFETY: puts back an action that `sigaction` gave.
+                    unsafe {
+                        libc::sigaction(*signal, old, std::ptr::null_mut());
+                    }
+                }
+            }
         }
+        // SAFETY: a zeroed `sigaction` is valid to fill, and `SIG_DFL` is a valid action; the
+        // old actions are written into the array.
+        let _restore = unsafe {
+            let mut default: libc::sigaction = std::mem::zeroed();
+            default.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&raw mut default.sa_mask);
+            let mut saved = [
+                (libc::SIGINT, std::mem::zeroed::<libc::sigaction>()),
+                (libc::SIGTERM, std::mem::zeroed::<libc::sigaction>()),
+            ];
+            for (signal, old) in &mut saved {
+                libc::sigaction(*signal, &default, old);
+            }
+            Restore(saved)
+        };
         ignore_interrupts();
         for signal in [libc::SIGTERM, libc::SIGINT] {
             assert_eq!(take_interrupt(), None);
@@ -623,11 +646,6 @@ mod tests {
             interrupt(&child, caught.unwrap_or_default());
             let status = child.wait().expect("the child ends");
             assert_eq!(status.signal(), Some(signal));
-        }
-        // SAFETY: back to what a test process had.
-        unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
         }
     }
 
