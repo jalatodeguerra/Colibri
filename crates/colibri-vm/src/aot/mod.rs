@@ -54,7 +54,8 @@
 //! add and inlining does not remove; the promotion below does.
 //!
 //! **Promotion of loop-carried fields** (row 17, [`promote`]): in a loop with no call, atomic or
-//! other barrier, a class field that the loop reads is loaded once before the loop and carried in a
+//! other barrier (a call of a pure math wrapper, `sin`, `floor`, `min` and the like, is no
+//! barrier, row 19), a class field that the loop reads is loaded once before the loop and carried in a
 //! register (the stores stay, write-through, so a fault, a `break`, a `return` and a frozen object
 //! see the memory the unpromoted code leaves), when every access to that field in the loop is
 //! through one loop-invariant object. Off with [`Options::promote`] and in hook mode; the flag is

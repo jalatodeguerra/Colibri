@@ -42,7 +42,8 @@
 //! refuses to touch anything at all (a *barrier*) when the loop contains
 //!
 //! * a call of any kind (a direct call that inlining left, a call through the run-time table:
-//!   the math wrappers, the buffer kernels, the host's shims, the hooks of hook mode),
+//!   the buffer kernels, `math.gcd`, the host's shims, the hooks of hook mode), **except** a
+//!   call of a pure math wrapper (see "Pure calls" below),
 //! * an atomic access or a fence (`Atomic`, `ParamValues`, `Ring`),
 //! * a plain access that the lowering tagged as belonging to the synchronised types
 //!   ([`SYNC`]: the cells of a `BufferSlot`),
@@ -58,6 +59,7 @@
 //! | [`LIST`] | the cells and the guard of a list | a store here cannot be a field |
 //! | [`SYNC`] | the cells of a `BufferSlot`, the slots of a `Ring` | a barrier |
 //! | [`DISPATCH`] | the class id of the receiver of an interface call | its base is a receiver |
+//! | [`PURE_CALL`] | the load of the function pointer of a pure math call | the call is no barrier |
 //! | none, base is the `IoBlock` | the fault record, the budget, the tables | a store here cannot be a field |
 //! | none, other | | a store here is a barrier |
 //!
@@ -95,6 +97,88 @@
 //! pointer of a class of more than two fields), or a load of a reference field that nothing in
 //! the loop stores. Anything else (a list element, a value computed in the loop) makes the field
 //! unpromotable.
+//!
+//! # Pure calls
+//!
+//! A DSP loop calls `sin` or `exp` next to its fields, and a call is a barrier, so the fields
+//! of that loop stayed in memory. A call is *not* a barrier when it is a call through the
+//! run-time table of one of the math wrappers that read and write no memory of the program. The
+//! lowering decides, at the one place that emits them (`table_f1` and `table_f2`, for a function
+//! of one or two `float`s that returns a `float`), and says so by tagging the load of the
+//! function pointer out of the table with [`PURE_CALL`]. The pass looks at the callee of each
+//! `call_indirect`: only an instruction whose callee is *directly* the result of a load with that
+//! tag, and whose signature takes only floats and gives one float, is exempt. Anything else (a
+//! `call`, a `call_indirect` of any other callee, an untagged pointer, a pointer that went through
+//! an arithmetic instruction, a tagged pointer called with an address or an integer) stays a
+//! barrier. The tag survives inlining like the others, so a pure call inside an inlined body is
+//! still pure. Two guards keep the tag on the right slots: the lowering tags only a slot of
+//! [`PURE_SLOTS`] (a test checks that list against the table the runtime fills: exactly the
+//! `f64` wrappers), and the signature check above means that even a wrongly tagged call of
+//! `gcd`, a kernel or a shim (each takes the `IoBlock`) would stay a barrier.
+//!
+//! Why such a call may not matter to a promoted field, for each of the wrappers (the list is the
+//! slots `sin cos tan asin acos atan sinh cosh tanh exp exp2 ln log2 log10 cbrt trunc floor ceil
+//! nearest round atan2 pow hypot fmin fmax fmod log` of `colibri_rt_abi::slot`, the ones of
+//! `rt_*` in `colibri-rt-abi/src/rt.rs`):
+//!
+//! * the function is `extern "C" fn(f64) -> f64` or `fn(f64, f64) -> f64`: it has **no pointer
+//!   argument**, and in particular it is not given the `IoBlock`, so it has no way to name the
+//!   program's memory, to write a fault record or to read the budget;
+//! * its body is a function of the `libm` crate (or a comparison chain, `rt_fmin`/`rt_fmax`) on
+//!   the arguments: no allocation, no global, no lock, no system call. `libm`'s tables are
+//!   constants it owns. The result depends on the arguments only, so it cannot depend on a
+//!   promoted field except through them;
+//! * it cannot fault: there is no fault code to write and the lowering emits no
+//!   `complete_fault_if_any` after it. A panic cannot escape an `extern "C"` function (it would
+//!   abort the process, and nothing here panics: see the module documentation of `rt.rs`), so no
+//!   path leaves the loop through such a call;
+//! * the memory is current anyway: the stores stay (write-through), so at the call the memory
+//!   holds exactly what the unpromoted code has written there.
+//!
+//! # Pure calls and the target (floats across a call)
+//!
+//! A promoted field is a value that lives in a register across the loop, and so across the
+//! call. A register that the callee may clobber (caller-saved) cannot keep it: the register
+//! allocator spills it to the stack before the call and reloads it after, in every iteration. For
+//! an `f64` that makes the loop-carried chain go through a stack slot instead of the object.
+//! Which float registers a call leaves alone is a property of the calling convention of the
+//! **target the object is built for** *as Cranelift 0.138 models it* (`isa.triple()` and its
+//! default call convention, the ones of the object, never the host's), and whether a spilled
+//! chain is slower or faster than the object's was measured (`bench_promotion`, shapes (f) to (h),
+//! on x86-64 Linux, Windows x64 and Apple M1 machines):
+//!
+//! | target | float registers a call leaves alone (Cranelift) | measured | a float field across a pure call |
+//! |---|---|---|---|
+//! | x86-64 System V (Linux, macOS) | none | spilled: no gain, 0 to 5 % slower | not promoted (the call acts as a barrier for it) |
+//! | x86-64 Windows | `xmm6`-`xmm15` (10) | kept in registers: (f) 1.14x to 1.02x of Rust | promoted |
+//! | aarch64 | none: AAPCS64 keeps the low halves of `v8`-`v15`, but Cranelift treats every vector register as clobbered at a call (regalloc2 has no partial registers) | spilled, yet faster on Apple M1: (g) 2.0x to 1.5x of Rust, (f) and (h) unchanged | promoted |
+//! | any other | unknown | not measured | not promoted |
+//!
+//! So aarch64 is on the promoting side by measurement, not by its ABI (the disassembly of an
+//! aarch64 object shows every promoted float stored to a stack slot before the call and loaded
+//! after it). Per iteration the promoted loop reloads a stack slot where the unpromoted one
+//! reloads the field block's pointer and the field; why the Apple core gains from that and the
+//! x86-64 ones measured did not was not established. Only one aarch64 core (Apple M1) was
+//! measured; a Linux aarch64 core, or a Cranelift that models the callee-saved halves of
+//! `v8`-`v15`, is a reason to measure again.
+//!
+//! Integer, `bool` and pointer-width fields live in general registers, which every target has
+//! callee-saved ones of (`rbx`, `r12`-`r15` on System V, `x19`-`x28` on aarch64), so they are
+//! promoted across a pure call everywhere. The decision is per field and per loop: a loop with no
+//! pure call promotes as before. Where floats are promoted across a pure call, at most
+//! [`FLOATS_ACROSS_CALL`] (8) of them are, in a loop that has one, in the order of their tags (a
+//! deterministic choice); the rest stay in memory. On Windows x64 that leaves two of the ten
+//! callee-saved `xmm` registers for the loop's own values; on aarch64 it bounds the spill
+//! traffic of an iteration. A simple cap, not a model of the allocator (a loop nested in a
+//! promoted one has a cap of its own).
+//!
+//! What is **not** pure, with the reason: `gcd` (`rt_gcd` takes the `IoBlock` and writes the
+//! fault record on `OVERFLOW`: an effect the caller completes with its own function and line),
+//! the buffer kernels (they write the elements of a buffer and the fault record), every host
+//! shim (arbitrary code with the `IoBlock`), the `SYNC` slot range, the TSan hooks (hook mode
+//! has no pass), and a `call` or a `call_indirect` that the lowering did not tag. A table whose
+//! math slot holds something other than the wrapper of that slot breaks the ABI (design 7.4.5
+//! fixes the contents of the math range) and the object's record.
 //!
 //! # Speculation
 //!
@@ -159,6 +243,30 @@ pub(super) const LIST: u32 = 3;
 /// The tag of the load of the class id of an interface call's receiver (its base is the
 /// receiver: see "Speculation" in the module documentation).
 pub(super) const DISPATCH: u32 = 4;
+/// The tag of the load of the function pointer of a call to a pure math wrapper through the
+/// run-time table (see "Pure calls" in the module documentation).
+pub(super) const PURE_CALL: u32 = 5;
+/// The most float fields promoted in one loop that has a pure call, on a target where floats are
+/// promoted across one (see "Pure calls and the target").
+pub(super) const FLOATS_ACROSS_CALL: usize = 8;
+
+/// The slots of the run-time table whose wrappers are pure (see "Pure calls"): the math range
+/// without `gcd`. The lowering tags a call [`PURE_CALL`] only through one of these, and a test
+/// checks the list against the table the runtime fills (each is an `extern "C" fn(f64) -> f64`
+/// or `fn(f64, f64) -> f64` wrapper, and no other slot is). A new slot is pure only by being
+/// added here, after reading its wrapper.
+pub(super) const PURE_SLOTS: [u32; 27] = {
+    use colibri_rt_abi::slot::*;
+    [
+        SIN, COS, TAN, ASIN, ACOS, ATAN, ATAN2, SINH, COSH, TANH, EXP, EXP2, LN, LOG2, LOG10, POW,
+        HYPOT, CBRT, TRUNC, FLOOR, CEIL, NEAREST, ROUND, FMIN, FMAX, LOG, FMOD,
+    ]
+};
+
+/// Whether `slot` is one of [`PURE_SLOTS`].
+pub(super) fn is_pure_slot(slot: u32) -> bool {
+    PURE_SLOTS.contains(&slot)
+}
 /// The first tag of a class field.
 const FIELD0: u32 = 16;
 
@@ -216,6 +324,21 @@ struct Plan {
     ty: Type,
 }
 
+/// Whether float fields are promoted across a pure call on the target of `isa` (see "Pure calls
+/// and the target"): x86-64 Windows (the floats stay in `xmm6`-`xmm15`) and aarch64 (spilled, but
+/// measured faster). System V x86-64 and any target not listed: no.
+pub(super) fn floats_cross_pure_calls(isa: &dyn cranelift_codegen::isa::TargetIsa) -> bool {
+    use cranelift_codegen::isa::CallConv;
+    let arch = isa.triple().architecture.to_string();
+    if arch.starts_with("aarch64") {
+        true
+    } else if arch.starts_with("x86_64") {
+        isa.default_call_conv() == CallConv::WindowsFastcall
+    } else {
+        false
+    }
+}
+
 /// Runs the pass over the function of `cctx`, which holds tagged accesses (see the module
 /// documentation), and removes the tags.
 ///
@@ -232,6 +355,7 @@ pub(super) fn run(
     cctx.compute_domtree();
     cctx.eliminate_unreachable_code(isa)?;
     cctx.remove_constant_phis(isa)?;
+    let floats_cross = floats_cross_pure_calls(isa);
     let func = &mut cctx.func;
     let mut stats = Stats::default();
     let mut tried: HashSet<Block> = HashSet::new();
@@ -251,7 +375,7 @@ pub(super) fn run(
             break;
         };
         tried.insert(la.loop_header(lp));
-        if let Some(s) = promote_loop(func, &cfg, &la, lp) {
+        if let Some(s) = promote_loop(func, &cfg, &la, lp, floats_cross) {
             stats.loops += 1;
             stats.fields += s.0;
             stats.loads += s.1;
@@ -294,6 +418,45 @@ pub(super) fn strip(func: &mut Function) {
     }
 }
 
+/// Whether `inst` is a `call_indirect` whose callee is the result of a load tagged [`PURE_CALL`]
+/// and whose arguments and one result are all floats: a call of a pure math wrapper (see "Pure
+/// calls" in the module documentation). The second part makes the argument of "Pure calls"
+/// (no pointer goes in, so no memory can be named) a property of the instruction: a tag on the
+/// pointer of a function that takes the `IoBlock` or any other address would still leave a
+/// barrier.
+fn is_pure_call(func: &Function, inst: Inst) -> bool {
+    let InstructionData::CallIndirect {
+        opcode: Opcode::CallIndirect,
+        args,
+        sig_ref,
+    } = &func.dfg.insts[inst]
+    else {
+        return false;
+    };
+    let sig = &func.dfg.signatures[*sig_ref];
+    if sig.returns.len() != 1
+        || !sig
+            .params
+            .iter()
+            .chain(&sig.returns)
+            .all(|p| p.value_type.is_float())
+    {
+        return false;
+    }
+    let Some(callee) = args.as_slice(&func.dfg.value_lists).first() else {
+        return false;
+    };
+    let callee = func.dfg.resolve_aliases(*callee);
+    let ValueDef::Result(def, _) = func.dfg.value_def(callee) else {
+        return false;
+    };
+    matches!(
+        &func.dfg.insts[def],
+        InstructionData::Load { opcode: Opcode::Load, flags, .. }
+            if tag_of(func, *flags) == Some(PURE_CALL)
+    )
+}
+
 fn is_atomic(op: Opcode) -> bool {
     matches!(
         op,
@@ -328,6 +491,8 @@ struct Scan<'a> {
     io: Value,
     /// Something in the loop that stops every promotion in it.
     barrier: bool,
+    /// A pure call in the loop (not a barrier, but see "Pure calls and the target").
+    pure_call: bool,
     accesses: BTreeMap<u32, Vec<Access>>,
     /// The tags stored in the loop.
     stored: BTreeSet<u32>,
@@ -383,7 +548,10 @@ impl Scan<'_> {
                     },
                     d => {
                         let op = d.opcode();
-                        if op.is_call() || is_atomic(op) || op.can_store() {
+                        if op == Opcode::CallIndirect && is_pure_call(f, inst) {
+                            // No memory of the program is read or written, no fault.
+                            self.pure_call = true;
+                        } else if op.is_call() || is_atomic(op) || op.can_store() {
                             self.barrier = true;
                         }
                     }
@@ -537,6 +705,7 @@ fn promote_loop(
     cfg: &ControlFlowGraph,
     la: &LoopAnalysis,
     lp: Loop,
+    floats_cross: bool,
 ) -> Option<(u32, u32)> {
     let header = la.loop_header(lp);
     if func.layout.entry_block() == Some(header) {
@@ -566,6 +735,7 @@ fn promote_loop(
         in_loop: &in_loop,
         io,
         barrier: false,
+        pure_call: false,
         accesses: BTreeMap::new(),
         stored: BTreeSet::new(),
         receivers: Vec::new(),
@@ -589,6 +759,10 @@ fn promote_loop(
             continue;
         }
         let first = accs[0];
+        // A float held across a pure call: only where the target gains from it.
+        if scan.pure_call && first.ty.is_float() && !floats_cross {
+            continue;
+        }
         if accs.iter().any(|a| a.off != first.off || a.ty != first.ty) {
             continue;
         }
@@ -609,6 +783,16 @@ fn promote_loop(
             base,
             off: first.off,
             ty: first.ty,
+        });
+    }
+    if scan.pure_call && floats_cross {
+        let mut floats = 0;
+        plans.retain(|p| {
+            if !p.ty.is_float() {
+                return true;
+            }
+            floats += 1;
+            floats <= FLOATS_ACROSS_CALL
         });
     }
     if plans.is_empty() {

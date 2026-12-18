@@ -692,8 +692,16 @@ In a loop that has no call, atomic or other synchronising operation left in it, 
 the loop reads (the fields of `self`, of a parameter, of a field that is itself an object, but not
 those an interface method reaches through its receiver) is loaded once before the loop and kept in
 a register; every store stays where it is, so a fault, a `break`, a `return` and a frozen object
-behave exactly as without it. The build prints how many fields it promoted, and `--no-promote`
-turns it off (the object, and its program hash, then differ). It is also off with `--tsan`.
+behave exactly as without it. A call of a math function that the compiler makes through the
+run-time table (`sin`, `exp`, `pow`, `floor`, `min`, `max`, the `%` of two floats and the like) is
+not such a call: it reads and writes no object and cannot fault. `math.gcd`, which can fault, the
+buffer operations and the host functions are. Integer and `bool` fields are kept across such a
+call on every target. A `float` or `f32` field is kept across it on Windows x64 (in a register the
+call leaves alone) and on aarch64 (saved to the stack around the call, which measured faster there),
+up to eight floats in a loop; on x86-64 Linux and macOS it stays in memory in such a loop, since it
+would only be saved to the stack, with no gain. The build prints how many fields it promoted, and
+`--no-promote` turns it off (the object, and its program hash, then differ). It is also off with
+`--tsan`.
 
 A realtime host function (from an `--interface` file) is called through a **host shim**, a slot of
 the run-time table the host fills. The build prints each one (`host shim 0 (slot 256): host.gain

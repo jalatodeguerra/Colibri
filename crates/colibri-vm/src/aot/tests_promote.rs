@@ -16,6 +16,13 @@ use super::harness::Setup;
 use super::tests::{Arg, Harness, Outcome, contents};
 use super::{INLINE_MAX, Options};
 
+/// Whether the fields of type float are promoted across a pure math call on the host's target
+/// (`promote`, "Pure calls and the target"). The programs are compiled for the host to be run.
+fn floats_across_calls() -> bool {
+    use cranelift_module::Module;
+    super::promote::floats_cross_pure_calls(super::harness::jit_module().isa())
+}
+
 fn opts(promote: bool, inline: u16) -> Options {
     Options {
         promote,
@@ -577,6 +584,406 @@ fn a_host_shim_in_the_loop_stops_the_promotion() {
     let r = w.on();
     assert_eq!(fields_in(r, "with_shim"), 0, "{:?}", r.promoted);
     assert_eq!(fields_in(r, "with_math"), 2, "{:?}", r.promoted);
+}
+
+// ---- pure math calls (row 19) ----
+
+/// Loops that call the math wrappers of the run-time table next to their fields: the shape of a
+/// synth oscillator. A call of a pure wrapper (no memory, no fault) is no barrier.
+const PURE_MATH: &str = r#"
+class Osc { phase: float, inc: float, gain: float, out: float, n: int }
+fn mk_osc() -> Osc { return Osc { phase: 0.25, inc: 0.0625, gain: 0.5, out: 0.0, n: 1 } }
+fn sine(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out + o.gain * o.phase.sin()
+        o.phase = o.phase + o.inc
+        if o.phase >= 1.0 { o.phase = o.phase - 1.0 }
+    }
+    return o.out
+}
+fn cos_exp(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out * 0.5 + o.phase.cos() + (o.gain * -1.0).exp()
+        o.phase = o.phase + o.inc
+    }
+    return o.out
+}
+fn pow_tanh(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out + (o.phase + 1.0).pow(o.gain).tanh()
+        o.phase = o.phase + o.inc
+        o.n = o.n + 1
+    }
+    return o.out + float(o.n)
+}
+fn rounding(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        let x = o.phase * 7.0
+        o.out = o.out + x.floor() + (o.gain * 3.0).ceil() - x.round() + x.trunc()
+        o.phase = o.phase + o.inc
+    }
+    return o.out
+}
+fn min_max(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out.min(o.phase * 4.0).max(o.gain - 1.0) + 0.125
+        o.phase = o.phase + o.inc
+    }
+    return o.out
+}
+fn remainder(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.phase = (o.phase + o.inc * 9.0) % 1.0
+        o.out = o.out + o.phase
+    }
+    return o.out
+}
+fn everything(o: Osc, trips: int) -> float {
+    for i in 0..trips {
+        let s = o.phase.sin() * o.gain + o.phase.cos().abs().sqrt()
+        let t = (s * 3.0).tanh().atan2(o.gain + 2.0).exp2().ln().log2().log10().cbrt()
+        o.out = o.out * 0.25 + s.hypot(t).sinh().cosh().asin().acos().atan().tan() + (s % 0.75).max(-1.0)
+        o.phase = o.phase + o.inc
+        o.n = o.n + 1
+        if o.n > 40 { break }
+    }
+    return o.out + float(o.n)
+}
+fn kernel_in_loop(o: Osc, b: Buffer[float], trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out + o.phase.sin()
+        b.fill(o.out)
+        o.phase = o.phase + o.inc
+    }
+    return o.out
+}
+fn overflow_after_math(o: Osc, trips: int) -> int {
+    o.n = 1
+    for i in 0..trips {
+        o.out = o.out + o.phase.sin()
+        o.phase = o.phase + o.inc
+        o.n = o.n * 5 + 1
+    }
+    return o.n
+}
+fn two_objects(o: Osc, p: Osc, trips: int) -> float {
+    for i in 0..trips {
+        o.out = o.out + p.phase.sin()
+        p.phase = p.phase + o.inc
+    }
+    return o.out + p.phase
+}
+"#;
+
+const PURE_ROOTS: [&str; 10] = [
+    "sine",
+    "cos_exp",
+    "pow_tanh",
+    "rounding",
+    "min_max",
+    "remainder",
+    "everything",
+    "kernel_in_loop",
+    "overflow_after_math",
+    "two_objects",
+];
+
+/// A call of a math wrapper in the loop is no barrier: the fields are promoted, with the calls
+/// left (inlining off) as with them inlined, and the results are the interpreter's, bit for
+/// bit, in every way. A call that writes memory (a buffer kernel) still stops the promotion.
+#[test]
+fn a_pure_math_call_in_the_loop_does_not_stop_the_promotion() {
+    let floats = floats_across_calls();
+    let w = ways("pure math", PURE_MATH, &PURE_ROOTS, &["mk_osc"]);
+    for r in [w.on(), w.no_inlining(), w.all_inlined()] {
+        // On a target that does not promote floats across a pure call (System V x86-64, where
+        // they would only be spilled) the float fields stay in memory across the call and only the integer counter is promoted: `full` is
+        // the count with the floats, `ints` the integers among them.
+        let want = |full: u32, ints: u32| if floats { full } else { ints };
+        // phase (read, written), inc, gain, out (read, written): 4.
+        assert_eq!(fields_in(r, "sine"), want(4, 0), "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "cos_exp"), want(4, 0), "{:?}", r.promoted);
+        // And the counter.
+        assert_eq!(fields_in(r, "pow_tanh"), want(5, 1), "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "rounding"), want(4, 0), "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "min_max"), want(4, 0), "{:?}", r.promoted);
+        // `inc` is read, `gain` is not.
+        assert_eq!(fields_in(r, "remainder"), want(3, 0), "{:?}", r.promoted);
+        assert_eq!(fields_in(r, "everything"), want(5, 1), "{:?}", r.promoted);
+        // The faulting loop has its fields promoted too (and the counter): the stores stay.
+        assert_eq!(
+            fields_in(r, "overflow_after_math"),
+            want(4, 1),
+            "{:?}",
+            r.promoted
+        );
+        // `o` and `p` may be one object: `Osc.phase` is read and written through `p` only, `out`
+        // and `inc` through `o` only.
+        assert_eq!(fields_in(r, "two_objects"), want(3, 0), "{:?}", r.promoted);
+        // A call that writes memory (a buffer kernel) is still a barrier.
+        assert_eq!(fields_in(r, "kernel_in_loop"), 0, "{:?}", r.promoted);
+    }
+}
+
+/// The state after a fault in a loop with a math call is the interpreter's and the unpromoted
+/// code's: the stores stay, and the call neither reads nor writes the object.
+#[test]
+fn a_fault_after_a_pure_math_call_leaves_the_state_of_the_unpromoted_code() {
+    let names = ["overflow_after_math", "sine", "everything"];
+    let mut on = build(true, INLINE_MAX, PURE_MATH, &names);
+    let mut off = build(false, INLINE_MAX, PURE_MATH, &names);
+    assert!(!on.compiled.promoted.is_empty() && off.compiled.promoted.is_empty());
+    let mut faults = 0;
+    for f in names {
+        for trips in [0, 1, 2, 5, 9, 30, 40, 60] {
+            let (a, b) = (on.make("mk_osc"), on.make("mk_osc"));
+            let c = off.make("mk_osc");
+            let got = on.check_state(f, &Arg::Ref(a), &Arg::Ref(b.clone()), &[Arg::Int(trips)]);
+            let (want, io_off) = off.run_compiled(f, &[Arg::Ref(c.clone()), Arg::Int(trips)]);
+            let d = on.make("mk_osc");
+            let (again, io_on) = on.run_compiled(f, &[Arg::Ref(d), Arg::Int(trips)]);
+            assert_eq!(got, want, "{f}({trips})");
+            assert_eq!(again, want, "{f}({trips})");
+            assert_eq!(contents(&b), contents(&c), "{f}({trips}): the state after");
+            assert_eq!(
+                (io_on.fault.code, io_on.fault.line, io_on.fault.aux),
+                (io_off.fault.code, io_off.fault.line, io_off.fault.aux),
+                "{f}({trips}): the record"
+            );
+            faults += usize::from(io_on.fault.code != FAULT_NONE);
+        }
+    }
+    assert!(faults > 2, "{faults}");
+}
+
+/// Every function of the math range that the source can reach is a pure call, one loop each:
+/// the lowering tags the function pointer of `table_f1` and `table_f2` (and of nothing else), and
+/// a loop with one such call is promoted. The slot list of the module documentation of `promote`.
+#[test]
+fn every_math_function_the_source_reaches_is_a_pure_call() {
+    let unary = [
+        "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "exp2", "ln",
+        "log2", "log10", "cbrt", "trunc", "floor", "ceil", "round",
+    ];
+    let binary = ["atan2", "pow", "hypot", "min", "max"];
+    let mut src = String::from(
+        "class Osc { phase: float, gain: float, out: float, h: f32 }\n\
+         fn mk_osc() -> Osc { return Osc { phase: 0.375, gain: 0.5, out: 0.25, h: f32(0.5) } }\n",
+    );
+    let mut bodies: Vec<(String, String)> = Vec::new();
+    for f in unary {
+        bodies.push((format!("u_{f}"), format!("o.phase.{f}()")));
+    }
+    for f in binary {
+        bodies.push((format!("b_{f}"), format!("o.phase.{f}(o.gain)")));
+    }
+    bodies.push(("m_rem".into(), "(o.phase * 5.0) % o.gain".into()));
+    for (name, e) in &bodies {
+        src.push_str(&format!(
+            "fn {name}(o: Osc, trips: int) -> float {{\n    for i in 0..trips {{\n        \
+             o.out = o.out * 0.5 + {e}\n        o.phase = o.phase + o.gain\n    }}\n    return o.out\n}}\n"
+        ));
+    }
+    src.push_str(
+        "fn rem32(o: Osc, trips: int) -> f32 {\n    for i in 0..trips {\n        \
+         o.h = o.h * f32(1.5) % f32(0.75) + f32(0.25)\n        o.out = o.out + 1.0\n    }\n    return o.h\n}\n",
+    );
+    let mut roots: Vec<&str> = bodies.iter().map(|(n, _)| n.as_str()).collect();
+    roots.push("rem32");
+    let w = ways("every pure call", &src, &roots, &["mk_osc"]);
+    for r in [w.on(), w.no_inlining()] {
+        for f in &roots {
+            // phase and gain are read, out is read and written; `rem32`: h and out. All are
+            // floats: none where floats are not promoted across a call.
+            let want = match (floats_across_calls(), *f == "rem32") {
+                (false, _) => 0,
+                (true, true) => 2,
+                (true, false) => 3,
+            };
+            assert_eq!(fields_in(r, f), want, "{f}: {:?}", r.promoted);
+        }
+    }
+}
+
+/// A helper that calls math functions, inlined into a field loop: the pointer loads of its pure
+/// calls keep their tag through the inliner (Cranelift copies the region with its user id), so
+/// the loop is promoted once the helper is inlined; left as a call, the helper is a barrier.
+#[test]
+fn a_pure_call_inside_an_inlined_helper_is_still_pure() {
+    const SRC: &str = r#"
+class Osc { phase: float, inc: float, n: int }
+fn mk_osc() -> Osc { return Osc { phase: 0.25, inc: 0.0625, n: 0 } }
+fn shaped(x: float) -> float { return x.sin() * 0.5 + (x * 3.0).floor() - x.min(0.5) }
+fn run(o: Osc, trips: int) -> float {
+    let mut acc = 0.0
+    for i in 0..trips {
+        acc = acc + shaped(o.phase)
+        o.phase = o.phase + o.inc
+        o.n = o.n + 1
+    }
+    return acc + float(o.n)
+}
+"#;
+    let w = ways("pure call in a helper", SRC, &["run"], &["mk_osc"]);
+    // `n`, and `phase` and `inc` where floats are promoted across a pure call.
+    let want = 1 + 2 * u32::from(floats_across_calls());
+    assert_eq!(
+        fields_in(w.all_inlined(), "run"),
+        want,
+        "{:?}",
+        w.all_inlined().promoted
+    );
+    assert_eq!(
+        fields_in(w.no_inlining(), "run"),
+        0,
+        "{:?}",
+        w.no_inlining().promoted
+    );
+}
+
+/// The pure slots are exactly the slots of the table's float wrappers. Each entry of
+/// `promote::PURE_SLOTS` holds, in the table the runtime fills, a function of the type
+/// `extern "C" fn(f64) -> f64` or `fn(f64, f64) -> f64` of `rt.rs` (the types are checked by the
+/// compiler here, the addresses against the table); every other slot of the table (`gcd`, which
+/// takes the `IoBlock`, the kernels, the hooks) is not in the list; and every slot the lowering
+/// calls as pure (`table_f1` and `table_f2`, the numbers of the layout) is in it.
+#[test]
+fn the_pure_slots_are_the_float_wrappers_of_the_table_and_no_other_slot() {
+    use super::promote::{PURE_SLOTS, is_pure_slot};
+    use colibri_rt_abi::rt::*;
+    use colibri_rt_abi::slot;
+    let unary: [(u32, extern "C" fn(f64) -> f64); 20] = [
+        (slot::SIN, rt_sin),
+        (slot::COS, rt_cos),
+        (slot::TAN, rt_tan),
+        (slot::ASIN, rt_asin),
+        (slot::ACOS, rt_acos),
+        (slot::ATAN, rt_atan),
+        (slot::SINH, rt_sinh),
+        (slot::COSH, rt_cosh),
+        (slot::TANH, rt_tanh),
+        (slot::EXP, rt_exp),
+        (slot::EXP2, rt_exp2),
+        (slot::LN, rt_ln),
+        (slot::LOG2, rt_log2),
+        (slot::LOG10, rt_log10),
+        (slot::CBRT, rt_cbrt),
+        (slot::TRUNC, rt_trunc),
+        (slot::FLOOR, rt_floor),
+        (slot::CEIL, rt_ceil),
+        (slot::NEAREST, rt_nearest),
+        (slot::ROUND, rt_round),
+    ];
+    let binary: [(u32, extern "C" fn(f64, f64) -> f64); 7] = [
+        (slot::ATAN2, rt_atan2),
+        (slot::POW, rt_pow),
+        (slot::HYPOT, rt_hypot),
+        (slot::FMIN, rt_fmin),
+        (slot::FMAX, rt_fmax),
+        (slot::FMOD, rt_fmod),
+        (slot::LOG, rt_log),
+    ];
+    let wrappers: std::collections::BTreeMap<u32, *const ()> = unary
+        .iter()
+        .map(|(s, f)| (*s, *f as *const ()))
+        .chain(binary.iter().map(|(s, f)| (*s, *f as *const ())))
+        .collect();
+    assert_eq!(wrappers.len(), unary.len() + binary.len(), "a slot twice");
+    let mut b = RtTableBuilder::new();
+    b.with_math().with_buffers();
+    let table = b.finish();
+    for s in 0..slot::HOST {
+        match wrappers.get(&s) {
+            Some(f) => {
+                assert!(
+                    is_pure_slot(s),
+                    "the float wrapper of slot {s} is not in the list"
+                );
+                assert_eq!(table.get(s), *f, "slot {s} of the table");
+            }
+            None => assert!(!is_pure_slot(s), "slot {s} is listed pure"),
+        }
+    }
+    assert_eq!(PURE_SLOTS.len(), wrappers.len());
+    assert!(!is_pure_slot(slot::GCD) && !table.get(slot::GCD).is_null());
+    // The slots of the layout the lowering passes to `table_f1` and `table_f2`.
+    let sl = super::contract::Contract::running()
+        .expect("the layout")
+        .slots;
+    let wrapped = [
+        sl.floor, sl.ceil, sl.round, sl.fmin, sl.fmax, sl.fmod, sl.log,
+    ];
+    for s in sl.math.iter().chain(&wrapped) {
+        assert!(is_pure_slot(*s), "slot {s}");
+    }
+    assert!(!is_pure_slot(sl.gcd) && !is_pure_slot(sl.buf_fill) && !is_pure_slot(sl.host));
+}
+
+const PURE_NEXT_TO_BARRIER: &str = r#"
+class Proc { level: Atomic[float], out: Ring[int], x: float, n: int }
+fn make_proc() -> Proc {
+    return Proc { level: Atomic[float](0.5), out: Ring[int](capacity: 4), x: 0.25, n: 0 }
+}
+@realtime
+fn math_only(p: Proc, trips: int) -> float {
+    for i in 0..trips {
+        p.x = p.x * 0.5 + p.x.sin()
+        p.n = p.n + 1
+    }
+    return p.x
+}
+@realtime
+fn math_atomic(p: Proc, trips: int) -> float {
+    for i in 0..trips {
+        p.x = p.x.sin() + p.level.load()
+        p.n = p.n + 1
+    }
+    return p.x
+}
+@realtime
+fn math_ring(p: Proc, trips: int) -> int {
+    for i in 0..trips {
+        p.x = p.x.cos() * 0.5
+        p.out.try_push_from(p.n)
+        p.n = p.n + 1
+    }
+    return p.n
+}
+@realtime
+fn math_shim(p: Proc, trips: int) -> float {
+    for i in 0..trips {
+        p.x = scale(p.x.sin(), 2) * 0.25
+        p.n = p.n + 1
+    }
+    return p.x
+}
+"#;
+
+/// A pure math call is no barrier, and it makes nothing else one: a loop that also has an atomic,
+/// a ring operation or a host shim is not promoted (with the math call in it as without).
+#[test]
+fn a_math_call_next_to_a_real_barrier_leaves_the_loop_unpromoted() {
+    let roots = ["math_only", "math_atomic", "math_ring", "math_shim"];
+    for way in [true, false] {
+        let mut spec = Spec::new(&roots, &["make_proc"]);
+        spec.activate = Some("make_proc");
+        spec.repeat = 2;
+        spec.cap = 40;
+        spec.options = opts(way, INLINE_MAX);
+        let r = run_program(PURE_NEXT_TO_BARRIER, &spec, super::tests::shims::setup());
+        r.assert_clean(&format!("math and barriers (promote {way})"));
+        assert!(r.calls >= 40, "{r:?}");
+        if way {
+            // `Proc.x` (float) and `Proc.n` (int); the float only where floats cross the call.
+            let want = if floats_across_calls() { 2 } else { 1 };
+            assert_eq!(fields_in(&r, "math_only"), want, "{:?}", r.promoted);
+            for f in ["math_atomic", "math_ring", "math_shim"] {
+                assert_eq!(fields_in(&r, f), 0, "{f}: {:?}", r.promoted);
+            }
+        } else {
+            assert!(r.promoted.is_empty());
+        }
+    }
 }
 
 // ---- interface calls ----
@@ -1202,6 +1609,8 @@ fn hook_mode_never_promotes_and_the_option_is_in_the_hash() {
 mod pass {
     /// A body emitter of the barrier tests.
     type Emit = fn(&mut FunctionBuilder, &Env);
+    /// A body emitter that gives a value.
+    type Emit2 = fn(&mut FunctionBuilder, &Env) -> Value;
 
     use cranelift_codegen::Context;
     use cranelift_codegen::ir::condcodes::IntCC;
@@ -1215,7 +1624,7 @@ mod pass {
     use cranelift_module::Module;
 
     use super::super::harness::jit_module;
-    use super::super::promote::{self, ELEM, LIST, SYNC, Stats};
+    use super::super::promote::{self, ELEM, LIST, PURE_CALL, SYNC, Stats};
     use colibri_check::types::TypeId;
 
     fn frontend() -> cranelift_codegen::isa::TargetFrontendConfig {
@@ -1309,7 +1718,11 @@ mod pass {
     /// Runs the pass; the function must verify afterwards and have no tag.
     fn promote(ctx: &mut Context) -> Stats {
         let module = jit_module();
-        let isa = module.isa();
+        promote_for(ctx, module.isa())
+    }
+
+    /// [`promote`] for the target of `isa`.
+    fn promote_for(ctx: &mut Context, isa: &dyn cranelift_codegen::isa::TargetIsa) -> Stats {
         let stats = promote::run(ctx, isa).expect("the pass runs");
         cranelift_codegen::verify_function(&ctx.func, isa)
             .unwrap_or_else(|e| panic!("{e}\n{}", ctx.func.display()));
@@ -1478,6 +1891,287 @@ mod pass {
                 before,
                 "{what}: the loads are where they were"
             );
+        }
+    }
+
+    /// A loop that reads and writes field 0 of `o`, with a `call_indirect` of `callee` made by
+    /// `make` (which gets the tagged or untagged load of the pointer) in the middle of it.
+    fn indirect_call(make: impl FnOnce(&mut FunctionBuilder, &Env) -> Value) -> Context {
+        indirect_call_of(F64, make)
+    }
+
+    /// [`indirect_call`] on a field of type `ty` (`F64` or `I64`); the call is always of an
+    /// `f64 -> f64` function (an integer field goes through a conversion).
+    fn indirect_call_of(
+        ty: cranelift_codegen::ir::Type,
+        make: impl FnOnce(&mut FunctionBuilder, &Env) -> Value,
+    ) -> Context {
+        indirect_call_sig(ty, &[F64], &[F64], make)
+    }
+
+    /// [`indirect_call_of`] with a call of the signature `params -> returns` (an argument of
+    /// another type than the field's is the field's address).
+    fn indirect_call_sig(
+        ty: cranelift_codegen::ir::Type,
+        params: &[cranelift_codegen::ir::Type],
+        returns: &[cranelift_codegen::ir::Type],
+        make: impl FnOnce(&mut FunctionBuilder, &Env) -> Value,
+    ) -> Context {
+        let (params, returns) = (params.to_vec(), returns.to_vec());
+        counted(move |b, e| {
+            let fl = tagged(b, field(0));
+            let v = b.ins().load(ty, fl, e.o, 8);
+            let callee = make(b, e);
+            let sig = b.func.import_signature({
+                let mut s = Signature::new(CallConv::SystemV);
+                s.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+                s.returns.extend(returns.iter().map(|t| AbiParam::new(*t)));
+                s
+            });
+            let x = if ty == F64 {
+                v
+            } else {
+                b.ins().fcvt_from_sint(F64, v)
+            };
+            let args: Vec<Value> = params
+                .iter()
+                .map(|t| if *t == F64 { x } else { e.o })
+                .collect();
+            let call = b.ins().call_indirect(sig, callee, &args);
+            let r = match b.inst_results(call).first().copied() {
+                Some(r) if b.func.dfg.value_type(r) == F64 => r,
+                Some(r) => b.ins().fcvt_from_sint(F64, r),
+                None => x,
+            };
+            let w = if ty == F64 {
+                b.ins().fadd(v, r)
+            } else {
+                let r = b.ins().fcvt_to_sint_sat(I64, r);
+                b.ins().iadd(v, r)
+            };
+            b.ins().store(fl, w, e.o, 8);
+            (ty == F64).then_some(w)
+        })
+    }
+
+    fn pure_pointer(b: &mut FunctionBuilder, e: &Env) -> Value {
+        let ro = tagged(b, PURE_CALL).with_readonly(true);
+        b.ins().load(I64, ro, e.p, 0)
+    }
+
+    /// The ISA of a target the host is not (the pass only reads its triple and calling
+    /// convention).
+    fn isa_of(triple: &str) -> cranelift_codegen::isa::OwnedTargetIsa {
+        use cranelift_codegen::settings::{self, Configurable};
+        let mut shared = settings::builder();
+        shared.set("opt_level", "speed").unwrap();
+        cranelift_codegen::isa::lookup(triple.parse().expect("a triple"))
+            .unwrap_or_else(|e| panic!("{triple}: {e}"))
+            .finish(settings::Flags::new(shared))
+            .unwrap_or_else(|e| panic!("{triple}: {e}"))
+    }
+
+    const ONE: Stats = Stats {
+        loops: 1,
+        fields: 1,
+        loads: 1,
+    };
+
+    #[test]
+    fn an_integer_field_is_promoted_across_a_pure_call_on_every_target() {
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            let mut ctx = indirect_call_of(I64, pure_pointer);
+            let isa = isa_of(triple);
+            assert_eq!(promote_for(&mut ctx, &*isa), ONE, "{triple}");
+            assert_eq!(count(&ctx, Opcode::CallIndirect), 1);
+            assert_eq!(loads_in_loops(&ctx), 1, "{triple}: only the pointer");
+        }
+    }
+
+    /// A float field across a pure call is promoted on Windows x64 (it stays in a callee-saved
+    /// `xmm` register) and aarch64 (spilled, measured faster), and not on System V x86-64 (spilled,
+    /// no gain): the decision comes from the ISA the function is compiled for, not the host.
+    #[test]
+    fn a_float_field_is_promoted_across_a_pure_call_only_on_the_targets_that_gain() {
+        for (triple, promoted) in [
+            ("x86_64-unknown-linux-gnu", false),
+            ("x86_64-pc-windows-msvc", true),
+            ("aarch64-unknown-linux-gnu", true),
+            ("aarch64-apple-darwin", true),
+        ] {
+            let mut ctx = indirect_call(pure_pointer);
+            let before = loads_in_loops(&ctx);
+            let isa = isa_of(triple);
+            let want = if promoted { ONE } else { Stats::default() };
+            assert_eq!(promote_for(&mut ctx, &*isa), want, "{triple}");
+            assert_eq!(
+                loads_in_loops(&ctx),
+                if promoted { 1 } else { before },
+                "{triple}"
+            );
+        }
+    }
+
+    /// A loop of ten float fields and one integer field around a pure call: on a target that
+    /// promotes floats across one at most `FLOATS_ACROSS_CALL` floats are promoted, plus the
+    /// integer; with no pure call every field is.
+    #[test]
+    fn the_floats_promoted_across_a_pure_call_are_capped() {
+        let build = |call: bool| {
+            counted(|b, e| {
+                let mut acc = b.ins().f64const(0.0);
+                for k in 0..10 {
+                    let fl = tagged(b, field(k));
+                    let v = b.ins().load(F64, fl, e.o, 8 * (k as i32 + 1));
+                    acc = b.ins().fadd(acc, v);
+                    b.ins().store(fl, acc, e.o, 8 * (k as i32 + 1));
+                }
+                let n = tagged(b, field(20));
+                let v = b.ins().load(I64, n, e.o, 200);
+                let w = b.ins().iadd_imm_s(v, 1);
+                b.ins().store(n, w, e.o, 200);
+                if call {
+                    let f = pure_pointer(b, e);
+                    let sig = b.func.import_signature({
+                        let mut s = Signature::new(CallConv::SystemV);
+                        s.params.push(AbiParam::new(F64));
+                        s.returns.push(AbiParam::new(F64));
+                        s
+                    });
+                    let c = b.ins().call_indirect(sig, f, &[acc]);
+                    return Some(b.inst_results(c)[0]);
+                }
+                Some(acc)
+            })
+        };
+        let fields = |triple: &str, call: bool| {
+            let mut ctx = build(call);
+            promote_for(&mut ctx, &*isa_of(triple)).fields
+        };
+        let cap = promote::FLOATS_ACROSS_CALL as u32;
+        assert_eq!(fields("aarch64-unknown-linux-gnu", true), cap + 1);
+        assert_eq!(fields("x86_64-pc-windows-msvc", true), cap + 1);
+        assert_eq!(fields("x86_64-unknown-linux-gnu", true), 1);
+        for t in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            assert_eq!(fields(t, false), 11, "{t}: no call, no cap");
+        }
+    }
+
+    #[test]
+    fn a_call_indirect_that_is_not_through_a_pure_tagged_load_is_a_barrier() {
+        let cases: [(&str, Emit2); 6] = [
+            ("an untagged load", |b, e| {
+                let ro = MemFlagsData::trusted().with_readonly(true);
+                b.ins().load(I64, ro, e.p, 0)
+            }),
+            ("a load tagged as a field", |b, e| {
+                let f = tagged(b, field(4));
+                b.ins().load(I64, f, e.p, 0)
+            }),
+            ("a load tagged as a synchronised cell", |b, e| {
+                let f = tagged(b, SYNC);
+                b.ins().load(I64, f, e.p, 0)
+            }),
+            ("a pointer that is not a load", |_, e| e.p),
+            ("a tagged pointer that went through arithmetic", |b, e| {
+                let ro = tagged(b, PURE_CALL).with_readonly(true);
+                let p = b.ins().load(I64, ro, e.p, 0);
+                b.ins().iadd_imm_s(p, 0)
+            }),
+            ("a tagged load of a parameter pointer, not used", |b, e| {
+                let ro = tagged(b, PURE_CALL).with_readonly(true);
+                b.ins().load(I64, ro, e.p, 0);
+                e.p
+            }),
+        ];
+        for (what, callee) in cases {
+            let mut ctx = indirect_call(callee);
+            let before = loads_in_loops(&ctx);
+            assert_eq!(promote(&mut ctx), Stats::default(), "{what}");
+            assert_eq!(loads_in_loops(&ctx), before, "{what}: the loads stay");
+        }
+    }
+
+    /// The pointer of the call is tagged pure, but the function it calls takes or gives
+    /// something that is not a float (an address, the `IoBlock`, an integer): a barrier. Only a
+    /// function of floats to floats is exempt, whatever the tag says.
+    #[test]
+    fn a_pure_tagged_call_of_a_function_that_is_not_floats_to_floats_is_a_barrier() {
+        // Windows x64, where a float field is promoted across a pure call too.
+        let isa = isa_of("x86_64-pc-windows-msvc");
+        for (what, params, returns) in [
+            ("an address and a float in", &[I64, F64][..], &[F64][..]),
+            ("only an address in", &[I64][..], &[F64][..]),
+            ("an integer out", &[F64][..], &[I64][..]),
+            ("nothing out", &[F64][..], &[][..]),
+            ("two out", &[F64][..], &[F64, F64][..]),
+        ] {
+            for ty in [F64, I64] {
+                let mut ctx = indirect_call_sig(ty, params, returns, pure_pointer);
+                let before = loads_in_loops(&ctx);
+                assert_eq!(
+                    promote_for(&mut ctx, &*isa),
+                    Stats::default(),
+                    "{what}, field {ty}"
+                );
+                assert_eq!(loads_in_loops(&ctx), before, "{what}: the loads stay");
+            }
+        }
+        // The control: the same loops with an `f64 -> f64` or `(f64, f64) -> f64` call are
+        // promoted.
+        for params in [&[F64][..], &[F64, F64][..]] {
+            for ty in [F64, I64] {
+                let mut ctx = indirect_call_sig(ty, params, &[F64], pure_pointer);
+                assert_eq!(promote_for(&mut ctx, &*isa), ONE, "{params:?}, field {ty}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pure_call_does_not_hide_another_barrier_in_the_loop() {
+        let others: [(&str, Emit); 4] = [
+            ("a call", |b, e| {
+                b.ins().call(e.callee, &[e.io, e.o, e.p, e.i]);
+            }),
+            ("an atomic", |b, e| {
+                b.ins().atomic_load(I64, MemFlagsData::trusted(), e.p);
+            }),
+            ("an untagged indirect call", |b, e| {
+                let sig = b.func.import_signature({
+                    let mut s = Signature::new(CallConv::SystemV);
+                    s.params.push(AbiParam::new(I64));
+                    s
+                });
+                b.ins().call_indirect(sig, e.p, &[e.o]);
+            }),
+            ("a store through anything but the block", |b, e| {
+                b.ins().store(MemFlagsData::trusted(), e.i, e.p, 0);
+            }),
+        ];
+        for (what, other) in others {
+            let mut ctx = counted(|b, e| {
+                let fl = tagged(b, field(0));
+                let v = b.ins().load(F64, fl, e.o, 8);
+                let ro = tagged(b, PURE_CALL).with_readonly(true);
+                let f = b.ins().load(I64, ro, e.p, 0);
+                let sig = b.func.import_signature({
+                    let mut s = Signature::new(CallConv::SystemV);
+                    s.params.push(AbiParam::new(F64));
+                    s.returns.push(AbiParam::new(F64));
+                    s
+                });
+                let call = b.ins().call_indirect(sig, f, &[v]);
+                let r = b.inst_results(call)[0];
+                other(b, e);
+                let w = b.ins().fadd(v, r);
+                b.ins().store(fl, w, e.o, 8);
+                Some(w)
+            });
+            assert_eq!(promote(&mut ctx), Stats::default(), "{what}");
         }
     }
 

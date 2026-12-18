@@ -262,6 +262,10 @@ pub enum Mutation {
     SlotShortView,
     /// A `BufferSlot`'s `swapped()` answers the opposite.
     SlotSwappedInverted,
+    /// The calls of the math wrappers are not tagged pure (row 19): the promotion pass sees a
+    /// barrier in every one. The results do not change, the promoted fields drop: the positive
+    /// control of the generator's math calls in field loops.
+    MathNotPure,
 }
 
 impl<'a, 'b> Em<'a, 'b> {
@@ -751,13 +755,35 @@ impl<'a, 'b> Em<'a, 'b> {
         ret: Option<Type>,
         args: &[Value],
     ) -> Option<Value> {
+        self.call_table_as(slot, params, ret, args, false)
+    }
+
+    /// [`Em::call_table`]; with `pure` the load of the function pointer is tagged for the
+    /// promotion pass as the callee of a pure math wrapper (see "Pure calls" in [`promote`]).
+    fn call_table_as(
+        &mut self,
+        slot: u32,
+        params: &[Type],
+        ret: Option<Type>,
+        args: &[Value],
+        pure: bool,
+    ) -> Option<Value> {
+        // Only a slot of a pure wrapper is ever tagged, whatever the caller says.
+        debug_assert!(
+            !pure || promote::is_pure_slot(slot),
+            "slot {slot} is not a pure math wrapper"
+        );
+        let pure = pure && promote::is_pure_slot(slot);
+        #[cfg(test)]
+        let pure = pure && self.mutation != Mutation::MathNotPure;
         let ro = flags().with_readonly(true);
         let ct = self.ct;
         let rt = self.b.ins().load(I64, ro, self.io, ct.io_rt);
         let fns = self.b.ins().load(I64, ro, rt, ct.rt_fns);
+        let at = self.tagged(ro, pure.then_some(promote::PURE_CALL));
         let f = self.b.ins().load(
             I64,
-            ro,
+            at,
             fns,
             i32::try_from(slot * 8).expect("a slot number"),
         );
@@ -808,14 +834,17 @@ impl<'a, 'b> Em<'a, 'b> {
         self.b.switch_to_block(cont);
     }
 
-    /// A pure one-argument run-time function (`f64 -> f64`).
+    /// A pure one-argument run-time function (`f64 -> f64`): a math wrapper, which reads and
+    /// writes no memory and cannot fault, so the promotion pass does not treat the call as a
+    /// barrier. This and [`Em::table_f2`] are the only callers that say `pure`.
     fn table_f1(&mut self, slot: u32, x: Value) -> Value {
-        self.call_table(slot, &[F64], Some(F64), &[x])
+        self.call_table_as(slot, &[F64], Some(F64), &[x], true)
             .expect("a result")
     }
 
+    /// The same for two arguments (`(f64, f64) -> f64`).
     fn table_f2(&mut self, slot: u32, x: Value, y: Value) -> Value {
-        self.call_table(slot, &[F64, F64], Some(F64), &[x, y])
+        self.call_table_as(slot, &[F64, F64], Some(F64), &[x, y], true)
             .expect("a result")
     }
 
