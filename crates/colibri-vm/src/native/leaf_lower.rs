@@ -687,17 +687,11 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 self.set(d, r);
             }
             Ins::NegF { d, a } => {
+                // A flip of the sign bit of the register's 64 bits, NaNs included, as the
+                // interpreter's `-x`; not `fneg`, which Cranelift's optimiser may drop from
+                // `fmul(fneg x, fneg y)` (see `aot/lower.rs::float_neg`).
                 let x = self.reg(a);
-                let x = self.f(x);
-                // `fneg`, not the sign-bit `bxor` of `aot/lower.rs::float_neg`. Cranelift's optimiser
-                // rewrites `fmul(fneg x, fneg y)` to `fmul(x, y)`, which flips the sign of a NaN product. No
-                // program can see that here: a NaN prints as `nan` whatever its sign, no `float` method or
-                // conversion reads it, floats are not `Map` keys or `Hash`, and the host reads no `float` of
-                // this tier (activated roots run with the tier off). An AOT root writes into host buffers,
-                // which is why `float_neg` exists. If an operation that reads the sign of a NaN is ever added
-                // (a `copysign`, a `to_bits`), emit `bxor` here too.
-                let r = self.b.ins().fneg(x);
-                let r = self.bits(r);
+                let r = self.b.ins().bxor_imm_s(x, i64::MIN);
                 self.set(d, r);
             }
             Ins::LtF { d, a, b }
@@ -1531,6 +1525,14 @@ mod tests {
             true,
         ),
         (Builtin::ListMap, "[1.5].map(fn(x) => -x)", L::Floats, true),
+        // `fneg x * fneg y` is `x * y` to Cranelift's optimiser, but not for the sign of a NaN.
+        // (The registers of a leaf are `i64`s, so the rewrite never matched here; this pins it.)
+        (
+            Builtin::ListMap,
+            "[1.5].map(fn(x) => (-x) * (-x))",
+            L::Floats,
+            true,
+        ),
         (
             Builtin::ListMap,
             "[1.5].map(fn(x) => x + x * x - 1.0)",

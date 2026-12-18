@@ -161,3 +161,75 @@ fn compare(variant: &str, compared: &mut usize, skipped: &mut usize) {
     }
     *compared += 1;
 }
+
+/// A NaN negated twice and multiplied reaches the host with the interpreter's sign, through a
+/// host function's `float` parameter and through the `f64` a call returns. Cranelift rewrites
+/// `fneg x * fneg y` to `x * y`: the same number, but the product of a NaN has that NaN's sign,
+/// so `(-NaN) * (-2.0)` is `-NaN` (the interpreter, the hardware) and `NaN * 2.0` is `+NaN`. The
+/// sign of a NaN is not in what a program prints, but a host (or a C function, `copysign`) reads
+/// it, so the native tier negates with a sign-bit `xor`, as the AOT compiler does.
+#[test]
+fn a_nan_negated_twice_reaches_the_host_with_the_interpreters_sign() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let src = "
+fn prod(a: float, b: float) -> float {
+    return (-a) * (-b)
+}
+fn prod32(a: f32, b: f32) -> f32 {
+    return (-a) * (-b)
+}
+fn main() {
+    let nan = 0.0 / 0.0
+    for i in 0..300 {
+        let x = float(i % 3) - 1.0
+        seen(prod(nan, x), prod(-nan, x), float(prod32(f32(nan), f32(x))))
+    }
+}
+";
+    let run = |mode: colibri::NativeMode| {
+        let bits: Rc<RefCell<Vec<u64>>> = Rc::default();
+        let put = Rc::clone(&bits);
+        let mut vm = colibri::Vm::builder().native(mode).build();
+        vm.register_fn("seen", move |a: f64, b: f64, c: f64| {
+            put.borrow_mut()
+                .extend([a.to_bits(), b.to_bits(), c.to_bits()]);
+        })
+        .unwrap();
+        vm.load_source("nan.colibri", src).unwrap();
+        vm.run_main().unwrap();
+        let prod = vm.get_fn::<(f64, f64), f64>("prod").unwrap();
+        for a in [f64::NAN, -f64::NAN, f64::from_bits(0x7ff4_0000_0000_0007)] {
+            for b in [2.0, -3.5, -0.0] {
+                for _ in 0..3 {
+                    let r = prod.call(&mut vm, (a, b)).unwrap();
+                    bits.borrow_mut().push(r.to_bits());
+                }
+            }
+        }
+        vm.shutdown();
+        bits.take()
+    };
+    let before = colibri::native_totals();
+    let interpreted = run(colibri::NativeMode::Off);
+    // Both signs reach the host: the test is not about one NaN only.
+    assert!(interpreted.iter().any(|b| b >> 63 == 1));
+    assert!(interpreted.iter().any(|b| b >> 63 == 0));
+    let native = run(colibri::NativeMode::Always);
+    let differ: Vec<String> = interpreted
+        .iter()
+        .zip(&native)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, (a, b))| format!("#{i}: {a:#018x} interpreted, {b:#018x} native"))
+        .collect();
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+    assert_eq!(interpreted.len(), native.len());
+    #[cfg(feature = "native-test-env")]
+    {
+        let after = colibri::native_totals();
+        assert!(after.compiled > before.compiled, "{before:?} {after:?}");
+    }
+    #[cfg(not(feature = "native-test-env"))]
+    let _ = before;
+}
