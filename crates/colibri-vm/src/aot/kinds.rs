@@ -441,6 +441,14 @@ pub(super) fn elem_kind(e: ElemKind) -> Kind {
     }
 }
 
+/// The range of a `TestRange` (`Site::Range`): a missing bound is open; `unsigned` for a `u64`.
+pub(super) struct RangeTest<'a> {
+    pub lo: Option<&'a Lit>,
+    pub hi: Option<&'a Lit>,
+    pub inclusive: bool,
+    pub unsigned: bool,
+}
+
 /// What a register may hold at one point, on every path that reaches it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Slot {
@@ -865,6 +873,24 @@ impl<'a> FnInfo<'a> {
         }
     }
 
+    /// The bounds a `TestRange` tests against.
+    pub fn test_range(&self, site: u16) -> Result<RangeTest<'_>, String> {
+        match self.chunk.sites.get(usize::from(site)) {
+            Some(Site::Range {
+                lo,
+                hi,
+                inclusive,
+                unsigned,
+            }) => Ok(RangeTest {
+                lo: lo.as_ref(),
+                hi: hi.as_ref(),
+                inclusive: *inclusive,
+                unsigned: *unsigned,
+            }),
+            _ => Err("a range test without its range".into()),
+        }
+    }
+
     /// Pairs every reachable `Unhold` with the `HoldIter` it lets go of: the holds of a function
     /// are a stack (`break`, `continue` and `return` let go of the ones they leave, in order), so
     /// a forward pass over the reached code with the list registers held at each point finds it.
@@ -1251,6 +1277,12 @@ impl<'a> FnInfo<'a> {
                 }
                 other => return Err(format!("a pattern on the literal {other:?}")),
             },
+            // A range pattern of an integer type, like `TestInt`: a hit skips the `Jmp`. (A range
+            // of `char`s never gets here: `Kind` has no `char`, so its scrutinee is refused.)
+            Op::TestRange { r, .. } => {
+                need(st, r, &Int)?;
+                succs = vec![pc + 2, next];
+            }
             // What the bytecode compiler could not compile, or the end of a `match` or a
             // pattern that the checker proved cannot be reached. Reached here, it is a build
             // error: compiled code has no fallback (7.2), and a fault would stand for a form

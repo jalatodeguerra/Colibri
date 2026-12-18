@@ -1259,7 +1259,10 @@ pub(crate) unsafe extern "C" fn rt_test_range(
         let (_, fiber, base) = unsafe { parts(c) };
         // SAFETY: as in `rt_new_struct`.
         let top = unsafe { &*chunk };
-        let Some(Site::Range { lo, hi, inclusive }) = top.sites.get(site as usize) else {
+        let Some(Site::Range {
+            lo, hi, inclusive, ..
+        }) = top.sites.get(site as usize)
+        else {
             return 0;
         };
         if range_matches(
@@ -2942,6 +2945,7 @@ mod tests {
                 lo: Some(Lit::Char('a')),
                 hi: Some(Lit::Char('z')),
                 inclusive: true,
+                unsigned: false,
             },
             Site::Variant(OPTION_TYPE, VARIANT_SOME, Box::new([7])),
         ]));

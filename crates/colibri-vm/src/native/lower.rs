@@ -2185,10 +2185,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     Mem,
                 }
                 let plan = match self.an.chunk.sites.get(usize::from(site)) {
-                    Some(Site::Range { lo, hi, inclusive })
-                        if (lo.is_some() || hi.is_some())
-                            && lo.as_ref().is_none_or(|l| matches!(l, Lit::Int(_)))
-                            && hi.as_ref().is_none_or(|l| matches!(l, Lit::Int(_))) =>
+                    Some(Site::Range {
+                        lo, hi, inclusive, ..
+                    }) if (lo.is_some() || hi.is_some())
+                        && lo.as_ref().is_none_or(|l| matches!(l, Lit::Int(_)))
+                        && hi.as_ref().is_none_or(|l| matches!(l, Lit::Int(_))) =>
                     {
                         let lo_v = match lo {
                             Some(Lit::Int(x)) => Some(*x),

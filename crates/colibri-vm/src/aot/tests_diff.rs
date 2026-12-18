@@ -134,6 +134,16 @@ fn match_int(n: int) -> int {
         _ => { return n }
     }
 }
+fn match_range(n: int) -> int {
+    match n {
+        ..-10 => { return 1 }
+        -10..=-1 => { return 2 }
+        0..5 => { return 3 }
+        5..=9 as k => { return k * 100 }
+        10..40 => { return 4 }
+        _ => { return 5 }
+    }
+}
 fn pick(i: int) -> int {
     if i > 50 { return 1 }
     return 2
@@ -203,10 +213,11 @@ fn mid(n: int) -> int { return low(n) * 2 }
 fn low(n: int) -> int { return 100 / n }
 "#;
 
-const SCALAR_ROOTS: [&str; 15] = [
+const SCALAR_ROOTS: [&str; 16] = [
     "scalar_control_flow",
     "match_bool",
     "match_int",
+    "match_range",
     "return_early",
     "for_range",
     "logic",
@@ -347,6 +358,7 @@ fn corpus() -> Vec<Prog> {
             &[
                 "scalar_control_flow",
                 "match_bool",
+                "match_int_ranges",
                 "return_early",
                 "for_range",
                 "if_and_block_as_values_logic",

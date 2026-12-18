@@ -16,7 +16,7 @@
 //! the locals are stored from those once the pattern as a whole has matched.
 
 use colibri_check::hir::{Arm, Expr, Lit, LocalId, Pat, PatKind, Storage};
-use colibri_check::types::Ty;
+use colibri_check::types::{IntTy, Ty};
 use colibri_core::pattern::bind_order;
 use colibri_syntax::Span;
 
@@ -138,6 +138,7 @@ impl FnCompiler<'_> {
                         lo: lo.clone(),
                         hi: hi.clone(),
                         inclusive: *inclusive,
+                        unsigned: matches!(p.ty, Ty::Int(IntTy::U64)),
                     });
                     self.test(Op::TestRange { r: v, site }, span, cx);
                 }

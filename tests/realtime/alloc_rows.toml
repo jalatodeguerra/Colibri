@@ -215,6 +215,28 @@ fn row() {
 '''
 
 [[row]]
+id = "match_int_ranges"
+form = "match on ints, range patterns (a..b, a..=b, ..b, ..=b, a..)"
+status = "ok"
+since = "M1"
+source = '''
+fn grade(i: int) -> int {
+    match i {
+        ..10 => { return 1 }
+        10..=19 => { return 2 }
+        20..40 => { return 3 }
+        40..=59 as n => { return n }
+        _ => { return 4 }
+    }
+}
+fn row() {
+    let mut a = 0
+    for i in 0..100 { a += grade(i) }
+    G = a
+}
+'''
+
+[[row]]
 id = "return_early"
 form = "return"
 status = "ok"
