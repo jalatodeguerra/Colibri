@@ -67,6 +67,19 @@ const FLOATS: &[f64] = &[
     -1e300,
     4503599627370496.0,
     4503599627370497.0,
+    // The numbers the in-line rounding of row 20 could get wrong: the double just under a half
+    // and its mirror, the last halves before 2^52, a negative fraction (the result is `-0.0` or
+    // `-1`), a subnormal that is not the smallest, a tie of every parity.
+    0.49999999999999994,
+    -0.49999999999999994,
+    4503599627370495.5,
+    -4503599627370495.5,
+    -0.3,
+    0.3,
+    1e-310,
+    -1e-310,
+    -1.5,
+    3.5,
     f64::MAX,
     f64::MIN,
     f64::INFINITY,

@@ -36,9 +36,13 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
 
 mod int;
+mod round;
 mod vector;
 
 use super::promote;
+use round::RoundKind;
+#[cfg(test)]
+pub use round::RoundMode;
 
 use super::ConstSite;
 use super::contract::Contract;
@@ -217,6 +221,16 @@ pub(super) struct Em<'a, 'b> {
     /// Whether the memory accesses carry the tags of the promotion pass ([`promote`]): on when the
     /// pass runs, never in hook mode.
     pub promote: bool,
+    /// How `floor`, `ceil`, `trunc`, `round`, `min` and `max` of floats are lowered (see
+    /// [`round`]).
+    pub round: round::RoundLowering,
+    /// Whether a float compare-and-select gives the operand as the compare read it, a subnormal
+    /// as a zero under `DAZ` (x86-64's `minsd` and `maxsd`); `min` and `max` combine the bits
+    /// of equal operands only then (see [`round`]).
+    pub select_flushes: bool,
+    /// Whether any call through the table was emitted (the stack bound counts the run-time
+    /// functions below a frame that made one).
+    pub table_used: bool,
     /// Whether the idiom vectorizer is on (see [`vector`]).
     pub vectorize: bool,
     /// The line of the guard of every loop that was vectorized.
@@ -268,6 +282,22 @@ pub enum Mutation {
     MathNotPure,
 }
 
+/// Whether `min` and `max` may combine the bits of equal operands on `isa` ([`Em::select_flushes`]).
+pub(super) fn select_flushes(isa: &dyn cranelift_codegen::isa::TargetIsa) -> bool {
+    round::RoundLowering::select_flushes(isa)
+}
+
+/// How the rounding functions and `min` and `max` of floats are lowered for `isa` under `options`.
+pub(super) fn round_lowering(
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+    #[allow(unused_variables)] options: &super::Options,
+) -> round::RoundLowering {
+    #[cfg(test)]
+    return round::RoundLowering::with_mode(isa, options.round);
+    #[cfg(not(test))]
+    round::RoundLowering::of(isa)
+}
+
 impl<'a, 'b> Em<'a, 'b> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -301,6 +331,9 @@ impl<'a, 'b> Em<'a, 'b> {
             budget: true,
             tsan: false,
             promote: false,
+            round: round::RoundLowering::Table,
+            select_flushes: false,
+            table_used: false,
             vectorize: true,
             vectorized: Vec::new(),
             #[cfg(test)]
@@ -776,6 +809,7 @@ impl<'a, 'b> Em<'a, 'b> {
         let pure = pure && promote::is_pure_slot(slot);
         #[cfg(test)]
         let pure = pure && self.mutation != Mutation::MathNotPure;
+        self.table_used = true;
         let ro = flags().with_readonly(true);
         let ct = self.ct;
         let rt = self.b.ins().load(I64, ro, self.io, ct.io_rt);
@@ -993,11 +1027,11 @@ impl<'a, 'b> Em<'a, 'b> {
         let a = args[0];
         match m {
             MathHost::Sqrt => self.b.ins().sqrt(a),
-            MathHost::Floor => self.table_f1(sl.floor, a),
-            MathHost::Ceil => self.table_f1(sl.ceil, a),
-            MathHost::Round => self.table_f1(sl.round, a),
+            MathHost::Floor => self.float_round(RoundKind::Floor, a),
+            MathHost::Ceil => self.float_round(RoundKind::Ceil, a),
+            MathHost::Round => self.float_round(RoundKind::Round, a),
             MathHost::Fract => {
-                let t = self.table_f1(sl.math[host::math_fn_index(MathFn::Trunc)], a);
+                let t = self.float_round(RoundKind::Trunc, a);
                 self.b.ins().fsub(a, t)
             }
             MathHost::Radians => {
@@ -1056,7 +1090,6 @@ impl<'a, 'b> Em<'a, 'b> {
 
     /// A numeric method; the operands are the receiver and the arguments.
     fn num_method(&mut self, m: NumMethod, num: Num, args: &[Value], pc: usize) -> Value {
-        let sl = self.ct.slots;
         let a = args[0];
         match num {
             Num::F32 => return self.f32_method(m, args, pc),
@@ -1067,12 +1100,12 @@ impl<'a, 'b> Em<'a, 'b> {
             return match m {
                 NumMethod::Abs => self.b.ins().fabs(a),
                 NumMethod::Sqrt => self.b.ins().sqrt(a),
-                NumMethod::Floor => self.table_f1(sl.floor, a),
-                NumMethod::Ceil => self.table_f1(sl.ceil, a),
-                NumMethod::Round => self.table_f1(sl.round, a),
+                NumMethod::Floor => self.float_round(RoundKind::Floor, a),
+                NumMethod::Ceil => self.float_round(RoundKind::Ceil, a),
+                NumMethod::Round => self.float_round(RoundKind::Round, a),
                 NumMethod::IsNan => self.b.ins().fcmp(FloatCC::Unordered, a, a),
-                NumMethod::Min => self.table_f2(sl.fmin, a, args[1]),
-                NumMethod::Max => self.table_f2(sl.fmax, a, args[1]),
+                NumMethod::Min => self.float_min_max(true, a, args[1], false),
+                NumMethod::Max => self.float_min_max(false, a, args[1], false),
                 NumMethod::Clamp => self.float_clamp(a, args[1], args[2], pc),
                 other => unreachable!("the analysis refused {other:?} on a float"),
             };
@@ -2562,6 +2595,8 @@ impl<'a, 'b> Em<'a, 'b> {
                 let v = if f.arity() == 2 {
                     let y = self.get(st, b);
                     self.table_f2(slot, x, y)
+                } else if f == MathFn::Trunc {
+                    self.float_round(RoundKind::Trunc, x)
                 } else {
                     self.table_f1(slot, x)
                 };
@@ -2651,27 +2686,4 @@ impl<'a, 'b> Em<'a, 'b> {
         }
         Ok(false)
     }
-}
-
-/// Whether a function of the `math` module is lowered through the table (and so adds the run-time
-/// functions' stack to the bound).
-pub(super) fn math_host_uses_table(m: MathHost) -> bool {
-    matches!(
-        m,
-        MathHost::Floor
-            | MathHost::Ceil
-            | MathHost::Round
-            | MathHost::Fract
-            | MathHost::Log
-            | MathHost::Gcd
-    )
-}
-
-/// The same for a numeric method.
-pub(super) fn num_method_uses_table(m: NumMethod, num: Num) -> bool {
-    num == Num::Float
-        && matches!(
-            m,
-            NumMethod::Floor | NumMethod::Ceil | NumMethod::Round | NumMethod::Min | NumMethod::Max
-        )
 }

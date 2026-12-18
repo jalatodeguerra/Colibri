@@ -545,9 +545,6 @@ pub(super) struct FnInfo<'a> {
     /// The host functions it calls through a shim (a slot of the table numbered from
     /// `slot::HOST`).
     pub shims: BTreeSet<HostFnId>,
-    /// Whether it calls anything through the `RtTable` (a wrapper or a shim): the stack bound
-    /// adds the run-time functions' documented maximum below such a function.
-    pub uses_table: bool,
     /// The line of each instruction (0: none).
     pub lines: Vec<u32>,
     /// The line of the declaration (where a fault at the entry is reported).
@@ -657,7 +654,6 @@ impl<'a> FnInfo<'a> {
             unholds: std::collections::BTreeMap::new(),
             globals: BTreeSet::new(),
             shims: BTreeSet::new(),
-            uses_table: false,
             lines,
             decl_line: line_of(def.span),
         })
@@ -1677,11 +1673,8 @@ impl<'a> FnInfo<'a> {
                     match call.lowering {
                         super::host::Lowering::Shim => {
                             self.shims.insert(call.id);
-                            self.uses_table = true;
                         }
-                        super::host::Lowering::Math(m) => {
-                            self.uses_table |= super::lower::math_host_uses_table(m);
-                        }
+                        super::host::Lowering::Math(_) => {}
                     }
                 }
                 Op::CallDyn { site, .. } | Op::CallBound { site, .. } => {
@@ -1694,16 +1687,6 @@ impl<'a> FnInfo<'a> {
                 Op::GetGlobal { g, .. } | Op::GetGlobalChecked { g, .. } => {
                     self.globals.insert(GlobalId(g));
                 }
-                Op::Math { .. } => self.uses_table = true,
-                Op::Intrinsic { site, .. } => {
-                    let call = super::host::intrinsic_call(&self.chunk, site)
-                        .map_err(|e| self.refusal(pc, e))?;
-                    if let super::host::IntrinsicCall::Num(n) = &call {
-                        self.uses_table |= super::lower::num_method_uses_table(n.m, n.num);
-                    }
-                }
-                // The bulk operations are the table's kernels.
-                Op::Builtin { .. } => self.uses_table = true,
                 _ => {}
             }
         }

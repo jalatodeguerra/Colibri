@@ -285,6 +285,11 @@ mod tests_ring;
 #[cfg(test)]
 mod tests_roots;
 #[cfg(test)]
+mod tests_round;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_round_bench;
+#[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_slot;
 #[cfg(test)]
@@ -615,6 +620,12 @@ pub struct Options {
     /// runner, `tests_diff`).
     #[cfg(test)]
     pub mutation: lower::Mutation,
+    /// Tests only: how `floor`, `ceil`, `trunc`, `round`, `min` and `max` of floats are lowered
+    /// (plan row 20): by default what the target gets (in line), or the table's wrappers (what
+    /// row 19 and before did), or the integer algorithm on any target. Not in the program hash:
+    /// the production compiler has no such switch (the version string separates the compilers).
+    #[cfg(test)]
+    pub round: lower::RoundMode,
 }
 
 impl Options {
@@ -674,6 +685,8 @@ impl Default for Options {
             vector_probe: None,
             #[cfg(test)]
             mutation: lower::Mutation::None,
+            #[cfg(test)]
+            round: lower::RoundMode::Auto,
         }
     }
 }
@@ -1045,6 +1058,8 @@ pub fn compile_with<M: Module>(
         for c in &an.calls {
             funcs.insert(*c, module.declare_func_in_func(ids[c], &mut cctx.func));
         }
+        // Whether the emitted code calls through the table: what the stack bound counts.
+        let table_called;
         {
             let mut b = FunctionBuilder::new(&mut cctx.func, &mut fctx);
             let entry = b.create_block();
@@ -1082,6 +1097,8 @@ pub fn compile_with<M: Module>(
             em.budget = options.budget;
             em.tsan = options.tsan;
             em.promote = options.promote && !options.tsan;
+            em.round = lower::round_lowering(module.isa(), options);
+            em.select_flushes = lower::select_flushes(module.isa());
             em.tsan_entry();
             if roots.contains(&f) {
                 for (t, v) in narrow {
@@ -1097,11 +1114,12 @@ pub fn compile_with<M: Module>(
             em.emit_all()?;
             vectorized_by.insert(f, em.vectorized.clone());
             fault_lines.extend(em.finish_faults().into_iter().map(|l| (f.0, l)));
+            table_called = em.table_used;
             em.b.seal_all_blocks();
             em.b.finalize(frontend);
         }
         // Inlining: the callees' finished bodies into this one.
-        let mut table = an.uses_table;
+        let mut table = table_called;
         let mut took = Vec::new();
         if options.inline > 0 && !an.calls.is_empty() {
             let mut inliner = inline::Inliner {

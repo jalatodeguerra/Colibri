@@ -831,9 +831,11 @@ fn the_oscillators_with_a_math_call_agree_with_rust() {
                 use cranelift_module::Module;
                 module.isa()
             });
-            // `osc_cnt`: the integers `n` and `step`, and the float `gain`.
+            // `osc_cnt`: the integers `n` and `step`, and the float `gain`. `osc_saw` has no
+            // call left (`floor` is in line, row 20): all three on every target.
             let want = match shape {
                 "osc_cnt" => 2 + u32::from(floats),
+                "osc_saw" => 3,
                 _ => u32::from(floats) * 3,
             };
             assert_eq!(fields, if promote { want } else { 0 }, "{shape}");
