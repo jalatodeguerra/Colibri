@@ -518,29 +518,47 @@ fn n_round(b: SliceMut[f32]) { let mut i = 0
 "#;
 
 /// The `f32` forms (widened, rounded as a `float`, narrowed, a NaN kept as `libm::floorf` and the
-/// others keep it) over every `f32` pattern with a stride, which the stride makes about two
-/// million, and the neighbourhood of every integer up to 2^24 and every half.
+/// others keep it) over every `f32` pattern with a stride (`COLIBRI_ROUND_F32_STRIDE`, default
+/// 2039: about two million patterns; the evidence of the row was stride 1, which is all 2^32 of
+/// them), in chunks, and the neighbourhood of every integer up to 70,000, every power of two
+/// and every half, and every exponent with its extreme mantissas.
 #[test]
 fn f32_rounding_in_line_is_libm_floorf_ceilf_roundf() {
-    let mut bits: Vec<u32> = (0..=u32::MAX).step_by(2039).collect();
+    let stride: usize = std::env::var("COLIBRI_ROUND_F32_STRIDE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2039);
+    let mut special: Vec<u32> = Vec::new();
     for k in (0u32..70_000).chain((0..24).map(|j| 1u32 << j)) {
         for frac in [0.0f32, 0.25, 0.5, 0.75] {
             let b = (k as f32 + frac).to_bits();
             for d in [-1i32, 0, 1] {
-                bits.push(b.wrapping_add_signed(d));
-                bits.push(b.wrapping_add_signed(d) ^ 0x8000_0000);
+                special.push(b.wrapping_add_signed(d));
+                special.push(b.wrapping_add_signed(d) ^ 0x8000_0000);
             }
         }
     }
     for e in 0u32..256 {
         for m in [0u32, 1, 0x40_0000, 0x7f_ffff, 0x3f_ffff] {
-            bits.push(e << 23 | m);
-            bits.push(e << 23 | m | 0x8000_0000);
+            special.push(e << 23 | m);
+            special.push(e << 23 | m | 0x8000_0000);
         }
     }
-    let make = || {
-        let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
-        BufObj::from_bytes(ElemKind::F32, &bytes).expect("a buffer")
+    const CHUNK: usize = 1 << 22;
+    // The patterns, a chunk at a time (all of them are 17 GB at stride 1).
+    let for_chunks = |f: &mut dyn FnMut(&[u32])| {
+        let mut cur: Vec<u32> = Vec::with_capacity(CHUNK);
+        for b in (0..=u32::MAX)
+            .step_by(stride)
+            .chain(special.iter().copied())
+        {
+            cur.push(b);
+            if cur.len() == CHUNK {
+                f(&cur);
+                cur.clear();
+            }
+        }
+        f(&cur);
     };
     for mode in MODES {
         let h = harness(mode, F32_SRC, &["n_floor", "n_ceil", "n_round"]);
@@ -549,26 +567,29 @@ fn f32_rounding_in_line_is_libm_floorf_ceilf_roundf() {
             ("n_ceil", libm::ceilf),
             ("n_round", libm::roundf),
         ] {
-            let b = make();
-            run_unit(&h, name, &[Arg::Buf(b.clone())]);
-            let got: Vec<u32> = b
-                .to_bytes()
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            let bad: Vec<_> = bits
-                .iter()
-                .zip(&got)
-                .filter(|(x, g)| want(f32::from_bits(**x)).to_bits() != **g)
-                .map(|(x, g)| (*x, *g, want(f32::from_bits(*x)).to_bits()))
-                .collect();
-            assert!(
-                bad.is_empty(),
-                "{mode:?} {name}: {} of {} differ, the first: {:?}",
-                bad.len(),
-                bits.len(),
-                &bad[..bad.len().min(4)]
-            );
+            let mut checked = 0usize;
+            for_chunks(&mut |bits| {
+                let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+                let b = BufObj::from_bytes(ElemKind::F32, &bytes).expect("a buffer");
+                run_unit(&h, name, &[Arg::Buf(b.clone())]);
+                let got = b.to_bytes();
+                let bad: Vec<_> = bits
+                    .iter()
+                    .zip(got.chunks_exact(4))
+                    .map(|(x, g)| (*x, u32::from_le_bytes(g.try_into().unwrap())))
+                    .filter(|(x, g)| want(f32::from_bits(*x)).to_bits() != *g)
+                    .map(|(x, g)| (x, g, want(f32::from_bits(x)).to_bits()))
+                    .collect();
+                assert!(
+                    bad.is_empty(),
+                    "{mode:?} {name}: {} of {} differ, the first: {:?}",
+                    bad.len(),
+                    bits.len(),
+                    &bad[..bad.len().min(4)]
+                );
+                checked += bits.len();
+            });
+            assert!(checked > 0);
         }
     }
 }
