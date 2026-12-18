@@ -192,9 +192,39 @@ fn m_min(a: Buffer[float], b: Buffer[float], o: Buffer[float]) { let mut i = 0
 fn m_max(a: Buffer[float], b: Buffer[float], o: Buffer[float]) { let mut i = 0
     while i < a.len() { o[i] = a[i].max(b[i])
         i += 1 } }
+fn k_min(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = a[i].min(0.75)
+        i += 1 } }
+fn k_max(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = a[i].max(-0.75)
+        i += 1 } }
+fn k_cmin(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = (0.75).min(a[i])
+        i += 1 } }
+fn k_cmax(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = (-0.75).max(a[i])
+        i += 1 } }
+fn k_min0(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = a[i].min(0.0)
+        i += 1 } }
+fn k_max0(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = a[i].max(0.0)
+        i += 1 } }
+fn k_min_n0(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = a[i].min(-0.0)
+        i += 1 } }
+fn k_max_n0(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = a[i].max(-0.0)
+        i += 1 } }
+fn k_clip(a: Buffer[float], o: Buffer[float]) { let mut i = 0
+    while i < a.len() { o[i] = a[i].min(0.75).max(-0.75)
+        i += 1 } }
 "#;
 
-const MASS_ROOTS: [&str; 6] = ["m_floor", "m_ceil", "m_trunc", "m_round", "m_min", "m_max"];
+const MASS_ROOTS: [&str; 15] = [
+    "m_floor", "m_ceil", "m_trunc", "m_round", "m_min", "m_max", "k_min", "k_max", "k_cmin",
+    "k_cmax", "k_min0", "k_max0", "k_min_n0", "k_max_n0", "k_clip",
+];
 
 fn mass_harness(mode: RoundMode) -> Harness {
     harness(mode, MASS_SRC, &MASS_ROOTS)
@@ -326,6 +356,55 @@ fn min_and_max_in_line_are_the_languages_rule_for_every_pair_of_patterns() {
                         format!("{:#018x}", ys[i]),
                         format!("{:#018x}", got[i])
                     ))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// `min` and `max` with a constant operand (a nonzero one is a single compare and select; a zero
+/// is not, and keeps the rule for the zeros), in either position and chained as a clip.
+#[test]
+fn min_and_max_with_a_constant_operand_are_the_languages_rule() {
+    use colibri_core::num::{fmax, fmin};
+    let bits = all_bits(samples());
+    type Rule = fn(f64) -> f64;
+    let cases: [(&str, Rule); 9] = [
+        ("k_min", |x| fmin(x, 0.75)),
+        ("k_max", |x| fmax(x, -0.75)),
+        ("k_cmin", |x| fmin(0.75, x)),
+        ("k_cmax", |x| fmax(-0.75, x)),
+        ("k_min0", |x| fmin(x, 0.0)),
+        ("k_max0", |x| fmax(x, 0.0)),
+        ("k_min_n0", |x| fmin(x, -0.0)),
+        ("k_max_n0", |x| fmax(x, -0.0)),
+        ("k_clip", |x| fmax(fmin(x, 0.75), -0.75)),
+    ];
+    // The neighbours of the constants, and the zeros, in front of the patterns.
+    let mut inputs: Vec<u64> = Vec::new();
+    for c in [0.75f64, -0.75, 0.0, -0.0] {
+        for d in -3i64..=3 {
+            inputs.push(c.to_bits().wrapping_add_signed(d));
+        }
+    }
+    inputs.extend(bits);
+    for mode in MODES {
+        let h = mass_harness(mode);
+        for (name, rule) in cases {
+            let (a, o) = (buf_of(&inputs), buf_of(&vec![0; inputs.len()]));
+            run_unit(&h, name, &[Arg::Buf(a), Arg::Buf(o.clone())]);
+            let got = bits_of(&o);
+            let bad: Vec<_> = (0..inputs.len())
+                .filter(|&i| got[i] != rule(f64::from_bits(inputs[i])).to_bits())
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "{mode:?} {name}: {} of {} differ, the first: {:?}",
+                bad.len(),
+                inputs.len(),
+                bad.iter()
+                    .take(4)
+                    .map(|&i| (format!("{:#018x}", inputs[i]), format!("{:#018x}", got[i])))
                     .collect::<Vec<_>>()
             );
         }
@@ -545,6 +624,55 @@ fn the_named_cases_have_their_bits() {
                     "{mode:?} {name}({x})"
                 );
             }
+        }
+        // `min` and `max`: the zero of the rule, and a NaN operand is ignored, its bits kept
+        // on the other side.
+        let (z, nz) = (0.0f64, -0.0f64);
+        let two =
+            |h: &mut Harness, f: &str, a: f64, b: f64| h.check(f, &[Arg::Float(a), Arg::Float(b)]);
+        for (a, b) in [(z, nz), (nz, z), (nz, nz)] {
+            assert_eq!(
+                two(&mut h, "f_min", a, b),
+                Outcome::Float(nz.to_bits()),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            two(&mut h, "f_min", z, z),
+            Outcome::Float(z.to_bits()),
+            "{mode:?}"
+        );
+        for (a, b) in [(z, nz), (nz, z), (z, z)] {
+            assert_eq!(
+                two(&mut h, "f_max", a, b),
+                Outcome::Float(z.to_bits()),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            two(&mut h, "f_max", nz, nz),
+            Outcome::Float(nz.to_bits()),
+            "{mode:?}"
+        );
+        let qnan = f64::from_bits(0x7ff8_0000_0000_0007);
+        let snan = f64::from_bits(0xfff4_0000_0000_0001);
+        for f in ["f_min", "f_max"] {
+            assert_eq!(
+                two(&mut h, f, qnan, 1.5),
+                Outcome::Float(1.5f64.to_bits()),
+                "{mode:?}"
+            );
+            assert_eq!(
+                two(&mut h, f, -2.0, snan),
+                Outcome::Float((-2.0f64).to_bits()),
+                "{mode:?}"
+            );
+            // Both NaN: the second, bits and all.
+            assert_eq!(
+                two(&mut h, f, qnan, snan),
+                Outcome::Float(snan.to_bits()),
+                "{mode:?}"
+            );
         }
         // A signaling NaN comes back as it is from floor, ceil and trunc and quiet from round.
         let snan = f64::from_bits(0xfff4_0000_0000_0001);

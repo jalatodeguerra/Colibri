@@ -7,29 +7,34 @@
 //! NaN where the language ignores it. So there are two ways, by target, and the table call stays
 //! for every other target and for the tests that want it ([`RoundLowering::Table`]).
 //!
-//! # x86-64 (and any target that is not aarch64, when forced): [`RoundLowering::Bits`]
+//! # x86-64 (and any target when forced by the tests): [`RoundLowering::Bits`]
 //!
 //! The algorithm of the `libm` crate (musl's `floor`, `ceil`, `trunc`, and `round` as an
 //! addition of half a unit in the last integer bit), on the 64 bits of the float held in an
-//! integer register: no floating point operation at all, so there is no rounding mode, no
-//! subnormal handling (`DAZ`/`FTZ`), no signaling-NaN quieting and no `-0.0` arithmetic to reason
-//! about; the result is a function of the bits, as the wrapper's is, in every floating point
-//! environment. With `e` the unbiased exponent and `m = SIG_MASK >> e` the fraction bits below
-//! the integer bit (`m = 0` from `e = 52` on, which is also every NaN and infinity: they come back
-//! as they are, a signaling NaN too, as `libm` returns them):
+//! integer register, **with its branches**. No floating point operation is made at all, so
+//! there is no rounding mode, no subnormal handling (`DAZ`/`FTZ`), no signaling-NaN quieting and
+//! no `-0.0` arithmetic to reason about: the result is a function of the bits, as the wrapper's
+//! is, in every floating point environment. The exponent field `be` (biased) and
+//! `m = SIG_MASK >> (be - 1023)`, the fraction bits below the integer bit, give three cases:
 //!
-//! * `trunc`: `bits & !m` for `e >= 0`; the sign alone for `|x| < 1`.
-//! * `floor`: `(bits + (m if negative)) & !m`; for `|x| < 1`: `+0.0` for a positive number, `-1.0`
-//!   for a negative one, `-0.0` stays. `ceil`: the same with `m` added for a positive number; for
-//!   `|x| < 1`: `-0.0` for a negative number, `1.0` for a positive one, `+0.0` stays.
-//! * `round` (half away from zero): `(bits + (m + 1) / 2) & !m`, the carry of the addition into
-//!   the integer bits being the rounding up; for `|x| < 1`: the sign and `1.0` if the exponent
-//!   is `-1` (`|x| >= 0.5`), the sign alone below that. `libm` computes `round` as
-//!   `trunc(x + copysign(0.5 - 2^-54, x))`, which for a NaN is the NaN made quiet by the
-//!   addition: so the quiet bit is set in a NaN here.
+//! * `be >= 1075` (`|x| >= 2^52`, an infinity or a NaN; cold): `x` as it is, a signaling NaN too, as
+//!   `libm` returns it. `round` makes a NaN quiet (`libm` computes it as
+//!   `trunc(x + copysign(0.5 - 2^-54, x))`, and the addition quiets it): the quiet bit is set.
+//! * `be < 1023` (`|x| < 1`, a subnormal and zeros too): a constant or `x` itself, by branches on
+//!   the sign and the exponent: `trunc` is `+-0.0`; `floor` is `+0.0` for a positive number, `-1.0`
+//!   for a negative one, and `-0.0` stays; `ceil` is `-0.0` for a negative number, `1.0` for a
+//!   positive one, and `+0.0` stays; `round` is `+-1.0` for `be == 1022` (`|x| >= 0.5`), else
+//!   `+-0.0`.
+//! * otherwise: `trunc` is `bits & !m`; `floor` is `(bits + (m if negative)) & !m` (a number of
+//!   larger magnitude by the carry into the integer bit, which is a no-op when the fraction is
+//!   zero); `ceil` the same with `m` added for a positive number; `round` is
+//!   `(bits + (m + 1) / 2) & !m`, half a unit of the integer bit added to the magnitude.
 //!
-//! The exponent field is 0 for a subnormal and zero (both `|x| < 1`: the first branch of every
-//! function).
+//! The branches, not a branch-free select of the three, are the point: a constant result does not
+//! depend on `x`, so a loop that carries the number (`phase -= phase.floor()`) does not carry the
+//! latency of moving it to an integer register and back. Measured (release, x86-64, a sawtooth):
+//! 4.5 ns per sample as a call of the wrapper, 4.8 as one branch-free sequence, 2.0 with the
+//! branches, which is what `libm` does when rustc inlines it (1.5).
 //!
 //! # aarch64: [`RoundLowering::Frint`]
 //!
@@ -44,13 +49,24 @@
 //!
 //! # min and max
 //!
-//! The rule of `colibri_core::num::fmin`: a NaN operand is ignored (the second when both are),
-//! equal zeros give the negative one for `min` and the positive one for `max`. Compares and
-//! selects only ([`Em::float_min_max`]), on every target.
+//! The rule of `colibri_core::num::fmin` (and `fmax`): a NaN operand is ignored (the second when
+//! both are), equal zeros give the negative one for `min` and the positive one for `max`. On every
+//! target, and for `f32` too, compares, selects and integer bit operations ([`Em::float_min_max`]),
+//! never Cranelift's `fmin` and `fmax`:
+//!
+//! * a nonzero constant that is not a NaN as the second operand (`x.min(1.0).max(-1.0)`): one
+//!   compare and one select, which is `minsd` or `maxsd` on x86-64. A NaN `x` gives the constant,
+//!   equal values are the same number, and there is no zero to tell apart.
+//! * otherwise `a` and `b`, two compare-and-selects of that kind, `a` falling to `y` and `b` to
+//!   `x` when the compare is false (a NaN, or equal). With no NaN and distinct operands `a == b`
+//!   is the answer; with equal operands `a | b` (`min`) or `a & b` (`max`) of the bits is the
+//!   answer for zeros of both signs (the sign bit decides) and the number itself otherwise; a NaN
+//!   `x` gives `a` (which is `y`), a NaN `y` gives `b` (which is `x`). The selects of the end are
+//!   on integers (conditional moves, no branch on data).
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::types::{F64, I32, I64};
-use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::types::{F32, F64, I32, I64};
+use cranelift_codegen::ir::{InstBuilder, InstructionData, MemFlagsData, Opcode, Value, ValueDef};
 use cranelift_codegen::isa::TargetIsa;
 
 use colibri_check::hir::MathFn;
@@ -59,11 +75,6 @@ use super::{Em, host};
 
 /// The fraction bits of an `f64`.
 const SIG_MASK: u64 = 0x000f_ffff_ffff_ffff;
-/// The sign bit.
-const SIGN: u64 = 1 << 63;
-/// `1.0` and `-1.0`.
-const ONE: u64 = 0x3ff0_0000_0000_0000;
-const NEG_ONE: u64 = 0xbff0_0000_0000_0000;
 /// The quiet bit of a NaN.
 const QUIET: u64 = 0x0008_0000_0000_0000;
 /// Everything but the sign, and the bits of infinity.
@@ -154,82 +165,131 @@ impl Em<'_, '_> {
         }
     }
 
-    /// The `libm` algorithm on the bits (see the module documentation).
+    /// The `libm` algorithm on the bits with its branches (see the module documentation).
     fn bits_round(&mut self, k: RoundKind, x: Value) -> Value {
         let ix = self.b.ins().bitcast(I64, MemFlagsData::new(), x);
-        // The biased exponent, and the fraction bits under the integer bit: `m = SIG_MASK >> e`
-        // for `0 <= e < 52`, and 0 for `e >= 52` (the shift is 52 for every exponent that is not
-        // below 0, and the unsigned minimum takes the negative `e` to 52 too: the cases of
-        // `|x| < 1` are overridden below).
         let be = self.b.ins().ushr_imm_u(ix, 52);
         let be = self.b.ins().band_imm_u(be, 0x7ff);
-        let e = self.b.ins().iadd_imm_s(be, -1023);
-        let top = self.b.ins().iconst(I64, 52);
-        let sh = self.b.ins().umin(e, top);
-        let sig = self.b.ins().iconst(I64, SIG_MASK as i64);
-        let m = self.b.ins().ushr(sig, sh);
-        let keep = self.b.ins().bnot(m);
-        // All ones for a negative number, else 0.
-        let neg = self.b.ins().sshr_imm_u(ix, 63);
-        // `|x| < 1`: the exponent field is below that of 1.0.
+        let (big, chk, small, mid, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.append_block_param(done, F64);
+        self.b.set_cold_block(big);
+        let huge = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, be, 1075);
+        self.b.ins().brif(huge, big, &[], chk, &[]);
+        // `|x| >= 2^52`, an infinity or a NaN: as it is (`round` makes a NaN quiet).
+        self.b.switch_to_block(big);
+        let r = if k == RoundKind::Round {
+            let abs = self.b.ins().band_imm_u(ix, ABS_MASK as i64);
+            let is_nan = self
+                .b
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedGreaterThan, abs, INF as i64);
+            let quieted = self.b.ins().bor_imm_s(ix, QUIET as i64);
+            let r = self.b.ins().select(is_nan, quieted, ix);
+            self.b.ins().bitcast(F64, MemFlagsData::new(), r)
+        } else {
+            x
+        };
+        self.b.ins().jump(done, &[r.into()]);
+        self.b.switch_to_block(chk);
         let below_one = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, be, 1023);
-        let zero = self.b.ins().iconst(I64, 0);
-        let sign = self.b.ins().iconst(I64, SIGN as i64);
-        let one = self.b.ins().iconst(I64, ONE as i64);
-        let r = match k {
+        self.b.ins().brif(below_one, small, &[], mid, &[]);
+        // `|x| < 1`: the result is a constant (or `x` itself), chosen by branches on the sign and
+        // the exponent, as `libm` does: a data dependence on the number would be a latency of
+        // the movs and selects in a loop that carries the number (a sawtooth), and the branch is
+        // as predictable as the loop.
+        self.b.switch_to_block(small);
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, ix, 0);
+        let c = |em: &mut Self, v: f64| em.b.ins().f64const(v);
+        match k {
             RoundKind::Trunc => {
-                let mid = self.b.ins().band(ix, keep);
-                let small = self.b.ins().band(ix, sign);
-                self.b.ins().select(below_one, small, mid)
+                let (pz, nz) = (c(self, 0.0), c(self, -0.0));
+                self.b
+                    .ins()
+                    .brif(neg, done, &[nz.into()], done, &[pz.into()]);
             }
-            RoundKind::Floor | RoundKind::Ceil => {
-                let floor = k == RoundKind::Floor;
-                // A negative number rounds down to the next integer of larger magnitude: add the
-                // fraction bits, which carry into the integer bit unless they are all zero; and a
-                // positive one up for `ceil`.
-                let towards = if floor { neg } else { self.b.ins().bnot(neg) };
-                let add = self.b.ins().band(m, towards);
-                let sum = self.b.ins().iadd(ix, add);
-                let mid = self.b.ins().band(sum, keep);
+            RoundKind::Floor => {
+                // Positive: `+0.0`; negative: `-1.0`, and `-0.0` stays.
+                let pz = c(self, 0.0);
+                let negative = self.b.create_block();
+                self.b.ins().brif(neg, negative, &[], done, &[pz.into()]);
+                self.b.switch_to_block(negative);
                 let doubled = self.b.ins().ishl_imm_u(ix, 1);
                 let nonzero = self.b.ins().icmp_imm_u(IntCC::NotEqual, doubled, 0);
-                let small = if floor {
-                    // Positive: `+0.0`; negative: `-1.0`, and `-0.0` stays.
-                    let neg_one = self.b.ins().iconst(I64, NEG_ONE as i64);
-                    let t = self.b.ins().select(nonzero, neg_one, ix);
-                    self.b.ins().band(t, neg)
-                } else {
-                    // Negative: `-0.0`; positive: `1.0`, and `+0.0` stays.
-                    let up = self.b.ins().select(nonzero, one, zero);
-                    let is_neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, ix, 0);
-                    self.b.ins().select(is_neg, sign, up)
-                };
-                self.b.ins().select(below_one, small, mid)
+                let m1 = c(self, -1.0);
+                self.b
+                    .ins()
+                    .brif(nonzero, done, &[m1.into()], done, &[x.into()]);
+            }
+            RoundKind::Ceil => {
+                // Negative: `-0.0`; positive: `1.0`, and `+0.0` stays.
+                let nz = c(self, -0.0);
+                let positive = self.b.create_block();
+                self.b.ins().brif(neg, done, &[nz.into()], positive, &[]);
+                self.b.switch_to_block(positive);
+                let doubled = self.b.ins().ishl_imm_u(ix, 1);
+                let nonzero = self.b.ins().icmp_imm_u(IntCC::NotEqual, doubled, 0);
+                let p1 = c(self, 1.0);
+                self.b
+                    .ins()
+                    .brif(nonzero, done, &[p1.into()], done, &[x.into()]);
             }
             RoundKind::Round => {
-                // Half a unit of the integer bit, which is one in the highest fraction bit.
+                // `0.5 <= |x| < 1` gives the sign and 1.0, everything below it the sign alone.
+                let half = self.b.create_block();
+                let at_least_half = self.b.ins().icmp_imm_u(IntCC::Equal, be, 1022);
+                let (pz, nz) = (c(self, 0.0), c(self, -0.0));
+                let zero = self.b.create_block();
+                self.b.ins().brif(at_least_half, half, &[], zero, &[]);
+                self.b.switch_to_block(zero);
+                self.b
+                    .ins()
+                    .brif(neg, done, &[nz.into()], done, &[pz.into()]);
+                self.b.switch_to_block(half);
+                let (p1, m1) = (c(self, 1.0), c(self, -1.0));
+                self.b
+                    .ins()
+                    .brif(neg, done, &[m1.into()], done, &[p1.into()]);
+            }
+        }
+        // `1 <= |x| < 2^52`: the fraction bits are `m = SIG_MASK >> e`.
+        self.b.switch_to_block(mid);
+        let e = self.b.ins().iadd_imm_s(be, -1023);
+        let sig = self.b.ins().iconst(I64, SIG_MASK as i64);
+        let m = self.b.ins().ushr(sig, e);
+        let keep = self.b.ins().bnot(m);
+        let r = match k {
+            RoundKind::Trunc => self.b.ins().band(ix, keep),
+            RoundKind::Floor | RoundKind::Ceil => {
+                let neg = self.b.ins().sshr_imm_u(ix, 63);
+                let towards = if k == RoundKind::Floor {
+                    neg
+                } else {
+                    self.b.ins().bnot(neg)
+                };
+                let add = self.b.ins().band(m, towards);
+                let sum = self.b.ins().iadd(ix, add);
+                self.b.ins().band(sum, keep)
+            }
+            RoundKind::Round => {
                 let inc = self.b.ins().iadd_imm_s(m, 1);
                 let half = self.b.ins().ushr_imm_u(inc, 1);
                 let sum = self.b.ins().iadd(ix, half);
-                let mid = self.b.ins().band(sum, keep);
-                // A NaN is made quiet, as the addition of `libm`'s `round` does.
-                let abs = self.b.ins().band_imm_u(ix, ABS_MASK as i64);
-                let is_nan = self
-                    .b
-                    .ins()
-                    .icmp_imm_u(IntCC::UnsignedGreaterThan, abs, INF as i64);
-                let quiet = self.b.ins().iconst(I64, QUIET as i64);
-                let q = self.b.ins().select(is_nan, quiet, zero);
-                let mid = self.b.ins().bor(mid, q);
-                // `0.5 <= |x| < 1` gives the sign and 1.0, everything below it the sign alone.
-                let at_least_half = self.b.ins().icmp_imm_u(IntCC::Equal, be, 1022);
-                let one_or_zero = self.b.ins().select(at_least_half, one, zero);
-                let sign_bit = self.b.ins().band(ix, sign);
-                let small = self.b.ins().bor(sign_bit, one_or_zero);
-                self.b.ins().select(below_one, small, mid)
+                self.b.ins().band(sum, keep)
             }
         };
-        self.b.ins().bitcast(F64, MemFlagsData::new(), r)
+        let r = self.b.ins().bitcast(F64, MemFlagsData::new(), r);
+        self.b.ins().jump(done, &[r.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
     }
 
     /// The instruction of aarch64 (see the module documentation).
@@ -255,6 +315,67 @@ impl Em<'_, '_> {
         self.b.ins().select(nan, x, r)
     }
 
+    /// Whether `v` is the result of a float constant that is neither zero nor a NaN.
+    fn nonzero_constant(&self, v: Value, single: bool) -> bool {
+        let dfg = &self.b.func.dfg;
+        let v = dfg.resolve_aliases(v);
+        let ValueDef::Result(inst, _) = dfg.value_def(v) else {
+            return false;
+        };
+        match (single, &dfg.insts[inst]) {
+            (
+                false,
+                InstructionData::UnaryIeee64 {
+                    opcode: Opcode::F64const,
+                    imm,
+                },
+            ) => {
+                let c = f64::from_bits(imm.bits());
+                !c.is_nan() && c != 0.0
+            }
+            (
+                true,
+                InstructionData::UnaryIeee32 {
+                    opcode: Opcode::F32const,
+                    imm,
+                },
+            ) => {
+                let c = f32::from_bits(imm.bits());
+                !c.is_nan() && c != 0.0
+            }
+            _ => false,
+        }
+    }
+
+    /// `min`/`max` as two pseudo-min instructions and an integer combination: `a` is the one
+    /// that gives `y` when the compare is false (a NaN, or equal), `b` the one that gives `x`.
+    fn min_max_pair(&mut self, min: bool, x: Value, y: Value, single: bool) -> Value {
+        let (a, b) = if min {
+            let xy = self.b.ins().fcmp(FloatCC::LessThan, x, y);
+            let yx = self.b.ins().fcmp(FloatCC::LessThan, y, x);
+            (self.b.ins().select(xy, x, y), self.b.ins().select(yx, y, x))
+        } else {
+            let xy = self.b.ins().fcmp(FloatCC::LessThan, x, y);
+            let yx = self.b.ins().fcmp(FloatCC::LessThan, y, x);
+            (self.b.ins().select(yx, x, y), self.b.ins().select(xy, y, x))
+        };
+        let int = if single { I32 } else { I64 };
+        let ia = self.b.ins().bitcast(int, MemFlagsData::new(), a);
+        let ib = self.b.ins().bitcast(int, MemFlagsData::new(), b);
+        let both = if min {
+            self.b.ins().bor(ia, ib)
+        } else {
+            self.b.ins().band(ia, ib)
+        };
+        let x_nan = self.b.ins().fcmp(FloatCC::Unordered, x, x);
+        let y_nan = self.b.ins().fcmp(FloatCC::Unordered, y, y);
+        let r = self.b.ins().select(y_nan, ib, both);
+        let r = self.b.ins().select(x_nan, ia, r);
+        self.b
+            .ins()
+            .bitcast(if single { F32 } else { F64 }, MemFlagsData::new(), r)
+    }
+
     /// `x.min(y)` (`min`) or `x.max(y)` of two floats (`single`: two `f32`), with the rule of
     /// `colibri_core::num::fmin` and `fmax`: selects of the operands, never a NaN made by the
     /// instruction.
@@ -273,29 +394,19 @@ impl Em<'_, '_> {
             };
             return self.table_f2(slot, x, y);
         }
-        let x_nan = self.b.ins().fcmp(FloatCC::Unordered, x, x);
-        let y_nan = self.b.ins().fcmp(FloatCC::Unordered, y, y);
-        let (first, second) = if min {
-            (FloatCC::LessThan, FloatCC::GreaterThan)
-        } else {
-            (FloatCC::GreaterThan, FloatCC::LessThan)
-        };
-        let x_wins = self.b.ins().fcmp(first, x, y);
-        let y_wins = self.b.ins().fcmp(second, x, y);
-        let int = if single { I32 } else { I64 };
-        let bits = self.b.ins().bitcast(int, MemFlagsData::new(), x);
-        // Equal (or both zero): `min` keeps `x` when it is the negative one, `max` when it is not.
-        let keeps_x = if min {
-            self.b.ins().icmp_imm_s(IntCC::SignedLessThan, bits, 0)
-        } else {
-            self.b
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bits, 0)
-        };
-        let tie = self.b.ins().select(keeps_x, x, y);
-        let ordered = self.b.ins().select(y_wins, y, tie);
-        let x_or_nan = self.b.ins().bor(y_nan, x_wins);
-        let r = self.b.ins().select(x_or_nan, x, ordered);
-        self.b.ins().select(x_nan, y, r)
+        // A nonzero number that is not a NaN as the second operand (`x.min(1.0).max(-1.0)`, the
+        // clip of a sample): a NaN `x` gives the constant, equal values are the same number, and
+        // there is no zero to tell apart: one compare and one select (`minsd` or `maxsd` on x86-64,
+        // `fcsel` on aarch64). (A constant receiver is a loop-carried value to the builder, which
+        // the lowering does not see through: the general sequence.)
+        if self.nonzero_constant(y, single) {
+            let c = if min {
+                self.b.ins().fcmp(FloatCC::LessThan, x, y)
+            } else {
+                self.b.ins().fcmp(FloatCC::LessThan, y, x)
+            };
+            return self.b.ins().select(c, x, y);
+        }
+        self.min_max_pair(min, x, y, single)
     }
 }

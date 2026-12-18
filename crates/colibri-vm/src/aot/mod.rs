@@ -288,6 +288,9 @@ mod tests_roots;
 mod tests_round;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_round_bench;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_slot;
 #[cfg(test)]
 #[allow(unsafe_code)]
