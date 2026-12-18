@@ -805,6 +805,42 @@ fn every_math_function_the_source_reaches_is_a_pure_call() {
     }
 }
 
+/// A helper that calls math functions, inlined into a field loop: the pointer loads of its pure
+/// calls keep their tag through the inliner (Cranelift copies the region with its user id), so
+/// the loop is promoted once the helper is inlined; left as a call, the helper is a barrier.
+#[test]
+fn a_pure_call_inside_an_inlined_helper_is_still_pure() {
+    const SRC: &str = r#"
+class Osc { phase: float, inc: float, n: int }
+fn mk_osc() -> Osc { return Osc { phase: 0.25, inc: 0.0625, n: 0 } }
+fn shaped(x: float) -> float { return x.sin() * 0.5 + (x * 3.0).floor() - x.min(0.5) }
+fn run(o: Osc, trips: int) -> float {
+    let mut acc = 0.0
+    for i in 0..trips {
+        acc = acc + shaped(o.phase)
+        o.phase = o.phase + o.inc
+        o.n = o.n + 1
+    }
+    return acc + float(o.n)
+}
+"#;
+    let w = ways("pure call in a helper", SRC, &["run"], &["mk_osc"]);
+    // `n`, and `phase` and `inc` where floats are promoted across a pure call.
+    let want = 1 + 2 * u32::from(floats_across_calls());
+    assert_eq!(
+        fields_in(w.all_inlined(), "run"),
+        want,
+        "{:?}",
+        w.all_inlined().promoted
+    );
+    assert_eq!(
+        fields_in(w.no_inlining(), "run"),
+        0,
+        "{:?}",
+        w.no_inlining().promoted
+    );
+}
+
 /// The pure slots are exactly the slots of the table's float wrappers. Each entry of
 /// `promote::PURE_SLOTS` holds, in the table the runtime fills, a function of the type
 /// `extern "C" fn(f64) -> f64` or `fn(f64, f64) -> f64` of `rt.rs` (the types are checked by the
