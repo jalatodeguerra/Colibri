@@ -381,3 +381,35 @@ fn gcd(a: int, b: int) -> int
 ```
 
 The greatest common divisor of two `int`s; never negative.
+
+### `to_bits`
+
+```text
+fn to_bits(x: float) -> u64
+```
+
+The 64 bits of `x` as an IEEE 754 binary64 number, as a `u64`: exact, so `-0.0` and the payload of a `nan` are kept.
+
+### `from_bits`
+
+```text
+fn from_bits(bits: u64) -> float
+```
+
+The `float` whose IEEE 754 binary64 bits are `bits`; the inverse of `to_bits`.
+
+### `f32_to_bits`
+
+```text
+fn f32_to_bits(x: f32) -> u32
+```
+
+The 32 bits of an `f32` as an IEEE 754 binary32 number, as a `u32`: exact, so `-0.0` and the payload of a `nan` are kept.
+
+### `f32_from_bits`
+
+```text
+fn f32_from_bits(bits: u32) -> f32
+```
+
+The `f32` whose IEEE 754 binary32 bits are `bits`; the inverse of `f32_to_bits`.

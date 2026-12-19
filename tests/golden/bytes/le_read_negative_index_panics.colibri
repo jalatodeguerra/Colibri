@@ -1,0 +1,6 @@
+fn main() {
+    let b = Bytes([1, 2, 3, 4, 5, 6, 7, 8])
+    print(b.u64_le(-1))
+}
+
+// panic: cannot read 8 bytes at index -1 of Bytes of length 8

@@ -92,6 +92,35 @@ pub trait BytesOps: Engine {
                     }
                 }
             }
+            Builtin::BytesU16Le
+            | Builtin::BytesU32Le
+            | Builtin::BytesU64Le
+            | Builtin::BytesI32Le
+            | Builtin::BytesI64Le
+            | Builtin::BytesF32Le
+            | Builtin::BytesF64Le => {
+                let Some(at) = int_arg(1) else {
+                    return Err(self.internal(fiber, span, "ill-typed `Bytes` read"));
+                };
+                let width = le_width(op);
+                match usize::try_from(at)
+                    .ok()
+                    .and_then(|i| Some(i..i.checked_add(width)?))
+                    .and_then(|r| b.get(r))
+                {
+                    Some(src) => read_le(op, src),
+                    None => {
+                        return Err(self.panic(
+                            fiber,
+                            span,
+                            format!(
+                                "cannot read {width} bytes at index {at} of Bytes of length {}",
+                                b.len()
+                            ),
+                        ));
+                    }
+                }
+            }
             Builtin::BytesGet => {
                 let Some(i) = int_arg(1) else {
                     return Err(self.internal(fiber, span, "ill-typed `get`"));
@@ -190,13 +219,14 @@ pub trait BytesOps: Engine {
         };
         // A builder in a `Shared`'s copy is frozen: it can be read, not added to or cleared.
         if obj.is_frozen()
-            && matches!(
-                op,
-                Builtin::BytesBuilderPush
-                    | Builtin::BytesBuilderPushBytes
-                    | Builtin::BytesBuilderPushStr
-                    | Builtin::BytesBuilderClear
-            )
+            && (is_push_le(op)
+                || matches!(
+                    op,
+                    Builtin::BytesBuilderPush
+                        | Builtin::BytesBuilderPushBytes
+                        | Builtin::BytesBuilderPushStr
+                        | Builtin::BytesBuilderClear
+                ))
         {
             return Err(self.panic(fiber, span, crate::heap::FROZEN_MESSAGE));
         }
@@ -205,6 +235,7 @@ pub trait BytesOps: Engine {
             (Builtin::BytesBuilderPushBytes, Some(Value::Bytes(b))) => b.len(),
             (Builtin::BytesBuilderPushStr, Some(Value::Str(s))) => s.len(),
             (Builtin::BytesBuilderToBytes, _) => buf.borrow().len(),
+            _ if is_push_le(op) => le_width(op),
             _ => 0,
         };
         self.mem_reserve(fiber, span, growth)?;
@@ -220,6 +251,10 @@ pub trait BytesOps: Engine {
             }
             (Builtin::BytesBuilderPushStr, Some(Value::Str(s))) => {
                 buf.extend_from_slice(s.as_bytes());
+                Value::Unit
+            }
+            (_, Some(v)) if is_push_le(op) => {
+                buf.extend_from_slice(&le_bytes(v)[..le_width(op)]);
                 Value::Unit
             }
             (Builtin::BytesBuilderLen, _) => Value::Int(buf.len() as i64),
@@ -238,6 +273,63 @@ pub trait BytesOps: Engine {
 }
 
 impl<E: Engine> BytesOps for E {}
+
+/// Whether `op` is a `push_*_le` of a builder (the readers are not).
+fn is_push_le(op: Builtin) -> bool {
+    use Builtin::*;
+    matches!(
+        op,
+        BytesBuilderPushU16Le
+            | BytesBuilderPushU32Le
+            | BytesBuilderPushU64Le
+            | BytesBuilderPushI32Le
+            | BytesBuilderPushI64Le
+            | BytesBuilderPushF32Le
+            | BytesBuilderPushF64Le
+    )
+}
+
+/// How many bytes a little-endian reader or writer moves, or 0 for another built-in.
+fn le_width(op: Builtin) -> usize {
+    use Builtin::*;
+    match op {
+        BytesU16Le | BytesBuilderPushU16Le => 2,
+        BytesU32Le | BytesI32Le | BytesF32Le | BytesBuilderPushU32Le | BytesBuilderPushI32Le
+        | BytesBuilderPushF32Le => 4,
+        BytesU64Le | BytesI64Le | BytesF64Le | BytesBuilderPushU64Le | BytesBuilderPushI64Le
+        | BytesBuilderPushF64Le => 8,
+        _ => 0,
+    }
+}
+
+/// The little-endian bytes of a number: the first `le_width` of them are the ones to write (the
+/// low bytes of an `Int`, of which the checker has made the value fit its type).
+fn le_bytes(v: &Value) -> [u8; 8] {
+    let mut out = [0; 8];
+    match v {
+        Value::F32(x) => out[..4].copy_from_slice(&x.to_le_bytes()),
+        Value::Float(x) => out = x.to_le_bytes(),
+        Value::U64(x) => out = x.to_le_bytes(),
+        Value::Int(x) => out = x.to_le_bytes(),
+        _ => {}
+    }
+    out
+}
+
+/// The number of a reader's type in `src` (exactly its width, little-endian).
+fn read_le(op: Builtin, src: &[u8]) -> Value {
+    use Builtin::*;
+    let mut w = [0; 8];
+    w[..src.len()].copy_from_slice(src);
+    match op {
+        BytesU16Le | BytesU32Le => Value::Int(i64::from_le_bytes(w)),
+        BytesI32Le => Value::Int(i64::from(i32::from_le_bytes([w[0], w[1], w[2], w[3]]))),
+        BytesI64Le => Value::Int(i64::from_le_bytes(w)),
+        BytesU64Le => Value::U64(u64::from_le_bytes(w)),
+        BytesF32Le => Value::F32(f32::from_le_bytes([w[0], w[1], w[2], w[3]])),
+        _ => Value::Float(f64::from_le_bytes(w)),
+    }
+}
 
 /// The offset of the first occurrence of `needle` in `hay`. The time is linear in the two
 /// lengths together, whatever they hold: a scan that tries the needle at every offset takes

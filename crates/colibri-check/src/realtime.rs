@@ -2602,7 +2602,21 @@ fn builtin_kind(b: Builtin) -> Kind {
         | BytesBuilderLen
         | BytesBuilderIsEmpty
         | BytesBuilderClear
-        | BytesBuilderToBytes => Kind::StringBuilding,
+        | BytesBuilderToBytes
+        | BytesBuilderPushU16Le
+        | BytesU16Le
+        | BytesBuilderPushU32Le
+        | BytesU32Le
+        | BytesBuilderPushU64Le
+        | BytesU64Le
+        | BytesBuilderPushI32Le
+        | BytesI32Le
+        | BytesBuilderPushI64Le
+        | BytesI64Le
+        | BytesBuilderPushF32Le
+        | BytesF32Le
+        | BytesBuilderPushF64Le
+        | BytesF64Le => Kind::StringBuilding,
         OptionIsSome | OptionIsNone | OptionExpect | OptionMap | OptionAndThen | OptionFlatten
         | ResultIsOk | ResultIsErr | ResultExpect | ResultMap | ResultMapErr | ResultAndThen
         | ResultFlatten | ResultOk | ResultErr | ResultContext | ErrorMessage | ErrorContext

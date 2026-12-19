@@ -1304,6 +1304,21 @@ pub enum Builtin {
     BytesBuilderIsEmpty,
     BytesBuilderClear,
     BytesBuilderToBytes,
+    // Little-endian numbers: `BytesBuilder.push_u32_le(v)` and `Bytes.u32_le(at)`.
+    BytesBuilderPushU16Le,
+    BytesBuilderPushU32Le,
+    BytesBuilderPushU64Le,
+    BytesBuilderPushI32Le,
+    BytesBuilderPushI64Le,
+    BytesBuilderPushF32Le,
+    BytesBuilderPushF64Le,
+    BytesU16Le,
+    BytesU32Le,
+    BytesU64Le,
+    BytesI32Le,
+    BytesI64Le,
+    BytesF32Le,
+    BytesF64Le,
     // ---- Buffer[T] (real-time design §3) ----
     /// What `show` prints for a `Slice` or `SliceMut` (the object is a `Buffer`'s): the second
     /// argument is an `int` literal, 0 for `Slice` and 1 for `SliceMut`.

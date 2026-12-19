@@ -38,6 +38,14 @@ fn parse_int(text: str) -> Result[int]
 
 Reads a whole number in decimal. A leading `-` or `+` is allowed; spaces and anything else around the digits are not.
 
+### `parse_int_radix`
+
+```text
+fn parse_int_radix(text: str, radix: int) -> Result[int]
+```
+
+Reads a whole number written in base `radix`, from 2 to 36 (digits `0-9` then `a-z`, either case). A leading `-` or `+` is allowed; a prefix like `0x` is not, and nor are spaces. A number that does not fit an `int` is `OutOfRange`. Another radix is a panic.
+
 ### `parse_float`
 
 ```text

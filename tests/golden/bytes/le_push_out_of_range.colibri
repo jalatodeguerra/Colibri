@@ -1,0 +1,4 @@
+fn main() {
+    let b = BytesBuilder()
+    b.push_u16_le(65536) // error: 65536
+}

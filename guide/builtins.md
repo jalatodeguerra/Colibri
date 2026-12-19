@@ -700,9 +700,13 @@ a-b-c-d
 | `to_str() -> Result[str]`, `to_str_lossy() -> str` | decode UTF-8, or replace what is not |
 | `starts_with(b)`, `ends_with(b)`, `contains(b)` | tests |
 | `find(b) -> int?`, `rfind(b) -> int?`, `find_from(b, start) -> int?` | byte index of first match, last match, or first match from byte `start` (`none` if `start < 0` or past the end) |
+| `u16_le(at)`, `u32_le(at)`, `u64_le(at)`, `i32_le(at)`, `i64_le(at)`, `f32_le(at)`, `f64_le(at)` | the little-endian number that starts at byte `at`, as the type in its name; a read that is not wholly inside the bytes is a panic, like `b[i]` |
 
 `BytesBuilder` has `push(byte)`, `push_bytes(b)`, `push_str(s)`, `len()`, `is_empty()`,
-`clear()` and `to_bytes()`.
+`clear()` and `to_bytes()`, and `push_u16_le(v)`, `push_u32_le(v)`, `push_u64_le(v)`,
+`push_i32_le(v)`, `push_i64_le(v)`, `push_f32_le(v)` and `push_f64_le(v)`, which append a number as
+little-endian bytes. To see the bits of a float use `math.to_bits` and `math.from_bits`
+(`math.f32_to_bits` and `math.f32_from_bits` for an `f32`).
 
 ```colibri
 fn main() {
