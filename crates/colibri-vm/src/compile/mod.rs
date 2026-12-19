@@ -367,7 +367,8 @@ fn free_types(program: &Program) -> Vec<bool> {
 /// failure that is the program's doing (the checker's bounds on locals, list elements and
 /// interpolation parts keep most bodies away from it, but the temporaries of the expressions
 /// around them count too), so it reaches the user as a plain panic and not an internal error.
-const TOO_MANY_REGISTERS: &str = "needs more than 65,535 registers; split it into smaller functions";
+const TOO_MANY_REGISTERS: &str =
+    "needs more than 65,535 registers; split it into smaller functions";
 
 /// The text of the panic for a body that did not compile: the program's own doing is said
 /// plainly, anything else is an internal error.
@@ -932,7 +933,10 @@ impl<'a> FnCompiler<'a> {
         }
         let nregs = c.nlocals + c.max_temps;
         if nregs >= usize::from(u16::MAX) {
-            return Err(Fail::Message(format!("`{}` {TOO_MANY_REGISTERS}", body.name)));
+            return Err(Fail::Message(format!(
+                "`{}` {TOO_MANY_REGISTERS}",
+                body.name
+            )));
         }
         // Never in a chunk compiled for a debugger: it may exchange the `Step` a back edge
         // would skip for a `Breakpoint`.

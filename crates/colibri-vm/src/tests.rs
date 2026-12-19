@@ -1495,7 +1495,9 @@ fn the_largest_function_the_checker_accepts_compiles() {
         .join(",");
     let long_list = format!("fn main() {{\n    let x = [{items}]\n    print(x.len())\n}}\n");
     crate::source::compile_source(&long_list).expect("a list of the most elements compiles");
-    let holes = (0..MAX_REGISTERS).map(|i| format!("{{{i}}}")).collect::<String>();
+    let holes = (0..MAX_REGISTERS)
+        .map(|i| format!("{{{i}}}"))
+        .collect::<String>();
     let long_string = format!("fn main() {{\n    print(\"{holes}\".len())\n}}\n");
     crate::source::compile_source(&long_string).expect("a string of the most parts compiles");
 }
@@ -1506,11 +1508,18 @@ fn the_largest_function_the_checker_accepts_compiles() {
 /// function and not as an internal error.
 #[test]
 fn a_function_that_needs_too_many_registers_panics_plainly() {
-    let locals = |n: usize| (0..n).map(|i| format!("    let a{i} = {i}\n")).collect::<String>();
+    let locals = |n: usize| {
+        (0..n)
+            .map(|i| format!("    let a{i} = {i}\n"))
+            .collect::<String>()
+    };
     let cases = [
         // Variables and a list literal that each fit.
         {
-            let items = (0..10_000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            let items = (0..10_000)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             format!(
                 "fn big() -> int {{\n{}    let x = [{items}]\n    return a0 + x.len()\n}}\nfn main() {{\n    print(big())\n}}\n",
                 locals(59_000)
@@ -1528,7 +1537,9 @@ fn a_function_that_needs_too_many_registers_panics_plainly() {
         },
         // Variables and the parts of a string.
         {
-            let holes = (0..6_000).map(|i| format!("{{a{}}}", i % 100)).collect::<String>();
+            let holes = (0..6_000)
+                .map(|i| format!("{{a{}}}", i % 100))
+                .collect::<String>();
             format!(
                 "fn big() -> int {{\n{}    let s = \"{holes}\"\n    return s.len()\n}}\nfn main() {{\n    print(big())\n}}\n",
                 locals(59_999)
@@ -1537,7 +1548,9 @@ fn a_function_that_needs_too_many_registers_panics_plainly() {
     ];
     for (n, src) in cases.iter().enumerate() {
         let out = crate::source::run_source(src);
-        let panic = out.panic.unwrap_or_else(|| panic!("case {n} ran: {}", out.stdout));
+        let panic = out
+            .panic
+            .unwrap_or_else(|| panic!("case {n} ran: {}", out.stdout));
         assert_eq!(
             panic, "`big` needs more than 65,535 registers; split it into smaller functions",
             "case {n}"

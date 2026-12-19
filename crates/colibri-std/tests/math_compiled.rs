@@ -194,7 +194,9 @@ fn inputs(shape: &str) -> Vec<Vec<V>> {
                     .map(V::F)
                     .collect()
             } else if c == 'S' {
-                BITS.iter().map(|b| V::S(f32::from_bits(*b as u32))).collect()
+                BITS.iter()
+                    .map(|b| V::S(f32::from_bits(*b as u32)))
+                    .collect()
             } else if c == 'U' {
                 BITS.iter().map(|b| V::I(*b as i64)).collect()
             } else if c == 'W' {
@@ -311,10 +313,9 @@ unsafe fn call(ptr: *const u8, shape: &str, io: &mut IoBlock, args: &[V]) -> u64
             "III>I" => std::mem::transmute::<*const u8, extern "C" fn(Io, i64, i64, i64) -> i64>(
                 ptr,
             )(io, i(args[0]), i(args[1]), i(args[2])) as u64,
-            "F>U" => std::mem::transmute::<*const u8, extern "C" fn(Io, f64) -> u64>(ptr)(
-                io,
-                f(args[0]),
-            ),
+            "F>U" => {
+                std::mem::transmute::<*const u8, extern "C" fn(Io, f64) -> u64>(ptr)(io, f(args[0]))
+            }
             "U>F" => f64::to_bits(std::mem::transmute::<
                 *const u8,
                 extern "C" fn(Io, u64) -> f64,
@@ -450,10 +451,7 @@ fn interpret(vm: &mut Vm, name: &str, shape: &str, a: &[V], src: &str) -> Out {
             .unwrap()
             .call(vm, (i(a[0]), i(a[1]), i(a[2])))
             .map(|v| v as u64),
-        "F>U" => vm
-            .get_fn::<(f64,), u64>(name)
-            .unwrap()
-            .call(vm, (f(a[0]),)),
+        "F>U" => vm.get_fn::<(f64,), u64>(name).unwrap().call(vm, (f(a[0]),)),
         "U>F" => vm
             .get_fn::<(u64,), f64>(name)
             .unwrap()
