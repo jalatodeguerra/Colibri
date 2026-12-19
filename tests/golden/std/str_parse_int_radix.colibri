@@ -33,6 +33,17 @@ fn main() {
     print(kind(str.parse_int_radix("-8000000000000000", 16)))
     print(kind(str.parse_int_radix("-8000000000000001", 16)))
     print(kind(str.parse_int_radix("ffffffffffffffff", 16)))
+    // A lone sign, `_` and a digit that is not ASCII are not digits.
+    print(kind(str.parse_int_radix("+", 16)))
+    print(kind(str.parse_int_radix("1_0", 10)))
+    print(kind(str.parse_int_radix("_", 10)))
+    print(kind(str.parse_int_radix("٣", 10)))
+    print(kind(str.parse_int_radix("１", 10)))
+    // `int`'s lowest value in the smallest and the largest radix, and the one below.
+    print(kind(str.parse_int_radix("-1000000000000000000000000000000000000000000000000000000000000000", 2)))
+    print(kind(str.parse_int_radix("1000000000000000000000000000000000000000000000000000000000000000", 2)))
+    print(kind(str.parse_int_radix("-1y2p0ij32e8e8", 36)))
+    print(kind(str.parse_int_radix("1y2p0ij32e8e8", 36)))
 }
 
 // expect: ok 31
@@ -53,4 +64,13 @@ fn main() {
 // expect: OutOfRange
 // expect: ok -9223372036854775808
 // expect: OutOfRange
+// expect: OutOfRange
+// expect: Invalid
+// expect: Invalid
+// expect: Invalid
+// expect: Invalid
+// expect: Invalid
+// expect: ok -9223372036854775808
+// expect: OutOfRange
+// expect: ok -9223372036854775808
 // expect: OutOfRange

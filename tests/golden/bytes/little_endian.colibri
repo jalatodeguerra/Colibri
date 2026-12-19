@@ -44,6 +44,11 @@ fn main() {
     print(math.f32_to_bits(n32.to_bytes().f32_le(0)))
     // The end of the bytes is a valid place to finish a read.
     print(Bytes([1, 0]).u16_le(0))
+    // Only the high byte set: the sign bit of a signed read, the top bit of an unsigned one.
+    let high = Bytes([0, 0, 0, 0, 0, 0, 0, 128])
+    print(high.i64_le(0))
+    print(high.u64_le(0))
+    print(Bytes([0, 0, 0, 128]).i32_le(0))
 }
 
 // expect: 38
@@ -64,3 +69,6 @@ fn main() {
 // expect: 9221120237041090851
 // expect: 2143289635
 // expect: 1
+// expect: -9223372036854775808
+// expect: 9223372036854775808
+// expect: -2147483648

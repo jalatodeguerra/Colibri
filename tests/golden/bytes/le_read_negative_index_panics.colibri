@@ -3,4 +3,4 @@ fn main() {
     print(b.u64_le(-1))
 }
 
-// panic: cannot read 8 bytes at index -1 of Bytes of length 8
+// panic: bytes -1..7 out of bounds for Bytes of length 8

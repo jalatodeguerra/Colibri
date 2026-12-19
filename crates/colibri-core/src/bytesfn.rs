@@ -114,7 +114,8 @@ pub trait BytesOps: Engine {
                             fiber,
                             span,
                             format!(
-                                "cannot read {width} bytes at index {at} of Bytes of length {}",
+                                "bytes {at}..{} out of bounds for Bytes of length {}",
+                                i128::from(at) + width as i128,
                                 b.len()
                             ),
                         ));
@@ -254,7 +255,11 @@ pub trait BytesOps: Engine {
                 Value::Unit
             }
             (_, Some(v)) if is_push_le(op) => {
-                buf.extend_from_slice(&le_bytes(v)[..le_width(op)]);
+                let Some(bytes) = le_bytes(v) else {
+                    drop(buf);
+                    return Err(self.internal(fiber, span, "ill-typed `push_*_le`"));
+                };
+                buf.extend_from_slice(&bytes[..le_width(op)]);
                 Value::Unit
             }
             (Builtin::BytesBuilderLen, _) => Value::Int(buf.len() as i64),
@@ -311,17 +316,18 @@ fn le_width(op: Builtin) -> usize {
 }
 
 /// The little-endian bytes of a number: the first `le_width` of them are the ones to write (the
-/// low bytes of an `Int`, of which the checker has made the value fit its type).
-fn le_bytes(v: &Value) -> [u8; 8] {
+/// low bytes of an `Int`, of which the checker has made the value fit its type), or `None` for
+/// a value that is no number.
+fn le_bytes(v: &Value) -> Option<[u8; 8]> {
     let mut out = [0; 8];
     match v {
         Value::F32(x) => out[..4].copy_from_slice(&x.to_le_bytes()),
         Value::Float(x) => out = x.to_le_bytes(),
         Value::U64(x) => out = x.to_le_bytes(),
         Value::Int(x) => out = x.to_le_bytes(),
-        _ => {}
+        _ => return None,
     }
-    out
+    Some(out)
 }
 
 /// The number of a reader's type in `src` (exactly its width, little-endian).

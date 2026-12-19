@@ -5,4 +5,4 @@ fn main() {
 }
 
 // expect: 84148994
-// panic: cannot read 4 bytes at index 2 of Bytes of length 5
+// panic: bytes 2..6 out of bounds for Bytes of length 5
