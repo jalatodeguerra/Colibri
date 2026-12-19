@@ -18,7 +18,7 @@ use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
 use super::{
     tests, tests_activate, tests_buf, tests_const, tests_defer, tests_dyn, tests_forlist,
-    tests_narrow, tests_num, tests_sync, tests_vec,
+    tests_narrow, tests_num, tests_option, tests_sync, tests_vec,
 };
 
 /// A program of the corpus.
@@ -553,6 +553,21 @@ fn corpus() -> Vec<Prog> {
         .activated("seeded_chain"),
         Prog::new("defer", &["defer"], tests_defer::SRC, &tests_defer::ROOTS).makers(&["make_log"]),
         Prog::new(
+            "Option of a class",
+            &["none_and_some_of_an_object"],
+            tests_option::SRC,
+            &tests_option::ROOTS,
+        )
+        .makers(&tests_option::MAKERS),
+        Prog::new(
+            "Option of a class in an activated graph",
+            &[],
+            tests_option::SRC,
+            &tests_option::HOLDER_ROOTS,
+        )
+        .makers(&tests_option::MAKERS)
+        .activated("mk_holder"),
+        Prog::new(
             "for over a list",
             &["for_in_list_of_scalars"],
             tests_forlist::SRC,
@@ -780,20 +795,12 @@ fn table_rows() -> Vec<(String, String)> {
 /// source with the state passed in), the function to compile, and the text of the refusal. The
 /// test fails when one compiles, and says to move it to a program of [`corpus`]: a waiting row
 /// and a covered row are never the same row.
-const WAITING: [(&str, &str, &str, &str); 2] = [
-    (
-        "string_literal_and_const_compared",
-        "const NAME = \"abc\"\nfn is_abc(s: str) -> bool => s == \"abc\"\nfn f(i: int) -> int {\n let mut a = 0\n if NAME == \"abc\" { a += 1 }\n if is_abc(NAME) { a += 1 }\n return a + i\n}",
-        "f",
-        "no compiled form for the type str",
-    ),
-    (
-        "none_and_some_of_an_object",
-        "class G { g: float }\nfn f(i: int, g: G) -> float {\n let o: Option[G] = if i > 5 { some(g) } else { none }\n match o {\n  some(x) => { return x.g }\n  none => { return 1.0 }\n }\n}",
-        "f",
-        "NewVariant",
-    ),
-];
+const WAITING: [(&str, &str, &str, &str); 1] = [(
+    "string_literal_and_const_compared",
+    "const NAME = \"abc\"\nfn is_abc(s: str) -> bool => s == \"abc\"\nfn f(i: int) -> int {\n let mut a = 0\n if NAME == \"abc\" { a += 1 }\n if is_abc(NAME) { a += 1 }\n return a + i\n}",
+    "f",
+    "no compiled form for the type str",
+)];
 
 /// The rows that run through `colibri-std`'s program, because their functions are `math` module
 /// functions that the compiler lowers by name, which only the runtime's program has: their
@@ -1346,6 +1353,14 @@ fn the_generated_programs_cover_the_allow_list() {
         "assert(",
         "panic(",
         "= g0(",
+        // `Option[Cell]`: the forms of a generated option (design 6.2).
+        ": Option[Cell] = ",
+        "if let some(",
+        "none => {",
+        "} else { none })",
+        "first_of(",
+        ".link",
+        ".alt",
     ];
     let mut missing: Vec<&str> = wanted.to_vec();
     for seed in 0..300 {
@@ -1353,6 +1368,39 @@ fn the_generated_programs_cover_the_allow_list() {
         missing.retain(|w| !g.src.contains(w));
     }
     assert!(missing.is_empty(), "no program of 300 has {missing:?}");
+}
+
+/// The `Rack` that `mk_shape` and `mk_rack` make has `some` and `none` in each of `link` and
+/// `alt`, by seed, so that a generated read of either field reaches both arms.
+#[test]
+fn the_generated_rack_has_both_arms_in_each_option_field() {
+    use super::tests::{Arg, Harness, Outcome};
+    let src = format!(
+        "{}\nfn link_some(r: Rack) -> int {{ if let some(c) = r.link {{ return 1 }} return 0 }}\n\
+         fn alt_some(r: Rack) -> int {{ if let some(c) = r.alt {{ return 1 }} return 0 }}\nfn main() {{}}\n",
+        super::diff_gen::PRELUDE
+    );
+    let mut h = Harness::new(&src, &["link_some", "alt_some"]);
+    let mut seen = [[false; 2]; 2];
+    for seed in 0..6 {
+        let id = h.fn_id("mk_rack");
+        let r = h
+            .machine
+            .call(
+                &mut h.fiber,
+                id,
+                vec![colibri_core::value::Value::Int(seed)],
+            )
+            .unwrap();
+        h.keep(&r);
+        for (i, name) in ["link_some", "alt_some"].into_iter().enumerate() {
+            let Outcome::Int(v) = h.interpret(name, &[Arg::Ref(r.clone())]) else {
+                panic!("{name}")
+            };
+            seen[i][v as usize] = true;
+        }
+    }
+    assert_eq!(seen, [[true; 2]; 2], "[link, alt] x [none, some] by seed");
 }
 
 /// The generated field loops call the pure math functions of the run-time table (row 19), and
@@ -1399,6 +1447,10 @@ fn generated_programs_report_a_defect_of_the_lowering() {
         (Mutation::NoFrozenCheck, Miss::Result),
         (Mutation::WrongAux, Miss::Aux),
         (Mutation::WrongLine, Miss::Fault),
+        // `Option[Cell]` statements: a `some` that takes the `none` arm, and a field read as
+        // `none`.
+        (Mutation::OptionNeverSome, Miss::Result),
+        (Mutation::OptionAlwaysNone, Miss::Result),
     ] {
         let mut seen = Vec::new();
         for seed in 0..n {

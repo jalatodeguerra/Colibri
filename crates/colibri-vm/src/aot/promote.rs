@@ -185,8 +185,23 @@
 //! The preheader loads every promoted field, and computes its base, whether or not the loop
 //! would have reached an access of it: the load is *speculated*. That is safe for an object whose
 //! class is the class of the field's tag, which every reference of compiled code is (a
-//! `Kind::Obj` register holds an object of its class, never none: `Option` has no compiled form),
-//! with one exception: **the receiver of an interface call**. Its arms, once inlined, access the
+//! `Kind::Obj` register holds an object of its class, never none), with two exceptions. The
+//! first is **the object of a `some`**: an `Option[C]` register is the object's address or 0, and
+//! a loop that tests one it did not make (`for ... { match o { some(x) => ... x.g ... } }` with
+//! `o` read before the loop) reaches `x.g` only when `o` is a `some`; a load hoisted before the
+//! loop would read through 0. The lowering of `Unpack` therefore gives the payload a value of its
+//! own, `o | 0`, which the pass cannot rebuild before the loop (it rebuilds only the
+//! additions of a constant and the loads below), and which is defined in the arm the test
+//! guards: a base made in the loop is no base, and one made before the loop, outside the arm's
+//! test, is one the loop is reached through (`if let some(x) = o { for ... { x.g } }` promotes as
+//! any object does). The guard rests on a second fact: the pass rebuilds a `readonly` load (the field
+//! block, a list header) wherever it finds it, so it relies on no `readonly` load ever being
+//! marked `can_move` (which would let the optimiser hoist it past the test that guards it);
+//! `lower::ro_flags` builds every one of them and asserts it in debug builds. The marker is
+//! folded away by the optimiser after the pass. (The reasoning
+//! lives in `Unpack` of `lower.rs`; `Mutation::OptionNoMarker` and `tests_option` show that
+//! without it the field of the first shape is promoted.) The second is **the receiver of an
+//! interface call**. Its arms, once inlined, access the
 //! fields of every class that implements the interface through the one receiver, and only the arm
 //! of the receiver's own class runs. Speculated, the arm of another class reads the receiver's
 //! memory with that class's layout: past the end of a smaller object, or the inline first field

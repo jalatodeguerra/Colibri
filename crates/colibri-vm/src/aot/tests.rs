@@ -9,6 +9,7 @@ use cranelift_jit::JITModule;
 
 use colibri_check::HostEnv;
 use colibri_check::host::{body_hash, header_line};
+use colibri_check::types::{OPTION_TYPE, VARIANT_SOME};
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{
     FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC, FAULT_NONE,
@@ -855,6 +856,19 @@ pub(super) fn contents(v: &CoValue) -> Vec<u64> {
         CoValue::Float(f) => out.push(f.to_bits()),
         CoValue::Bool(b) => out.push(u64::from(*b)),
         CoValue::Obj(_) | CoValue::List(_) => out.extend(contents(x)),
+        // An `Option[C]` is `none` (0), or 1 and the object of a `some`; a `some` is either a
+        // `SomeObj` or, before the walk of `activate` has rewritten it, a boxed `Option` enum.
+        CoValue::SomeObj(o) => {
+            out.push(1);
+            out.extend(contents(&CoValue::Obj(Rc::clone(o))));
+        }
+        CoValue::Enum(e) if e.ty == OPTION_TYPE && e.payload.is_empty() => out.push(0),
+        CoValue::Enum(e)
+            if e.ty == OPTION_TYPE && e.variant == VARIANT_SOME && e.payload.len() == 1 =>
+        {
+            out.push(1);
+            out.extend(contents(&e.payload[0]));
+        }
         // An interface value: what it wraps (a class object).
         CoValue::Dyn(d) => {
             out.push(u64::from(d.impl_id));

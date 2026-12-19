@@ -61,6 +61,8 @@ pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
         Kind::Unit | Kind::Lit(_) | Kind::Io(_) => vec![],
         Kind::Int
         | Kind::Obj(_)
+        | Kind::Opt(_)
+        | Kind::OptSome(_)
         | Kind::Dyn(_)
         | Kind::List(_)
         | Kind::Sync(_)
@@ -120,6 +122,19 @@ fn kernel_elem(e: ElemKind) -> u32 {
 
 fn flags() -> MemFlagsData {
     MemFlagsData::trusted()
+}
+
+/// The flags of a `readonly` load (a field block, a list header, a const table entry). It is
+/// never `can_move`: the promotion pass rebuilds a `readonly` load before a loop without asking
+/// where it was (module documentation of `promote`, "Speculation"), which is sound only because
+/// a load that the optimiser could hoist past the test guarding it is never `readonly` here.
+fn ro_flags() -> MemFlagsData {
+    let f = flags().with_readonly(true);
+    debug_assert!(
+        !f.can_move(),
+        "a readonly load of the lowering is never `can_move`"
+    );
+    f
 }
 
 /// The bytes of an element of `el`.
@@ -283,6 +298,15 @@ pub enum Mutation {
     /// barrier in every one. The results do not change, the promoted fields drop: the positive
     /// control of the generator's math calls in field loops.
     MathNotPure,
+    /// A test of `some` never holds (and one of `none` always does): a `some` takes the `none` arm.
+    /// (Not the inverse, which would unpack 0.)
+    OptionNeverSome,
+    /// A field or an element of type `Option[C]` is always read as `none`.
+    OptionAlwaysNone,
+    /// The payload of a `some` is not marked for the promotion pass (see `Op::Unpack`): a loop
+    /// that tests an `Option` that it did not make gets fields promoted through a base that may
+    /// be 0.
+    OptionNoMarker,
 }
 
 /// Whether `min` and `max` may combine the bits of equal operands on `isa` ([`Em::select_flushes`]).
@@ -767,7 +791,7 @@ impl<'a, 'b> Em<'a, 'b> {
             ConstSite::Fold(Folded::Bool(x)) => self.b.ins().iconst(I8, i64::from(x)),
             ConstSite::Table(i) => {
                 let ct = self.ct;
-                let ro = flags().with_readonly(true);
+                let ro = ro_flags();
                 let table = self.b.ins().load(I64, ro, self.io, ct.io_consts);
                 let off = i64::from(i) * i64::from(ct.const_size) + i64::from(ct.const_payload);
                 let off =
@@ -784,20 +808,14 @@ impl<'a, 'b> Em<'a, 'b> {
 
     /// A load of a `u32` field of the block (or of an array element) as an `int`: zero-extended.
     fn io_u32(&mut self, off: i32) -> Value {
-        let v = self
-            .b
-            .ins()
-            .load(I32, flags().with_readonly(true), self.io, off);
+        let v = self.b.ins().load(I32, ro_flags(), self.io, off);
         self.b.ins().uextend(I64, v)
     }
 
     /// The array that the pointer at `off` of the block points at, at element `ix` of `size`
     /// bytes, as the address of the element. The pointer is the host's, valid for the call.
     fn io_elem_addr(&mut self, off: i32, ix: Value, size: i64) -> Value {
-        let base = self
-            .b
-            .ins()
-            .load(I64, flags().with_readonly(true), self.io, off);
+        let base = self.b.ins().load(I64, ro_flags(), self.io, off);
         let scaled = self.b.ins().imul_imm_s(ix, size);
         self.b.ins().iadd(base, scaled)
     }
@@ -809,7 +827,7 @@ impl<'a, 'b> Em<'a, 'b> {
     /// function and line, with the count as the length.
     fn io_accessor(&mut self, acc: IoAccessor, args: &[Value], d: Reg, ret: &Kind, pc: usize) {
         let f = self.ct.io_in;
-        let ro = flags().with_readonly(true);
+        let ro = ro_flags();
         let v = match acc {
             IoAccessor::Frames => self.io_u32(f.frames),
             IoAccessor::InChannels => self.io_u32(f.in_channels),
@@ -924,7 +942,7 @@ impl<'a, 'b> Em<'a, 'b> {
         #[cfg(test)]
         let pure = pure && self.mutation != Mutation::MathNotPure;
         self.table_used = true;
-        let ro = flags().with_readonly(true);
+        let ro = ro_flags();
         let ct = self.ct;
         let rt = self.b.ins().load(I64, ro, self.io, ct.io_rt);
         let fns = self.b.ins().load(I64, ro, rt, ct.rt_fns);
@@ -1338,7 +1356,7 @@ impl<'a, 'b> Em<'a, 'b> {
         if ct.fields_inline(fields.len()) {
             (o, ct.class_fields + idx as i32 * ct.value_size)
         } else {
-            let block = self.ld(I64, flags().with_readonly(true), o, ct.class_fields);
+            let block = self.ld(I64, ro_flags(), o, ct.class_fields);
             (block, idx as i32 * ct.value_size)
         }
     }
@@ -1356,6 +1374,25 @@ impl<'a, 'b> Em<'a, 'b> {
             Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) | Kind::Slot(_) => {
                 let w = self.ld(I64, wfl, base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
+            }
+            // An `Option[C]`: `some(obj)` is the object itself with the tag `some_obj`, and a
+            // `none` any other tag (the walk of `activate` left no other form, 7.4.6). The
+            // register holds the object's address, or 0.
+            Kind::Opt(_) | Kind::OptSome(_) => {
+                let tag = self.ld(I8, flags(), base, off + ct.value_tag);
+                let w = self.ld(I64, wfl, base, off + ct.value_word);
+                let obj = self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data));
+                #[cfg(test)]
+                let want = if self.mutation == Mutation::OptionAlwaysNone {
+                    ct.tag_some_obj.wrapping_add(1)
+                } else {
+                    ct.tag_some_obj
+                };
+                #[cfg(not(test))]
+                let want = ct.tag_some_obj;
+                let some = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(want));
+                let none = self.b.ins().iconst(I64, 0);
+                self.b.ins().select(some, obj, none)
             }
             // An interface value: the object of its `DynVal`, then the class object that its
             // `val` holds (the walk checked that it is one, of a class that implements the
@@ -1446,12 +1483,7 @@ impl<'a, 'b> Em<'a, 'b> {
     /// `payload` word. The word is fixed for the life of the handle (the layout contract), which
     /// is longer than any borrow of it, so the load is `readonly`.
     fn sync_payload(&mut self, handle: Value) -> Value {
-        self.ld(
-            I64,
-            flags().with_readonly(true),
-            handle,
-            self.ct.sync_payload,
-        )
+        self.ld(I64, ro_flags(), handle, self.ct.sync_payload)
     }
 
     /// The address of cell `ix` of the array at `payload`, after the bounds compare: `ix >= len`
@@ -1460,7 +1492,7 @@ impl<'a, 'b> Em<'a, 'b> {
     /// never change once the array is made, hence `readonly`.
     fn param_cell(&mut self, payload: Value, ix: Value, pc: usize) -> Value {
         let ct = self.ct;
-        let ro = flags().with_readonly(true);
+        let ro = ro_flags();
         let len = self.ld(I64, ro, payload, ct.sync_array_len);
         self.check_bounds(ix, len, pc);
         let cells = self.ld(I64, ro, payload, ct.sync_array_cells);
@@ -1627,12 +1659,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 unreachable!("a buffer slot operation is lowered by `slot_op`")
             }
             SyncKind::ParamLen => {
-                let len = self.ld(
-                    I64,
-                    flags().with_readonly(true),
-                    payload,
-                    self.ct.sync_array_len,
-                );
+                let len = self.ld(I64, ro_flags(), payload, self.ct.sync_array_len);
                 self.set(x, &Kind::Int, len);
             }
         }
@@ -1664,7 +1691,7 @@ impl<'a, 'b> Em<'a, 'b> {
 
     /// The address of the slot for index `i` (the first word of it).
     fn ring_slot(&mut self, payload: Value, i: Value, nfields: usize) -> Value {
-        let ro = flags().with_readonly(true);
+        let ro = ro_flags();
         let mask = self.ld(I64, ro, payload, self.ct.ring_mask);
         let slots = self.ld(I64, ro, payload, self.ct.ring_slots);
         let at = self.b.ins().band(i, mask);
@@ -1732,7 +1759,7 @@ impl<'a, 'b> Em<'a, 'b> {
         self.tsan_edge(true, other_at);
         let blocked = if push {
             let used = self.b.ins().isub(mine, other);
-            let cap = self.ld(I64, flags().with_readonly(true), payload, ct.ring_cap);
+            let cap = self.ld(I64, ro_flags(), payload, ct.ring_cap);
             let full = self
                 .b
                 .ins()
@@ -2536,6 +2563,75 @@ impl<'a, 'b> Em<'a, 'b> {
                 let (t, f) = (self.block(jt(i64::from(off))), self.block(pc + 1));
                 self.b.ins().brif(done, f, &[], t, &[]);
                 return Ok(true);
+            }
+            // `none` is 0 and `some(object)` the object's address (design 6.2, 7.4.6).
+            Op::NewVariant { d, .. } => {
+                let (k, v) = match eff.defs[0].1.clone() {
+                    k @ Kind::OptSome(_) => {
+                        let Op::NewVariant { site, .. } = op else {
+                            unreachable!()
+                        };
+                        let Some(crate::bytecode::Site::Variant(_, _, regs)) =
+                            self.an.chunk.sites.get(usize::from(site))
+                        else {
+                            unreachable!("the analysis read the site")
+                        };
+                        (k, self.get(st, regs[0]))
+                    }
+                    k => (k, self.b.ins().iconst(I64, 0)),
+                };
+                self.set(d, &k, v);
+            }
+            // The test of an `Option`: the word is the object's address or 0. A test whose
+            // outcome the analysis knows has one successor (as a known `bool` has).
+            Op::TestVariant { r, v } => {
+                if let [to] = eff.succs[..] {
+                    if to == pc + 1 {
+                        return Ok(false);
+                    }
+                    let t = self.block(to);
+                    self.b.ins().jump(t, &[]);
+                    return Ok(true);
+                }
+                let x = self.get(st, r);
+                let c = if v == colibri_check::types::VARIANT_SOME {
+                    self.b.ins().icmp_imm_s(IntCC::NotEqual, x, 0)
+                } else {
+                    self.b.ins().icmp_imm_s(IntCC::Equal, x, 0)
+                };
+                #[cfg(test)]
+                let c = if self.mutation == Mutation::OptionNeverSome {
+                    let never = v == colibri_check::types::VARIANT_SOME;
+                    self.b.ins().iconst(I8, i64::from(!never))
+                } else {
+                    c
+                };
+                let (pass, fail) = (self.block(eff.succs[0]), self.block(eff.succs[1]));
+                self.b.ins().brif(c, pass, &[], fail, &[]);
+                return Ok(true);
+            }
+            // The object of a `some`: the same address, but a value of its own that the promotion
+            // pass cannot rebuild before a loop (see `promote.rs`, "Speculation"): the `or` is
+            // the marker, and the optimiser folds it away after the pass.
+            Op::Unpack { d, s, .. } | Op::UnpackMove { l: d, s, .. } => {
+                let x = self.get(st, s);
+                #[cfg(test)]
+                let marked = self.mutation != Mutation::OptionNoMarker;
+                #[cfg(not(test))]
+                let marked = true;
+                let obj = if marked {
+                    let zero = self.b.ins().iconst(I64, 0);
+                    self.b.ins().bor(x, zero)
+                } else {
+                    x
+                };
+                let k = eff.defs[0].1.clone();
+                self.set(d, &k, obj);
+                if matches!(op, Op::UnpackMove { .. }) {
+                    let t = self.block(pc + 2);
+                    self.b.ins().jump(t, &[]);
+                    return Ok(true);
+                }
             }
             Op::TestInt { r, k } => {
                 let x = self.get(st, r);
