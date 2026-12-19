@@ -52,7 +52,8 @@
 # "refused" row (it must allocate) cannot state: a closure call or a non-`@realtime` method call
 # (unknown callee), recursion, the blocking primitives, and a function value of a plain function
 # (`let f = twice` measured 0 allocations and 0 frees: it is refused because its call is a
-# `Callee::Value`). Reference-typed writes that may free the last reference have no row: the free
+# `Callee::Value`), a `str` result and an order of strings (`<`, `<=`, `>`, `>=`: refused because
+# compiled code has no such form, not because it allocates). Reference-typed writes that may free the last reference have no row: the free
 # happens only on the call that drops it, not on every call. The tests of the pass itself
 # (`crates/colibri-check/tests/realtime.rs`) cover them.
 #
