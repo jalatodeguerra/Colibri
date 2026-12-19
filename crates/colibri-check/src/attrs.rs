@@ -159,6 +159,11 @@ impl Checker<'_> {
                 "`@inline` was removed: inlining is the engine's decision, so there is nothing to write; the attributes are {known}"
             ));
         }
+        if name == "io" {
+            diag = diag.with_hint(
+                "`@io` declares an io class and its accessors, and appears only in a host interface file (`@io @host class` and `@io(accessor)` on its methods)",
+            );
+        }
         self.report(diag);
     }
 

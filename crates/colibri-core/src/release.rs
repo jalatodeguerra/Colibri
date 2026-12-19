@@ -724,6 +724,7 @@ mod tests {
             module: None,
             open: false,
             shared_host: false,
+            io_class: false,
         }
     }
 

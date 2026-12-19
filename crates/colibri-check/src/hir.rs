@@ -166,6 +166,12 @@ pub struct HostFnDef {
     /// The interface marks the function `@realtime` (`Registration::realtime()` in Rust): the
     /// host promises that it neither allocates nor blocks, and `@realtime` code may call it.
     pub realtime: bool,
+    /// `@io(accessor)` on a method of an io class: the field of the `IoBlock` it reads. Such a
+    /// method is also `realtime`.
+    pub io: Option<IoAccessor>,
+    /// For a method with a `self` receiver: the type of the class (or struct) it belongs to. A
+    /// static function (`Type.make(...)`) has none, however its first parameter is typed.
+    pub receiver: Option<TypeId>,
 }
 
 /// What a runtime value's type looks like to interface dispatch: the head of a type, without
@@ -242,6 +248,9 @@ pub struct TypeDef {
     /// A host class marked `@host(shared)`: its values are immutable `Send + Sync` handles that
     /// may cross thread boundaries (`task.run`, `Channel`, `Shared`, `Mutex`).
     pub shared_host: bool,
+    /// A host class marked `@io`: an io class (real-time design 3.6). In compiled real-time code
+    /// a value of it is the hidden `io` pointer, and its `@io(accessor)` methods are loads.
+    pub io_class: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1051,6 +1060,156 @@ impl MathFn {
             MathFn::Atan2 | MathFn::Pow | MathFn::Hypot => 2,
             _ => 1,
         }
+    }
+}
+
+/// What an `@io(accessor)` method of an `@io` host class reads from the `IoBlock` that compiled
+/// real-time code is handed (real-time design 3.6): the fixed vocabulary of the block's fields.
+/// The checker validates the method's signature against the accessor, and the compiler lowers a
+/// call to a load. The interpreter knows nothing of it: an io class is an ordinary host class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IoAccessor {
+    Frames,
+    InChannels,
+    OutChannels,
+    SideChannels,
+    EventCount,
+    Input,
+    Sidechain,
+    Output,
+    IsConstant,
+    EventKind,
+    EventTime,
+    EventId,
+    EventChan,
+    EventValue,
+    TransportValid,
+    SigNum,
+    SigDen,
+    Tempo,
+    BeatPosition,
+    BarStart,
+}
+
+/// The type an io accessor takes (after `self`) or gives, in the words of the interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoTy {
+    Int,
+    Float,
+    Bool,
+    /// `Slice[f32]`
+    Slice,
+    /// `SliceMut[f32]`
+    SliceMut,
+}
+
+impl IoTy {
+    /// The type as written in an interface.
+    pub fn text(self) -> &'static str {
+        match self {
+            IoTy::Int => "int",
+            IoTy::Float => "float",
+            IoTy::Bool => "bool",
+            IoTy::Slice => "Slice[f32]",
+            IoTy::SliceMut => "SliceMut[f32]",
+        }
+    }
+}
+
+impl IoAccessor {
+    /// Every accessor, in the order of the enum.
+    pub const ALL: [IoAccessor; 20] = [
+        IoAccessor::Frames,
+        IoAccessor::InChannels,
+        IoAccessor::OutChannels,
+        IoAccessor::SideChannels,
+        IoAccessor::EventCount,
+        IoAccessor::Input,
+        IoAccessor::Sidechain,
+        IoAccessor::Output,
+        IoAccessor::IsConstant,
+        IoAccessor::EventKind,
+        IoAccessor::EventTime,
+        IoAccessor::EventId,
+        IoAccessor::EventChan,
+        IoAccessor::EventValue,
+        IoAccessor::TransportValid,
+        IoAccessor::SigNum,
+        IoAccessor::SigDen,
+        IoAccessor::Tempo,
+        IoAccessor::BeatPosition,
+        IoAccessor::BarStart,
+    ];
+
+    /// The name in `@io(name)`.
+    pub fn name(self) -> &'static str {
+        match self {
+            IoAccessor::Frames => "frames",
+            IoAccessor::InChannels => "in_channels",
+            IoAccessor::OutChannels => "out_channels",
+            IoAccessor::SideChannels => "side_channels",
+            IoAccessor::EventCount => "event_count",
+            IoAccessor::Input => "input",
+            IoAccessor::Sidechain => "sidechain",
+            IoAccessor::Output => "output",
+            IoAccessor::IsConstant => "is_constant",
+            IoAccessor::EventKind => "event_kind",
+            IoAccessor::EventTime => "event_time",
+            IoAccessor::EventId => "event_id",
+            IoAccessor::EventChan => "event_chan",
+            IoAccessor::EventValue => "event_value",
+            IoAccessor::TransportValid => "transport_valid",
+            IoAccessor::SigNum => "sig_num",
+            IoAccessor::SigDen => "sig_den",
+            IoAccessor::Tempo => "tempo",
+            IoAccessor::BeatPosition => "beat_position",
+            IoAccessor::BarStart => "bar_start",
+        }
+    }
+
+    /// The accessor called `name`, if there is one.
+    pub fn from_name(name: &str) -> Option<IoAccessor> {
+        IoAccessor::ALL.into_iter().find(|a| a.name() == name)
+    }
+
+    /// The type of the one parameter after `self` (a channel or an event index: always `int`),
+    /// or `None` for an accessor without one.
+    pub fn index(self) -> Option<IoTy> {
+        match self {
+            IoAccessor::Input
+            | IoAccessor::Sidechain
+            | IoAccessor::Output
+            | IoAccessor::IsConstant
+            | IoAccessor::EventKind
+            | IoAccessor::EventTime
+            | IoAccessor::EventId
+            | IoAccessor::EventChan
+            | IoAccessor::EventValue => Some(IoTy::Int),
+            _ => None,
+        }
+    }
+
+    /// The result type.
+    pub fn result(self) -> IoTy {
+        match self {
+            IoAccessor::Input | IoAccessor::Sidechain => IoTy::Slice,
+            IoAccessor::Output => IoTy::SliceMut,
+            IoAccessor::IsConstant => IoTy::Bool,
+            IoAccessor::EventValue
+            | IoAccessor::Tempo
+            | IoAccessor::BeatPosition
+            | IoAccessor::BarStart => IoTy::Float,
+            _ => IoTy::Int,
+        }
+    }
+
+    /// The signature as written, for messages: `fn(self, c: int) -> Slice[f32]`.
+    pub fn signature_text(self) -> String {
+        let idx = match self.index() {
+            Some(t) => format!(", index: {}", t.text()),
+            None => String::new(),
+        };
+        format!("fn(self{idx}) -> {}", self.result().text())
     }
 }
 

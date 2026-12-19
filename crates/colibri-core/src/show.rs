@@ -631,6 +631,7 @@ mod tests {
                 module: None,
                 open: false,
                 shared_host: false,
+                io_class: false,
                 kind: TypeDefKind::Struct {
                     fields: vec![field("name"), field("hp")],
                 },
@@ -642,6 +643,7 @@ mod tests {
                 module: None,
                 open: false,
                 shared_host: false,
+                io_class: false,
                 kind: TypeDefKind::Enum {
                     variants: vec![
                         variant("Circle", vec![field("radius")], true),
@@ -657,6 +659,7 @@ mod tests {
                 module: None,
                 open: false,
                 shared_host: false,
+                io_class: false,
                 kind: TypeDefKind::Struct {
                     fields: vec![field("next")],
                 },

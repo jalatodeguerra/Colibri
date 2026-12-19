@@ -399,7 +399,10 @@ impl<'a> Checker<'a> {
             None => decl.name.name.clone(),
         };
         self.declare_deprecation(DeprKey::Fn(id), &shown, &item.attrs);
-        let realtime = self.realtime_attr(&item.attrs);
+        // An `@io(accessor)` method (an interface file only: `validate` refuses it elsewhere, and
+        // the attribute is unknown in a program) is a load from the block, so it is realtime.
+        let realtime = self.realtime_attr(&item.attrs)
+            || (self.collecting_host && host::io_of(item).is_some());
         if (ctx.owner.is_some() || ctx.self_ty.is_some())
             && !self.collecting_host
             && self.extern_lib.is_none()
@@ -425,6 +428,7 @@ impl<'a> Checker<'a> {
                 },
                 positional: !is_extern && item.attrs.iter().any(|a| a.name.name == "positional"),
                 op: if is_extern { None } else { host::op_of(item) },
+                io: if is_extern { None } else { host::io_of(item) },
             }
         });
         let poisoned = sig.poisoned

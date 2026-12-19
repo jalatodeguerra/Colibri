@@ -42,6 +42,7 @@ fn def(name: &str, module: Option<&str>, kind: TypeDefKind) -> TypeDef {
         module: module.map(str::to_string),
         open: false,
         shared_host: false,
+        io_class: false,
     }
 }
 

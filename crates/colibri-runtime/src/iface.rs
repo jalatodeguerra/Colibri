@@ -327,7 +327,12 @@ fn render_methods(
                 None => params.push(format!("{n}: {ty}")),
             }
         }
-        let realtime = if m.realtime { "@realtime " } else { "" };
+        // An io accessor is realtime by its attribute: `@io(accessor)` stands for both.
+        let realtime = match (&m.io, m.realtime) {
+            (Some(acc), _) => format!("@io({acc}) "),
+            (None, true) => "@realtime ".to_string(),
+            (None, false) => String::new(),
+        };
         body.push_str(&format!(
             "    {realtime}fn {}({})",
             m.name,
@@ -442,9 +447,10 @@ pub(crate) fn render(
                     render_methods(&mut body, reg, vm_scope, module, name, &vm.methods);
                 }
             }
-            TypeDecl::Class { name, shared } => {
+            TypeDecl::Class { name, shared, io } => {
                 let attr = if *shared { "@host(shared)" } else { "@host" };
-                body.push_str(&format!("{attr} class {name} {{}}\n"));
+                let io = if *io { "@io " } else { "" };
+                body.push_str(&format!("{io}{attr} class {name} {{}}\n"));
                 let methods = reg
                     .classes
                     .iter()

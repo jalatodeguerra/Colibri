@@ -94,12 +94,40 @@ pub struct Contract {
     pub const_size: i32,
     /// `io.const.payload`: where the value's bits (or the object's address) are in an entry.
     pub const_payload: i32,
+    /// The fields of the block that an io accessor loads (`io.frames` ... `io.transport.sig_den`,
+    /// core row 21): offsets from the start of the block.
+    pub io_in: IoFields,
     /// `io.rt`: the word of the block that points at the [`RtTable`](colibri_rt_abi::RtTable).
     pub io_rt: i32,
     /// `io.rt.fns`: the word of the table that points at its entries.
     pub rt_fns: i32,
     /// The slot numbers (`io.rt.slot.*`).
     pub slots: Slots,
+}
+
+/// The offsets of the fields of the `IoBlock` that the `@io(accessor)` methods read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoFields {
+    pub frames: i32,
+    pub in_channels: i32,
+    pub out_channels: i32,
+    pub side_channels: i32,
+    pub constant_in: i32,
+    pub inputs: i32,
+    pub outputs: i32,
+    pub sidechain: i32,
+    pub event_count: i32,
+    pub event_kind: i32,
+    pub event_time: i32,
+    pub event_id: i32,
+    pub event_chan: i32,
+    pub event_value: i32,
+    pub transport_valid: i32,
+    pub tempo: i32,
+    pub beat_position: i32,
+    pub bar_start: i32,
+    pub sig_num: i32,
+    pub sig_den: i32,
 }
 
 /// The `RtTable` slot numbers compiled code uses, read from the layout like every other number:
@@ -324,6 +352,28 @@ impl Contract {
             io_consts: off("io.consts")?,
             const_size: off("io.const.size")?,
             const_payload: off("io.const.payload")?,
+            io_in: IoFields {
+                frames: off("io.frames")?,
+                in_channels: off("io.in_channels")?,
+                out_channels: off("io.out_channels")?,
+                side_channels: off("io.side_channels")?,
+                constant_in: off("io.constant_in")?,
+                inputs: off("io.inputs")?,
+                outputs: off("io.outputs")?,
+                sidechain: off("io.sidechain")?,
+                event_count: off("io.events.count")?,
+                event_kind: off("io.events.kind")?,
+                event_time: off("io.events.time")?,
+                event_id: off("io.events.id")?,
+                event_chan: off("io.events.chan")?,
+                event_value: off("io.events.value")?,
+                transport_valid: off("io.transport.valid")?,
+                tempo: off("io.transport.tempo")?,
+                beat_position: off("io.transport.beat_position")?,
+                bar_start: off("io.transport.bar_start")?,
+                sig_num: off("io.transport.sig_num")?,
+                sig_den: off("io.transport.sig_den")?,
+            },
             io_rt: off("io.rt")?,
             rt_fns: off("io.rt.fns")?,
             slots,

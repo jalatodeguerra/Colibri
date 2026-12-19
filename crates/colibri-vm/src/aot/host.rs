@@ -24,16 +24,30 @@
 //!   `int`, `float` and `bool`; the `(ptr, len)` pairs of the views come with the bindings that
 //!   need them (the host package).
 //!   A receiver or parameter that needs a `Value::Host` is refused (design 8.3: no `Value::Host`
-//!   is ever an argument or a graph node), and so are the `AudioIO`, `Events` and `Transport`
-//!   classes, whose accessors lower to `IoBlock` loads (design 3.6) in the row that builds them.
+//!   is ever an argument or a graph node).
+//!
+//! An **io class** (`@io @host class` in a host interface, core row 21) is the one host class that
+//! has a compiled form: a value of it is the hidden `io` pointer, so it takes no slot of its own
+//! ([`Kind::Io`]). Its methods are lowered in one of two ways:
+//!
+//! * a method marked `@io(accessor)` ([`IoAccessor`]) is **inline loads** from the `IoBlock`
+//!   ([`Lowering::Io`]): the argument-free ones are a plain load (a `u32` field is zero-extended
+//!   to `int`), the indexed ones compare the index with the count they are bounded by and fault
+//!   with `BOUNDS` otherwise, and the views are `(pointer, frames)`;
+//! * any other `@realtime` method is a shim with the receiver dropped: `extern "C" fn(io, args..)
+//!   -> ret` of `int`, `float` and `bool` ([`Lowering::Shim`]).
 
-use colibri_check::hir::{Builtin, HostFnId, Intrinsic, MathFn, Num, NumMethod, Program};
+use colibri_check::hir::{
+    Builtin, HostFnDef, HostFnId, Intrinsic, IoAccessor, MathFn, Num, NumMethod, Program,
+};
 use colibri_check::host::STD_PREFIX;
-use colibri_check::types::{IntTy, Ty};
+use colibri_check::types::{IntTy, SLICE_MUT_TYPE, SLICE_TYPE, Ty};
 
 use colibri_rt_abi::ShimTy;
 
-use super::kinds::{Kind, kind_of};
+use colibri_check::hir::IoTy;
+
+use super::kinds::{IO_NOT_STORED, Kind, kind_of};
 use crate::bytecode::{Chunk, Site};
 
 /// The functions of the standard `math` module that are marked realtime and are not VM
@@ -156,6 +170,8 @@ impl MathHost {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lowering {
     Math(MathHost),
+    /// Inline loads from the `IoBlock`: the method of an io class marked `@io(accessor)`.
+    Io(IoAccessor),
     /// Through the table, at the slot `slot::HOST + index` of the shim numbering of the program.
     Shim,
 }
@@ -169,6 +185,11 @@ pub(super) struct HostCall {
     pub lowering: Lowering,
     pub params: Vec<Kind>,
     pub ret: Kind,
+}
+
+/// Whether parameter `i`, of kind `k`, is the `self` of a method of the io class that `k` names.
+fn io_receiver(hf: &HostFnDef, i: usize, k: &Kind) -> bool {
+    matches!(k, Kind::Io(t) if i == 0 && hf.receiver == Some(*t))
 }
 
 /// The host call of site `site` of `chunk`, or why compiled code cannot make it.
@@ -196,20 +217,57 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
     let def = &prog.fns[hf.f.0 as usize];
     let mut params = Vec::new();
     for (i, p) in def.sig.params.iter().enumerate() {
-        let what = if i == 0 && def.name.contains('.') {
+        let is_receiver = i == 0 && hf.receiver.is_some();
+        let what = if is_receiver {
             "the receiver".to_string()
         } else {
             format!("parameter {i}")
         };
         let k = kind_of(prog, p).map_err(|e| format!("{what} of `{name}`: {e}"))?;
+        // An io value is passed to the methods of its own class (the receiver) and nowhere else:
+        // a function that takes one as an argument could keep it.
+        if matches!(k, Kind::Io(_)) && !io_receiver(hf, i, &k) {
+            return Err(format!(
+                "{what} of `{name}` is an `@io` value: only the methods of an `@io` class take \
+                 one, as their `self`"
+            ));
+        }
         params.push(k);
     }
     let ret = kind_of(prog, &def.sig.ret).map_err(|e| format!("the result of `{name}`: {e}"))?;
+    if matches!(ret, Kind::Io(_)) {
+        return Err(format!("the result of `{name}`: {IO_NOT_STORED}"));
+    }
     let math = (hf.module == format!("{STD_PREFIX}math"))
         .then(|| MathHost::from_name(&hf.name))
         .flatten();
-    let lowering = match math {
-        Some(m) => {
+    let lowering = match (math, hf.io) {
+        (_, Some(acc)) => {
+            // The checker validated the signature against the accessor; the compiler lowers
+            // loads of fixed types and so checks it again, whoever built the program.
+            let index = acc.index().map(|_| Kind::Int);
+            // The exact type, not its kind: a `Buffer[f32]` has the kind of a `Slice[f32]` but is
+            // not the lent view the accessor gives.
+            let want_ty = match acc.result() {
+                IoTy::Int => Ty::Int(IntTy::I64),
+                IoTy::Float => Ty::Float,
+                IoTy::Bool => Ty::Bool,
+                IoTy::Slice => Ty::Adt(SLICE_TYPE, vec![Ty::F32]),
+                IoTy::SliceMut => Ty::Adt(SLICE_MUT_TYPE, vec![Ty::F32]),
+            };
+            let ok = matches!(params.first(), Some(Kind::Io(_)))
+                && params[1..].iter().cloned().eq(index)
+                && def.sig.ret == want_ty;
+            if !ok {
+                return Err(format!(
+                    "`{name}` is `@io({})` and does not have its signature `{}`",
+                    acc.name(),
+                    acc.signature_text()
+                ));
+            }
+            Lowering::Io(acc)
+        }
+        (Some(m), None) => {
             let (want_params, want_ret) = m.signature();
             if params != want_params || ret != want_ret {
                 return Err(format!(
@@ -218,15 +276,19 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
             }
             Lowering::Math(m)
         }
-        None => {
+        (None, None) => {
             // A shim takes `int`, `float` and `bool` and returns those or `()`: the host's
             // binding has no `f32`, and no integer type narrower than `int` (nothing there would
-            // check the range of what it is given or gives back).
+            // check the range of what it is given or gives back). The receiver of a method of an
+            // io class is no parameter of the shim: the block is the first argument of every one.
             let plain = |t: &Ty| matches!(t, Ty::Int(IntTy::I64) | Ty::Float | Ty::Bool);
-            if !def.sig.params.iter().all(plain)
+            let io_receiver = matches!(params.first(), Some(Kind::Io(_)));
+            let skip = usize::from(io_receiver);
+            if !def.sig.params.iter().skip(skip).all(plain)
                 || !(plain(&def.sig.ret) || def.sig.ret == Ty::Unit)
                 || params
                     .iter()
+                    .skip(skip)
                     .any(|k| !matches!(k, Kind::Int | Kind::Float | Kind::Bool))
                 || !matches!(ret, Kind::Unit | Kind::Int | Kind::Float | Kind::Bool)
             {
@@ -471,11 +533,24 @@ pub(super) fn shim_use(prog: &Program, id: HostFnId, slot: u32) -> super::ShimUs
         Ok(Kind::Bool) => ShimTy::Bool,
         _ => ShimTy::Unit,
     };
+    // The receiver of a method of an io class is the block, which every shim is given first.
+    let io_receiver = def
+        .sig
+        .params
+        .first()
+        .and_then(|t| kind_of(prog, t).ok())
+        .is_some_and(|k| io_receiver(hf, 0, &k));
     super::ShimUse {
         host_fn: id,
         name: format!("{}.{}", hf.module, hf.name),
         slot,
-        params: def.sig.params.iter().map(ty).collect(),
+        params: def
+            .sig
+            .params
+            .iter()
+            .skip(usize::from(io_receiver))
+            .map(ty)
+            .collect(),
         ret: ty(&def.sig.ret),
     }
 }

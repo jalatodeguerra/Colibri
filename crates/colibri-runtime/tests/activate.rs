@@ -222,6 +222,16 @@ mod activation {
             .activate_object(root, &object, &id())
             .expect("the record fits");
         assert!(act.root_addr().is_some());
+        // The key that selects the root's entries is its class's type number, as a build's
+        // `--implements` keys the entries of each implementing class.
+        let proc_type = vm
+            .program()
+            .expect("a program is loaded")
+            .types
+            .iter()
+            .position(|t| t.name == "Proc")
+            .expect("the class Proc");
+        assert_eq!(act.entry_key(), proc_type as u64);
         let entries = act.const_entries();
         assert_eq!(entries.len(), 2);
         assert_eq!(

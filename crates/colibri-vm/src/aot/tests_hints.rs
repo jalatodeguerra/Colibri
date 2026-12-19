@@ -813,3 +813,71 @@ fn the_default_cap_is_seconds_of_the_tightest_loop() {
         per_step * super::BUDGET_MAX as f64
     );
 }
+
+/// An io class's `frames` and `event_count` accessors are sources of the two scales with no name
+/// in the policy's lists: `for i in 0..io.frames()` gets the per-frame hint, like `frames()`.
+#[test]
+fn the_io_accessors_frames_and_event_count_are_the_scales_without_a_name_list() {
+    const IO_BODY: &str = "@io @host class Io {}\nimpl Io {\n    @io(frames) fn frames(self) -> int\n    @io(event_count) fn count(self) -> int\n    @io(in_channels) fn in_channels(self) -> int\n}\n";
+    const IO_SRC: &str = r#"
+@realtime
+fn io_per_frame(io: Io) -> int {
+    let mut s = 0
+    for i in 0..io.frames() {
+        s += 1
+    }
+    return s
+}
+@realtime
+fn io_per_event(io: Io) -> int {
+    let mut s = 0
+    for e in 0..io.count() {
+        s += 1
+    }
+    return s
+}
+@realtime
+fn io_channels(io: Io) -> int {
+    let mut s = 0
+    for i in 0..io.frames() {
+        for c in 0..2 {
+            s += 1
+        }
+    }
+    return s
+}
+@realtime
+fn io_other(io: Io) -> int {
+    let mut s = 0
+    for i in 0..io.in_channels() {
+        s += 1
+    }
+    return s
+}
+"#;
+    let roots = ["io_per_frame", "io_per_event", "io_channels", "io_other"];
+    let build = |policy: BudgetPolicy| {
+        let setup = Setup {
+            host: Some(host_env(IO_BODY)),
+            options: Options {
+                budget: true,
+                budget_policy: policy,
+                ..Options::default()
+            },
+            ..Setup::default()
+        };
+        Harness::build(&setup, IO_SRC, &roots).expect("compiles")
+    };
+    // The name lists are empty (`policy()` would name `host.frames` and `host.events`).
+    let x = build(BudgetPolicy {
+        safety: 1,
+        ..BudgetPolicy::default()
+    });
+    // The same hints the named functions get in `the_estimate_follows_the_loops_by_what_bounds_them`.
+    assert_eq!(hint(&x, "io_per_frame"), h(0, 1, 0));
+    assert_eq!(hint(&x, "io_per_event"), h(0, 0, 1));
+    assert_eq!(hint(&x, "io_channels"), h(0, 3, 0));
+    // Another accessor is no scale: its loop is the policy's allowance.
+    let unknown = BudgetPolicy::default().unknown_trip;
+    assert_eq!(hint(&x, "io_other"), h(unknown, 0, 0));
+}

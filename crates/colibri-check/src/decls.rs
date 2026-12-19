@@ -98,6 +98,8 @@ impl<'a> Checker<'a> {
                         self.types[id.0 as usize].shared_host = host
                             && s.kind == StructKind::Class
                             && crate::host::is_shared_host(item);
+                        self.types[id.0 as usize].io_class =
+                            host && s.kind == StructKind::Class && crate::host::is_io_class(item);
                         self.note_repr_attrs(id, item, s.kind == StructKind::Class);
                         self.declare_deprecation(DeprKey::Type(id), &s.name.name, &item.attrs);
                     }
@@ -322,6 +324,7 @@ impl<'a> Checker<'a> {
             module: self.declaring_host_module(),
             open: false,
             shared_host: false,
+            io_class: false,
             kind: TypeDefKind::Struct { fields: Vec::new() },
         });
         self.type_extra.push(TypeExtra {

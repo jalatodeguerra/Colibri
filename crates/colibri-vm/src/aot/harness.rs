@@ -52,6 +52,9 @@ pub(super) enum Arg {
     /// A view of memory that no buffer object owns (what a host's `io.output(c)` is): compiled
     /// code only, an unfrozen `(ptr, len)`.
     View(*mut u8, u64),
+    /// A value of an `@io` class: the interpreter gets the host object, compiled code nothing (it
+    /// is the block, which every compiled function takes first).
+    Io(CoValue),
 }
 
 /// A machine value, as it goes into a register of the C calling convention.
@@ -105,6 +108,9 @@ pub(super) struct Prepared {
     words: Vec<u64>,
 }
 
+/// Fills the `IoBlock` of a call (the tests of `@io` classes).
+pub(super) type IoFill = Rc<dyn Fn(&mut IoBlock)>;
+
 pub(super) struct Harness {
     pub program: Program,
     pub sources: SourceMap,
@@ -127,6 +133,9 @@ pub(super) struct Harness {
     /// The const table the compiled calls are run with (`IoBlock::consts`): an activation's
     /// `const_entries`, set by the test that has one; null otherwise.
     pub(super) consts: *const colibri_rt_abi::ConstEntry,
+    /// What fills the block of a compiled call after the table and the consts: the test's own
+    /// channels, events and transport (an io class's accessors read them).
+    pub(super) io_fill: Option<IoFill>,
 }
 
 /// The line of a span, 0 for a file the map does not have.
@@ -321,7 +330,13 @@ impl Harness {
             trampolines,
             gated,
             consts: std::ptr::null(),
+            io_fill: None,
         })
+    }
+
+    /// The in-process module, to read the declared signatures of the compiled functions.
+    pub(super) fn module_ref(&self) -> &JITModule {
+        &self.module
     }
 
     pub(super) fn fn_id(&self, name: &str) -> FnId {
@@ -341,6 +356,7 @@ impl Harness {
                 Arg::Float(f) => CoValue::Float(*f),
                 Arg::F32(f) => CoValue::F32(*f),
                 Arg::Bool(b) => CoValue::Bool(*b),
+                Arg::Io(v) => v.clone(),
                 other => panic!("an argument the message tests do not use: {other:?}"),
             })
             .collect();
@@ -373,6 +389,7 @@ impl Harness {
                 Arg::Bool(b) => CoValue::Bool(*b),
                 Arg::Ref(v) => v.clone(),
                 Arg::Buf(b) => CoValue::Buf(Rc::clone(b)),
+                Arg::Io(v) => v.clone(),
                 Arg::View(..) => panic!("a view of host memory has no interpreter value"),
             })
             .collect();
@@ -481,6 +498,8 @@ impl Harness {
                 Arg::Ref(other) => panic!("not a reference argument: {other:?}"),
                 Arg::Buf(b) => view_words(b).map(Raw::I).to_vec(),
                 Arg::View(p, n) => vec![Raw::I(*p as usize as u64), Raw::I(*n), Raw::I(0)],
+                // An `@io` value is the block: no machine value.
+                Arg::Io(_) => vec![],
             })
             .collect();
         let words = raw
@@ -554,6 +573,9 @@ impl Harness {
         let mut io = IoBlock::empty();
         io.rt = self.table.as_ptr();
         io.consts = self.consts;
+        if let Some(fill) = &self.io_fill {
+            fill(&mut io);
+        }
         io
     }
 

@@ -17,6 +17,8 @@ struct Options {
     no_methods: Option<Span>,
     /// `realtime`, for a function: `@realtime` code may call it.
     realtime: Option<Span>,
+    /// `io`, for a host class: an io class (`@io @host class`, real-time design 3.6).
+    io: Option<Span>,
     runtime: Option<syn::Path>,
     /// `nested`, for `#[colibri::module]` only: allows a function below the crate root.
     nested: Option<Span>,
@@ -54,6 +56,12 @@ impl Parse for Options {
                         }
                         options.realtime = Some(word.span());
                     }
+                    "io" => {
+                        if options.io.is_some() {
+                            return Err(Error::new(word.span(), "duplicate `io` option"));
+                        }
+                        options.io = Some(word.span());
+                    }
                     "nested" => {
                         if options.nested.is_some() {
                             return Err(Error::new(word.span(), "duplicate `nested` option"));
@@ -64,7 +72,7 @@ impl Parse for Options {
                         return Err(Error::new(
                             word.span(),
                             format!(
-                                "unknown option `{other}`: the options are `value`, `no_methods`, `realtime` and `crate = path`"
+                                "unknown option `{other}`: the options are `value`, `no_methods`, `realtime`, `io` and `crate = path`"
                             ),
                         ));
                     }
@@ -112,10 +120,15 @@ pub fn export(args: TokenStream, item: TokenStream) -> TokenStream {
                 export_struct(&options, &paths, s)
             }
             Item::Enum(e) => {
+                io_only_for_classes(&options, "an enum")?;
                 realtime_only_for_functions(&options, "an enum", "a value type is copied in and out of a call, so `@realtime` code cannot use it")?;
                 export_enum(&options, &paths, e)
             }
             Item::Impl(i) => {
+                io_only_for_classes(
+                    &options,
+                    "an `impl` block: write `#[colibri::export(io)]` on the struct and `#[colibri(io = \"accessor\")]` on its methods",
+                )?;
                 realtime_only_for_functions(
                     &options,
                     "an `impl` block",
@@ -123,7 +136,10 @@ pub fn export(args: TokenStream, item: TokenStream) -> TokenStream {
                 )?;
                 export_impl(&options, &paths, i)
             }
-            Item::Fn(f) => export_fn(&options, f),
+            Item::Fn(f) => {
+                io_only_for_classes(&options, "a function")?;
+                export_fn(&options, f)
+            }
             other => Err(Error::new_spanned(
                 other,
                 "`#[colibri::export]` goes on a struct, an enum, an `impl` block or a function",
@@ -159,6 +175,17 @@ fn without_own_attrs(item: TokenStream) -> TokenStream {
             quote!(#i)
         }
         _ => item,
+    }
+}
+
+/// `io` marks a host class: it is refused on anything else.
+fn io_only_for_classes(options: &Options, what: &str) -> Result<()> {
+    match options.io {
+        Some(span) => Err(Error::new(
+            span,
+            format!("`io` is for a host class (a struct), not for {what}"),
+        )),
+        None => Ok(()),
     }
 }
 
@@ -199,45 +226,84 @@ fn realtime_without_ctx(e: &Exported, realtime: bool) -> Result<()> {
     }
 }
 
-/// The `#[colibri(realtime)]` attribute of a method of an exported `impl`, removed from the
-/// attributes (the compiler would not know it). Whether it was there.
-fn take_method_attrs(attrs: &mut Vec<syn::Attribute>) -> Result<Option<Span>> {
-    let mut realtime = None;
+/// The `#[colibri(...)]` attributes of a method of an exported `impl`.
+#[derive(Default)]
+struct MethodMarks {
+    /// `#[colibri(realtime)]`.
+    realtime: Option<Span>,
+    /// `#[colibri(io = "accessor")]`: the span and the accessor's name.
+    io: Option<(Span, String)>,
+}
+
+/// The `#[colibri(realtime)]` and `#[colibri(io = "accessor")]` attributes of a method of an
+/// exported `impl`, removed from the attributes (the compiler would not know them).
+fn take_method_attrs(attrs: &mut Vec<syn::Attribute>) -> Result<MethodMarks> {
+    let mut marks = MethodMarks::default();
     let mut kept = Vec::with_capacity(attrs.len());
     for attr in attrs.drain(..) {
         if !attr.path().is_ident("colibri") {
             kept.push(attr);
             continue;
         }
-        let expected = "expected `#[colibri(realtime)]`";
+        let expected = "expected `#[colibri(realtime)]` or `#[colibri(io = \"accessor\")]`";
         let syn::Meta::List(list) = &attr.meta else {
             return Err(Error::new_spanned(&attr, expected));
         };
-        // The first word names the option; what follows it (`= value`, a list) is not ours.
+        // The first word names the option; what follows it (`= value`, a list) is its argument.
         let (word, rest) = (|input: ParseStream| -> Result<(Ident, TokenStream)> {
             Ok((input.parse()?, input.parse()?))
         })
         .parse2(list.tokens.clone())
         .map_err(|_| Error::new_spanned(&attr, expected))?;
-        if word != "realtime" {
+        if word == "realtime" {
+            if !rest.is_empty() {
+                return Err(Error::new_spanned(&attr, expected));
+            }
+            if marks.realtime.is_some() {
+                return Err(Error::new_spanned(
+                    &attr,
+                    "duplicate `#[colibri(realtime)]` attribute",
+                ));
+            }
+            marks.realtime = Some(attr.span());
+        } else if word == "io" {
+            let value = (|input: ParseStream| -> Result<syn::LitStr> {
+                input.parse::<Token![=]>()?;
+                let lit: syn::LitStr = input.parse()?;
+                if !input.is_empty() {
+                    return Err(input.error("unexpected tokens after the accessor"));
+                }
+                Ok(lit)
+            })
+            .parse2(rest)
+            .map_err(|_| {
+                Error::new_spanned(
+                    &attr,
+                    "expected `#[colibri(io = \"accessor\")]`, the accessor a string",
+                )
+            })?;
+            if marks.io.is_some() {
+                return Err(Error::new_spanned(
+                    &attr,
+                    "duplicate `#[colibri(io = ...)]` attribute",
+                ));
+            }
+            marks.io = Some((attr.span(), value.value()));
+        } else {
             return Err(Error::new_spanned(
                 &word,
                 format!("unknown `#[colibri(...)]` option `{word}` on a method: {expected}"),
             ));
         }
-        if !rest.is_empty() {
-            return Err(Error::new_spanned(&attr, expected));
-        }
-        if realtime.is_some() {
-            return Err(Error::new_spanned(
-                &attr,
-                "duplicate `#[colibri(realtime)]` attribute",
-            ));
-        }
-        realtime = Some(attr.span());
+    }
+    if let (Some(span), Some(_)) = (marks.realtime, &marks.io) {
+        return Err(Error::new(
+            span,
+            "`io` already implies `realtime`: an `@io(accessor)` method is realtime",
+        ));
     }
     *attrs = kept;
-    Ok(realtime)
+    Ok(marks)
 }
 
 fn no_generics(generics: &syn::Generics, what: &str) -> Result<()> {
@@ -495,12 +561,18 @@ fn export_struct(options: &Options, paths: &Paths, mut item: ItemStruct) -> Resu
         for field in &item.fields {
             reject_colibri_attrs(&field.attrs, "fields of a host class")?;
         }
-        // An opaque host class: `describe` takes its methods from the exported `impl`.
+        // An opaque host class: `describe` takes its methods from the exported `impl`. An io
+        // class (`io`) is marked first, so its `@io(accessor)` methods find their class.
+        let mark_io = options.io.map(|_| quote! { d.io(); });
         let describe = if options.no_methods.is_some() {
-            quote! { fn describe(_: &mut #private::TypeBuilder<'_, Self>) {} }
+            quote! {
+                #[allow(unused_variables)]
+                fn describe(d: &mut #private::TypeBuilder<'_, Self>) { #mark_io }
+            }
         } else {
             quote! {
                 fn describe(d: &mut #private::TypeBuilder<'_, Self>) {
+                    #mark_io
                     d.export(|__colibri_d| <Self as #private::ExportedMethods>::describe_methods(__colibri_d));
                 }
             }
@@ -540,6 +612,7 @@ fn export_struct(options: &Options, paths: &Paths, mut item: ItemStruct) -> Resu
             "`no_methods` is for a host class, not a `value` struct",
         ));
     }
+    io_only_for_classes(options, "a `value` struct")?;
     let Fields::Named(fields) = &mut item.fields else {
         return Err(Error::new_spanned(
             &item.fields,
@@ -689,6 +762,7 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
             "`no_methods` is for a host class, not a `value` enum",
         ));
     }
+    io_only_for_classes(options, "a `value` enum")?;
     no_generics(&item.generics, "an exported enum")?;
     let name = &item.ident;
     let private = &paths.private;
@@ -1219,7 +1293,7 @@ fn export_impl(options: &Options, paths: &Paths, mut item: ItemImpl) -> Result<T
     }
     no_generics(&item.generics, "an exported `impl` block")?;
     // `#[colibri(realtime)]` is ours: it is read here and does not stay on the method.
-    let mut marks = Vec::new();
+    let mut marks: Vec<MethodMarks> = Vec::new();
     for member in &mut item.items {
         if let ImplItem::Fn(f) = member {
             marks.push(take_method_attrs(&mut f.attrs)?);
@@ -1232,13 +1306,13 @@ fn export_impl(options: &Options, paths: &Paths, mut item: ItemImpl) -> Result<T
         let ImplItem::Fn(f) = member else {
             continue;
         };
-        let realtime = marks.next().flatten();
+        let mark = marks.next().expect("one mark set for each method");
         if !matches!(f.vis, Visibility::Public(_)) {
-            if let Some(span) = realtime {
+            if let Some(span) = mark.realtime.or(mark.io.as_ref().map(|(s, _)| *s)) {
                 return Err(Error::new(
                     span,
                     format!(
-                        "`{}` is not `pub`, so it is not exported: `realtime` marks an exported method",
+                        "`{}` is not `pub`, so it is not exported: `realtime` and `io` mark an exported method",
                         f.sig.ident
                     ),
                 ));
@@ -1249,7 +1323,8 @@ fn export_impl(options: &Options, paths: &Paths, mut item: ItemImpl) -> Result<T
             paths,
             f,
             options.runtime.as_ref(),
-            realtime.is_some(),
+            mark.realtime.is_some(),
+            mark.io.as_ref().map(|(_, a)| a.as_str()),
         )?);
     }
     Ok(quote! {
@@ -1282,9 +1357,10 @@ fn describe_member(
     f: &ImplItemFn,
     runtime: Option<&syn::Path>,
     realtime: bool,
+    io: Option<&str>,
 ) -> Result<TokenStream> {
     let e = analyse(&f.sig, true, runtime)?;
-    realtime_without_ctx(&e, realtime)?;
+    realtime_without_ctx(&e, realtime || io.is_some())?;
     let cfgs: Vec<&syn::Attribute> = f
         .attrs
         .iter()
@@ -1306,13 +1382,22 @@ fn describe_member(
     let ctx_arg = e.ctx.as_ref().map(|(n, _)| quote!(#n,));
     let doc_chain = if realtime {
         quote!(.realtime() #doc_chain)
+    } else if let Some(accessor) = io {
+        // An `@io(accessor)` method is realtime by it (`io_accessor` marks both).
+        quote!(.io_accessor(#accessor) #doc_chain)
     } else {
         doc_chain.unwrap_or_default()
     };
-    // The compile-time check of a realtime method, and the refusal of one on a value type.
-    let realtime_check = realtime.then(|| {
+    // The compile-time check of a realtime method, and the refusal of one on a value type. An io
+    // accessor is checked where the interface is read (its signature is the accessor's, with views
+    // that the Rust side spells as it likes), so only the refusal of a value type applies.
+    let realtime_check = (realtime || io.is_some()).then(|| {
         let private = &paths.private;
-        let checks = realtime_checks(private, &types, &f.sig);
+        let checks = if realtime {
+            realtime_checks(private, &types, &f.sig)
+        } else {
+            TokenStream::new()
+        };
         let on_value = quote_spanned! {f.sig.ident.span()=>
             const {
                 ::core::assert!(
@@ -1527,6 +1612,7 @@ pub fn module(args: TokenStream, item: TokenStream) -> TokenStream {
             (options.value, "value"),
             (options.no_methods, "no_methods"),
             (options.realtime, "realtime"),
+            (options.io, "io"),
         ] {
             if let Some(span) = span {
                 return Err(Error::new(
@@ -2521,6 +2607,112 @@ mod tests {
         // A function without the option has none of it.
         let plain = run("", "pub fn gain(x: f64) -> f64 { x }");
         assert!(!plain.contains("realtime"), "{plain}");
+    }
+
+    #[test]
+    fn io_marks_a_host_class_and_its_methods_name_the_accessor() {
+        let out = run("io", "pub struct Io;");
+        assert!(!out.contains("compile_error"), "{out}");
+        // The class is marked before its methods are described, with and without methods.
+        assert!(out.contains("d . io () ;"), "{out}");
+        assert!(out.contains("describe_methods"), "{out}");
+        let bare = run("io, no_methods", "pub struct Io;");
+        assert!(
+            bare.contains("d . io () ;") && !bare.contains("describe_methods"),
+            "{bare}"
+        );
+        // A class without the option is not marked.
+        assert!(!run("", "pub struct Io;").contains("d . io ()"));
+        let out = run(
+            "",
+            "impl Io { #[colibri(io = \"frames\")] pub fn frames(&self) -> i64 { 0 } \
+             #[colibri(io = \"event_id\")] pub fn key(&self, e: i64) -> i64 { e } \
+             #[colibri(realtime)] pub fn poke(&self) -> i64 { 0 } \
+             pub fn plain(&self) -> i64 { 0 } }",
+        );
+        assert!(!out.contains("compile_error"), "{out}");
+        assert!(out.contains(". io_accessor (\"frames\")"), "{out}");
+        assert!(out.contains(". io_accessor (\"event_id\")"), "{out}");
+        assert_eq!(out.matches("io_accessor").count(), 2, "{out}");
+        // The attribute is the macro's: it does not stay on the method.
+        assert!(!out.contains("# [colibri"), "{out}");
+        // An accessor method is realtime without writing `realtime`, and its parameters are not
+        // held to the `RealtimeParam` check (the accessor's signature is checked with the interface).
+        assert!(!out.contains("realtime_param"), "{out}");
+    }
+
+    #[test]
+    fn io_is_refused_where_it_has_no_meaning() {
+        for (args, item, what) in [
+            (
+                "io, value",
+                "pub struct P { pub x: f32 }",
+                "a `value` struct",
+            ),
+            ("io, value", "pub enum E { A }", "an enum"),
+            ("io", "pub fn f() {}", "a function"),
+            ("io", "impl Io { pub fn f(&self) {} }", "an `impl` block"),
+        ] {
+            let out = error_of(args, item);
+            assert!(
+                out.contains("`io` is for a host class") && out.contains(what),
+                "{what}: {out}"
+            );
+        }
+        let out = error_of("io", "pub enum E { A }");
+        assert!(out.contains("`io` is for a host class"), "{out}");
+        let out = error_of("io, io", "pub struct Io;");
+        assert!(out.contains("duplicate `io` option"), "{out}");
+    }
+
+    #[test]
+    fn a_method_io_attribute_is_checked() {
+        for (attr, msg) in [
+            (
+                "#[colibri(io)]",
+                "expected `#[colibri(io = \\\"accessor\\\")]`",
+            ),
+            ("#[colibri(io = 3)]", "the accessor a string"),
+            ("#[colibri(io = \"a\", realtime)]", "the accessor a string"),
+            (
+                "#[colibri(io = \"frames\")] #[colibri(io = \"tempo\")]",
+                "duplicate `#[colibri(io = ...)]`",
+            ),
+            (
+                "#[colibri(io = \"frames\")] #[colibri(realtime)]",
+                "`io` already implies `realtime`",
+            ),
+        ] {
+            let out = error_of(
+                "",
+                &format!("impl Io {{ {attr} pub fn f(&self) -> i64 {{ 0 }} }}"),
+            );
+            assert!(out.contains(msg), "{attr}: {out}");
+        }
+        // A method that is not exported cannot be marked.
+        let out = error_of(
+            "",
+            "impl Io { #[colibri(io = \"frames\")] fn f(&self) -> i64 { 0 } }",
+        );
+        assert!(out.contains("is not `pub`"), "{out}");
+        // A `Ctx` is as refused for an accessor as for a realtime method.
+        let out = error_of(
+            "",
+            "impl Io { #[colibri(io = \"frames\")] pub fn f(&self, cx: &mut Ctx) -> i64 { 0 } }",
+        );
+        assert!(out.contains("takes a `Ctx`"), "{out}");
+    }
+
+    #[test]
+    fn module_refuses_the_io_option() {
+        let out = module(
+            "io".parse().unwrap(),
+            "fn m(m: &mut Module<'_>) -> Result<(), Error> { Ok(()) }"
+                .parse()
+                .unwrap(),
+        )
+        .to_string();
+        assert!(out.contains("`io` is for `#[colibri::export]`"), "{out}");
     }
 
     #[test]
