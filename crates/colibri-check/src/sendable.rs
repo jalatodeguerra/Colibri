@@ -595,6 +595,7 @@ mod tests {
             module: None,
             open: false,
             shared_host: false,
+            io_class: false,
             kind: TypeDefKind::Struct {
                 fields: vec![
                     FieldDef {

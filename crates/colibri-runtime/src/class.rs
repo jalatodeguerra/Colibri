@@ -132,6 +132,7 @@ pub struct TypeBuilder<'r, T: HostType> {
     methods: Vec<MethodEntry>,
     hooks: ClassHooks,
     shared: Option<SharedHooks>,
+    io: bool,
     has_mut_method: bool,
     problems: Vec<String>,
     _class: PhantomData<fn(T)>,
@@ -201,6 +202,7 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
             methods: Vec::new(),
             hooks: ClassHooks::default(),
             shared: None,
+            io: false,
             has_mut_method: false,
             problems: Vec::new(),
             _class: PhantomData,
@@ -208,9 +210,26 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
     }
 
     /// The methods collected, after reporting every problem to the registry.
-    pub(crate) fn finish(self) -> (Vec<MethodEntry>, ClassHooks, Option<SharedHooks>) {
+    pub(crate) fn finish(self) -> (Vec<MethodEntry>, ClassHooks, Option<SharedHooks>, bool) {
         self.reg.conflicts.extend(self.problems);
-        (self.methods, self.hooks, self.shared)
+        (self.methods, self.hooks, self.shared, self.io)
+    }
+
+    /// Marks this host class as an io class (`@io @host class`, real-time design 3.6): in compiled
+    /// real-time code a value of it is the call's `IoBlock`, and its methods marked
+    /// [`TypeBuilder::io_accessor`] are loads from the block. The interpreter treats it as any
+    /// host class, so the Rust implementation of its methods serves it.
+    pub fn io(&mut self) -> &mut Self {
+        self.io = true;
+        self
+    }
+
+    /// The method described last reads this field of the `IoBlock` in compiled code (`@io(name)`
+    /// in the interface; it implies `@realtime`). The names are those of
+    /// [`colibri_check::hir::IoAccessor`]; the signature is checked when the interface is read.
+    pub fn io_accessor(&mut self, accessor: &str) -> &mut Self {
+        mark_io(&mut self.methods, &mut self.problems, T::NAME, accessor);
+        self
     }
 
     /// Marks this host class as thread-shareable (`@host(shared)`): values of the class can
@@ -484,6 +503,27 @@ fn mark_realtime(methods: &mut [MethodEntry], problems: &mut Vec<String>, owner:
     }
 }
 
+fn mark_io(methods: &mut [MethodEntry], problems: &mut Vec<String>, owner: &str, accessor: &str) {
+    if colibri_check::hir::IoAccessor::from_name(accessor).is_none() {
+        let names: Vec<&str> = colibri_check::hir::IoAccessor::ALL
+            .iter()
+            .map(|a| a.name())
+            .collect();
+        problems.push(format!(
+            "`{owner}`: `{accessor}` is not an io accessor; the accessors are {}",
+            names.join(", ")
+        ));
+        return;
+    }
+    match methods.last_mut() {
+        Some(last) => {
+            last.io = Some(accessor.to_string());
+            last.realtime = true;
+        }
+        None => problems.push(format!("`{owner}`: `io` comes after the method it marks")),
+    }
+}
+
 fn mark_doc(methods: &mut [MethodEntry], problems: &mut Vec<String>, owner: &str, doc: String) {
     match methods.last_mut() {
         Some(last) => last.doc = Some(doc),
@@ -557,6 +597,7 @@ fn add_method_entry(
         raw,
         no_await: false,
         realtime: false,
+        io: None,
         doc: None,
         defaults,
     });
@@ -784,6 +825,12 @@ impl<'r, T: ExportTarget> ExportBuilder<'r, T> {
 
     pub fn no_await(&mut self) -> &mut Self {
         mark_no_await(&mut self.methods, &mut self.problems, T::NAME);
+        self
+    }
+
+    /// As [`TypeBuilder::io_accessor`] (the macro's `#[colibri(io = "accessor")]`).
+    pub fn io_accessor(&mut self, accessor: &str) -> &mut Self {
+        mark_io(&mut self.methods, &mut self.problems, T::NAME, accessor);
         self
     }
 

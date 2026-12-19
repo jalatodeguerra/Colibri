@@ -976,6 +976,10 @@ fn held(program: &Program, ty: &Ty, at: Held) -> Result<Vec<TypeId>, NotHeld> {
                     NotHeld::new(Kind::Generic, format!("the generic class {}", shown())),
                 ),
                 TypeDefKind::Class { .. } => Ok(vec![*id]),
+                TypeDefKind::HostClass if def.io_class => Err(NotHeld {
+                    what: format!("the `@io` type {}", shown()),
+                    hint: "a value of an `@io` class is the call's `IoBlock`, valid for that call only: take it as a parameter of the function that needs it".into(),
+                }),
                 TypeDefKind::HostClass => Err(NotHeld {
                     what: format!("the host object type {}", shown()),
                     hint: "a host object lives in the main thread's heap; keep what the audio code needs in fields of its own".into(),
@@ -1201,6 +1205,22 @@ impl<'a> Walker<'a> {
         ty.render(&self.prog.types)
     }
 
+    /// Whether `ty` is an io class (`@io @host class`): its value is the call's `IoBlock`.
+    fn is_io_value(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Adt(id, _) if self.prog.types[id.0 as usize].io_class)
+    }
+
+    /// An io value that is stored or returned: it is the call's `IoBlock` (design 3.6), valid for
+    /// the call only.
+    fn refuse_io_store(&mut self, span: Span, how: &str) {
+        self.refuse_hint(
+            Kind::RefWrite,
+            span,
+            format!("an `@io` value cannot be {how}"),
+            "a value of an `@io` class is the call's `IoBlock`: it exists for the call that was handed it, so pass it down as an argument instead".into(),
+        );
+    }
+
     // ---- the function itself ----
 
     fn function(&mut self) {
@@ -1219,6 +1239,9 @@ impl<'a> Walker<'a> {
         for (i, local) in def.body.locals.iter().enumerate() {
             let is_param = i < def.body.param_count as usize;
             self.local_type(&local.ty, local.span, &local.name, is_param);
+        }
+        if self.is_io_value(&def.sig.ret) {
+            self.refuse_io_store(span, "returned");
         }
         self.value_type(&def.sig.ret.clone(), span, "the result");
         let body = def.body.clone();
@@ -1374,6 +1397,9 @@ impl<'a> Walker<'a> {
             StmtKind::Expr(e) => self.expr(e),
             StmtKind::Assign { place, rhs, .. } => {
                 self.expr(rhs);
+                if self.is_io_value(&rhs.ty) && !matches!(place.anchor, Anchor::Local(_)) {
+                    self.refuse_io_store(rhs.span, "stored in a field, an element or a module value");
+                }
                 self.write_place(place, s.span);
             }
             StmtKind::LetPat { init, .. } => {
@@ -1387,6 +1413,9 @@ impl<'a> Walker<'a> {
             StmtKind::Return(e) => {
                 self.allow(Form::Scalars, s.span);
                 if let Some(e) = e {
+                    if self.is_io_value(&e.ty) {
+                        self.refuse_io_store(e.span, "returned");
+                    }
                     self.expr(e);
                 }
             }
@@ -1510,6 +1539,12 @@ impl<'a> Walker<'a> {
     /// A read of a place.
     fn read_place(&mut self, place: &Place, e: &Expr) {
         let span = e.span;
+        if place.path.is_empty()
+            && !matches!(place.anchor, Anchor::Local(_))
+            && self.is_io_value(&e.ty)
+        {
+            self.refuse_io_store(span, "read from a field, an element or a module value (it cannot be stored there)");
+        }
         if !place.path.is_empty() {
             self.anchor_exprs(&place.anchor);
             let tuple = matches!(place.path.last(), Some(ValueProj::TupleIdx(_)));

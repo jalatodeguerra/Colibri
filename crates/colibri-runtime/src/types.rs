@@ -410,7 +410,12 @@ pub(crate) enum TypeDecl {
         local: bool,
     },
     /// A class of host objects. Its methods are in [`TypeRegistry::classes`].
-    Class { name: String, shared: bool },
+    /// `io` is `@io`: an io class (real-time design 3.6).
+    Class {
+        name: String,
+        shared: bool,
+        io: bool,
+    },
 }
 
 impl TypeDecl {
@@ -1361,6 +1366,7 @@ impl TypeRegistry {
             TypeDecl::Class {
                 name: name.to_string(),
                 shared: false,
+                io: false,
             },
             false,
             None,
@@ -1384,7 +1390,18 @@ impl TypeRegistry {
         });
         let mut builder = TypeBuilder::<T>::new(self);
         T::describe(&mut builder);
-        let (methods, hooks, shared) = builder.finish();
+        let (methods, hooks, shared, io) = builder.finish();
+        if !io && let Some(m) = methods.iter().find(|m| m.io.is_some()) {
+            self.conflicts.push(format!(
+                "`{name}.{}` is `io`, but `{name}` is not an io class: write `#[colibri::export(io)]` on the struct",
+                m.name
+            ));
+        }
+        if io && shared.is_some() {
+            self.conflicts.push(format!(
+                "the io class `{name}` cannot be shared: its value is the call's `IoBlock`"
+            ));
+        }
         self.classes[index].methods = methods;
         self.classes[index].hooks = hooks;
         self.classes[index].shared = shared;
@@ -1395,6 +1412,12 @@ impl TypeRegistry {
             } = &mut self.decls[i]
         {
             *is_shared = true;
+        }
+        if io
+            && let Some(i) = self.find_decl(&current, name)
+            && let TypeDecl::Class { io: is_io, .. } = &mut self.decls[i]
+        {
+            *is_io = true;
         }
         // Set last: the classes its methods mention were described (and noted) on the way.
         self.last_class = Some(index);
@@ -1562,6 +1585,10 @@ pub(crate) struct MethodEntry {
     pub no_await: bool,
     /// `@realtime`: `@realtime` code may call the method (`TypeBuilder::realtime`).
     pub realtime: bool,
+    /// `@io(accessor)`: the `IoBlock` field the method reads in compiled code (`io_accessor`).
+    /// Such a method is realtime, and the interface carries `@io(accessor)` instead of
+    /// `@realtime`.
+    pub io: Option<String>,
     /// Documentation lines (`/// ...`) emitted in `.cbi` output (excluded from ABI hash).
     pub doc: Option<String>,
     /// Literal default values, parallel to `params`.

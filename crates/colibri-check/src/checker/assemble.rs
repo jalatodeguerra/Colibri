@@ -95,6 +95,7 @@ impl<'a> Checker<'a> {
                             requires: h.requires.clone(),
                             ext: self.host_ext.get(&h.id.0).cloned(),
                             realtime: f.realtime,
+                            io: h.io,
                         },
                     ));
                     Rc::new(host_stub_body(f))

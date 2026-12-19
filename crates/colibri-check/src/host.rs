@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use colibri_syntax::ast::{self, ExprKind, ItemKind, PatKind, TopLevel};
 use colibri_syntax::{FileId, SourceMap};
 
-use crate::hir::MathFn;
+use crate::hir::{IoAccessor, IoTy, MathFn};
 
 /// The source file id of every host interface; like the prelude's, its spans never point into
 /// a user's file, and diagnostics never label them.
@@ -845,7 +845,7 @@ fn validate(file: &ast::File, std_module: bool) -> Result<(), (u32, String)> {
                     }
                 }
                 ast::StructKind::Class => {
-                    check_attrs(item, &["host", "deprecated"])?;
+                    check_attrs(item, &["host", "io", "deprecated"])?;
                     let host_count = item.attrs.iter().filter(|a| a.name.name == "host").count();
                     if host_count == 0 {
                         return Err((
@@ -864,6 +864,22 @@ fn validate(file: &ast::File, std_module: bool) -> Result<(), (u32, String)> {
                             item.span.start,
                             "a `@host class` has no fields and no type parameters".into(),
                         ));
+                    }
+                    if let Some(io) = item.attrs.iter().find(|a| a.name.name == "io") {
+                        if item.attrs.iter().filter(|a| a.name.name == "io").count() > 1
+                            || !io.args.is_empty()
+                        {
+                            return Err((
+                                io.span.start,
+                                "a class takes one `@io` and it has no arguments".into(),
+                            ));
+                        }
+                        if is_shared_host(item) {
+                            return Err((
+                                io.span.start,
+                                "an `@io` class cannot be `@host(shared)`: its value is the call's `IoBlock`, which no other thread may hold".into(),
+                            ));
+                        }
                     }
                 }
             },
@@ -953,7 +969,7 @@ fn validate(file: &ast::File, std_module: bool) -> Result<(), (u32, String)> {
                     ));
                 };
                 for member in &decl.items {
-                    check_attrs(member, &["requires", "deprecated", "realtime"])?;
+                    check_attrs(member, &["requires", "deprecated", "realtime", "io"])?;
                     let ItemKind::Fn(f) = &member.kind else {
                         return Err((
                             member.span.start,
@@ -979,6 +995,14 @@ fn validate(file: &ast::File, std_module: bool) -> Result<(), (u32, String)> {
                         ));
                     }
                     validate_fn_params(f)?;
+                    if let Some(attr) = member.attrs.iter().find(|a| a.name.name == "io") {
+                        let class_is_io = target_kind == ImplTarget::HostClass
+                            && file.items.iter().any(|top| {
+                                matches!(top, TopLevel::Item(c) if matches!(&c.kind, ItemKind::Struct(s)
+                                    if s.name.name == target) && is_io_class(c))
+                            });
+                        validate_io_method(attr, f, class_is_io, target)?;
+                    }
                 }
             }
             _ => {
@@ -1163,8 +1187,9 @@ fn check_attr_list(attrs: &[ast::Attr], allowed: &[&str]) -> Result<(), (u32, St
                     "`@host` takes no arguments or `shared` (`@host(shared)`)".to_string(),
                 ));
             }
-        } else if name == "op" {
-            // Its argument is checked with the function it marks (`validate_op`).
+        } else if name == "op" || name == "io" {
+            // Its argument is checked with the item it marks (`validate_op`, `validate_io_method`,
+            // and the class check of `validate`).
         } else if !attr.args.is_empty() {
             return Err((attr.span.start, format!("`@{name}` takes no arguments")));
         }
@@ -1194,6 +1219,105 @@ pub(crate) fn op_of(item: &ast::Item) -> Option<MathFn> {
             _ => None,
         }
     })
+}
+
+/// Whether a host class declaration carries `@io`: an io class (real-time design 3.6).
+pub(crate) fn is_io_class(item: &ast::Item) -> bool {
+    item.attrs.iter().any(|a| a.name.name == "io")
+}
+
+/// The accessor of a function item that has `@io(name)` (validated by [`validate_io_method`]).
+pub(crate) fn io_of(item: &ast::Item) -> Option<IoAccessor> {
+    item.attrs.iter().find_map(|a| {
+        if a.name.name != "io" {
+            return None;
+        }
+        match a.args.first().map(|e| &e.kind) {
+            Some(ExprKind::Ident(id)) => IoAccessor::from_name(&id.name),
+            _ => None,
+        }
+    })
+}
+
+/// Checks an `@io(accessor)` method: it belongs to an `@io` host class, names an accessor of the
+/// fixed vocabulary, has the signature the accessor needs, and takes the place of a realtime
+/// method (the attribute implies `@realtime`; writing both is allowed).
+fn validate_io_method(
+    attr: &ast::Attr,
+    decl: &ast::FnDecl,
+    class_is_io: bool,
+    class: &str,
+) -> Result<(), (u32, String)> {
+    let at = attr.span.start;
+    if !class_is_io {
+        return Err((
+            at,
+            format!("`@io(accessor)` is for a method of an `@io @host class`; `{class}` is not one"),
+        ));
+    }
+    let name = match attr.args.as_slice() {
+        [arg] => match &arg.kind {
+            ExprKind::Ident(id) => Some(id.name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(name) = name else {
+        return Err((
+            at,
+            "`@io` on a method takes one accessor name: `@io(frames)`".to_string(),
+        ));
+    };
+    let Some(acc) = IoAccessor::from_name(name) else {
+        let names: Vec<&str> = IoAccessor::ALL.iter().map(|a| a.name()).collect();
+        return Err((
+            at,
+            format!(
+                "`@io({name})`: no such accessor; the accessors are {}",
+                names.join(", ")
+            ),
+        ));
+    };
+    let named = |ty: &ast::TypeExpr, want: IoTy| -> bool {
+        let ast::TypeKind::Named { path, args } = &ty.kind else {
+            return false;
+        };
+        let simple = |n: &str| path.len() == 1 && path[0].name == n;
+        match want {
+            IoTy::Int => args.is_empty() && simple("int"),
+            IoTy::Float => args.is_empty() && simple("float"),
+            IoTy::Bool => args.is_empty() && simple("bool"),
+            IoTy::Slice | IoTy::SliceMut => {
+                let head = if want == IoTy::Slice {
+                    "Slice"
+                } else {
+                    "SliceMut"
+                };
+                simple(head)
+                    && matches!(args.as_slice(), [a] if matches!(&a.kind,
+                        ast::TypeKind::Named { path, args } if args.is_empty() && path.len() == 1 && path[0].name == "f32"))
+            }
+        }
+    };
+    let want_params = usize::from(acc.index().is_some());
+    let ok = decl.receiver.is_some()
+        && decl.generics.is_empty()
+        && decl.params.len() == want_params
+        && decl
+            .params
+            .first()
+            .is_none_or(|p| p.ty.as_ref().is_some_and(|t| named(t, IoTy::Int)) && p.default.is_none())
+        && decl.ret.as_ref().is_some_and(|r| named(r, acc.result()));
+    if !ok {
+        return Err((
+            decl.name.span.start,
+            format!(
+                "`@io({name})` needs the signature `{}`",
+                acc.signature_text()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The capability a function item requires, if it has `@requires(cap)`.

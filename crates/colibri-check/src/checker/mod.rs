@@ -44,6 +44,8 @@ pub(crate) struct HostFnInfo {
     pub positional: bool,
     /// `@op(name)`: calls compile to this VM operation instead of a host call.
     pub op: Option<crate::hir::MathFn>,
+    /// `@io(accessor)`: the field of the `IoBlock` that compiled code reads (an io class's method).
+    pub io: Option<crate::hir::IoAccessor>,
 }
 
 /// One piece of the entry file's top-level code, in source order.
@@ -352,6 +354,7 @@ fn prelude_option(span: Span) -> TypeDef {
         module: None,
         open: false,
         shared_host: false,
+        io_class: false,
         kind: TypeDefKind::Enum {
             variants: vec![
                 VariantDef {
@@ -407,6 +410,7 @@ fn prelude_result(span: Span) -> TypeDef {
         module: None,
         open: false,
         shared_host: false,
+        io_class: false,
         kind: TypeDefKind::Enum {
             variants: vec![variant("ok", 1, "T"), variant("err", 2, "E")],
         },
