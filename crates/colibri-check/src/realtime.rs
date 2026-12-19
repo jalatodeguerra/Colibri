@@ -61,8 +61,9 @@ impl Since {
 /// first. A form that the compiler lowers before the rest of its milestone is moved to the
 /// earlier one in [`Form::since`] (`Ring`, `BufferSlot`, `Dyn`, `Defer`, `NarrowNum`), so that the
 /// checker accepts exactly what compiles (design 7.3); this constant moves when every form of M2
-/// compiles.
-pub const COMPILED_SINCE: Since = Since::M1;
+/// compiles. It is M2 since `none`, `some(object)` and `match` on an `Option` of a class compile,
+/// the last form of M2 (plan 3.1 a); the strings of M3 do not.
+pub const COMPILED_SINCE: Since = Since::M2;
 
 /// A form of the allow-list: one row of the "Allowed" table of design 6.2. Each has at least one
 /// row in `alloc_rows.toml` that exercises it.

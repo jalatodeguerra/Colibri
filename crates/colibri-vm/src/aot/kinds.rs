@@ -52,6 +52,15 @@ pub(super) enum Kind {
     Buf(ElemKind),
     /// A reference to a class object of this type: the address of the `ClassObj`.
     Obj(TypeId),
+    /// An `Option[C]` of a class (design 6.2, 7.4.6): the address of the `ClassObj` of a `some`,
+    /// or 0 for `none`: one machine word. `Some(c)` is any `Option[c]` the analysis has no more
+    /// to say about; `None` is the value of a `none` expression, whose class the bytecode does not
+    /// say (a `none` is a `none` of every class, so it is accepted where a `Option` of any class
+    /// is wanted, see [`Kind::fits`]), and is also what a failed test of `some` leaves behind.
+    Opt(Option<TypeId>),
+    /// An `Option[C]` that a test or a `some(..)` showed to be `some`: the address of the object,
+    /// never 0. The only kind that can be unpacked.
+    OptSome(TypeId),
     /// A reference to a list of this element kind: the address of the `ListObj`.
     List(Box<Kind>),
     /// An interface value of this (user, non-generic) interface: the address of the class object
@@ -150,6 +159,52 @@ impl Handle {
     }
 }
 
+impl Kind {
+    /// The class of an `Option[C]` of any of the three kinds, if it is known.
+    pub(super) fn opt_class(&self) -> Option<TypeId> {
+        match self {
+            Kind::Opt(c) => *c,
+            Kind::OptSome(c) => Some(*c),
+            _ => None,
+        }
+    }
+
+    /// Whether this is the kind of an `Option[C]` value (a word that is an object's address or 0).
+    pub(super) fn is_opt(&self) -> bool {
+        matches!(self, Kind::Opt(_) | Kind::OptSome(_))
+    }
+
+    /// Whether a value of this kind can be used where `want` is needed: the same kind, or an
+    /// `Option` that the analysis knows more of (`none`, or `some`) where the plain `Option` of
+    /// its class is wanted. A `none` has no class of its own and fits every `Option`.
+    pub(super) fn fits(&self, want: &Kind) -> bool {
+        match (self, want) {
+            (a, b) if a == b => true,
+            (Kind::Opt(None), Kind::Opt(Some(_))) => true,
+            (Kind::OptSome(a), Kind::Opt(Some(b))) => a == b,
+            _ => false,
+        }
+    }
+
+    /// The kind of a register that holds `self` on one path and `other` on another, when both
+    /// are an `Option` of one class (or `none`): what both are known to be.
+    fn join_opt(&self, other: &Kind) -> Option<Kind> {
+        if !self.is_opt() || !other.is_opt() {
+            return None;
+        }
+        let class = match (self.opt_class(), other.opt_class()) {
+            (Some(a), Some(b)) if a != b => return None,
+            (Some(a), _) | (_, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        Some(match (self, other) {
+            (Kind::Opt(None), Kind::Opt(None)) => Kind::Opt(None),
+            (Kind::OptSome(_), Kind::OptSome(_)) => Kind::OptSome(class.expect("a class")),
+            _ => Kind::Opt(class),
+        })
+    }
+}
+
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -160,6 +215,9 @@ impl fmt::Display for Kind {
             Kind::Bool => f.write_str("bool"),
             Kind::Buf(e) => write!(f, "a buffer of {}", e.name()),
             Kind::Obj(t) => write!(f, "a class object (type {})", t.0),
+            Kind::Opt(Some(t)) => write!(f, "an `Option` of the class of type {}", t.0),
+            Kind::Opt(None) => f.write_str("`none`"),
+            Kind::OptSome(t) => write!(f, "a `some` of the class of type {}", t.0),
             Kind::List(e) => write!(f, "a list of {e}"),
             Kind::Dyn(t) => write!(f, "an interface value (type {})", t.0),
             Kind::Lit(_) => f.write_str("a string literal"),
@@ -313,6 +371,23 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
             _ => {
                 return Err(format!(
                     "no compiled form for the type {}",
+                    ty.render(&p.types)
+                ));
+            }
+        },
+        // `Option[C]` of a class and nothing else: any other `some` is boxed (design 6.2).
+        Ty::Option(inner) => match &**inner {
+            Ty::Adt(id, args)
+                if args.is_empty()
+                    && id.0 >= colibri_check::types::FIRST_USER_TYPE
+                    && matches!(p.types[id.0 as usize].kind, TypeDefKind::Class { .. }) =>
+            {
+                Kind::Opt(Some(*id))
+            }
+            _ => {
+                return Err(format!(
+                    "no compiled form for the type {}: only an `Option` of a class has one (any \
+                     other `some` is boxed)",
                     ty.render(&p.types)
                 ));
             }
@@ -494,6 +569,11 @@ impl Slot {
     fn join(&self, other: &Slot) -> Slot {
         match (self, other) {
             (a, b) if a == b => a.clone(),
+            // Two `Option`s of one class: what both are known to be (`none` and `some` are an
+            // `Option`; a `none` joins any class).
+            (Slot::Is(a), Slot::Is(b)) if a.join_opt(b).is_some() => {
+                Slot::Is(a.join_opt(b).expect("checked"))
+            }
             // Two booleans that are not the same known value: a boolean.
             (Slot::Known(_) | Slot::Is(Kind::Bool), Slot::Known(_) | Slot::Is(Kind::Bool)) => {
                 Slot::Is(Kind::Bool)
@@ -540,6 +620,9 @@ pub(super) struct Eff {
     pub succs: Vec<usize>,
     /// What an edge says about a `bool` register: `(successor, register, value)`, after `defs`.
     pub known: Vec<(usize, Reg, bool)>,
+    /// What an edge says about an `Option` register: `(successor, register, kind)`, after
+    /// `defs` (a test of `some` that holds, or fails, tells which it is).
+    pub refine: Vec<(usize, Reg, Kind)>,
 }
 
 /// One function: its bytecode, signature and the result of the analysis.
@@ -584,7 +667,7 @@ fn rd(st: &[Slot], r: Reg) -> Result<&Kind, String> {
 
 fn need(st: &[Slot], r: Reg, k: &Kind) -> Result<(), String> {
     let got = rd(st, r)?;
-    if got == k {
+    if got.fits(k) {
         Ok(())
     } else {
         Err(format!("r{r} is {got}, {k} is needed"))
@@ -677,6 +760,32 @@ impl<'a> FnInfo<'a> {
             lines,
             decl_line: line_of(def.span),
         })
+    }
+
+    /// What only a root must satisfy: it is called from outside, and an `Option[C]` has no
+    /// convention there (no host hands an object's address or 0 over; a root takes the object
+    /// that holds the `Option` as a field, or the numbers it needs).
+    pub fn check_root(&self) -> Result<(), Refusal> {
+        let what = self
+            .params
+            .iter()
+            .position(|k| k.is_opt())
+            .map(|i| format!("parameter {i}"))
+            .or_else(|| self.ret.is_opt().then(|| "its result".to_string()));
+        match what {
+            Some(w) => Err(Refusal {
+                function: self.name.clone(),
+                fn_id: self.id,
+                line: self.decl_line,
+                pc: 0,
+                op: "entry".to_string(),
+                reason: format!(
+                    "{w} of a root is an `Option`: a root is called from outside, which has no \
+                     way to hand one over (pass the object that holds it)"
+                ),
+            }),
+            None => Ok(()),
+        }
     }
 
     pub fn refusal(&self, pc: usize, reason: String) -> Refusal {
@@ -1120,6 +1229,7 @@ impl<'a> FnInfo<'a> {
         let mut defs: Vec<(Reg, Kind)> = Vec::new();
         let mut succs = vec![next];
         let mut known = Vec::new();
+        let mut refine: Vec<(usize, Reg, Kind)> = Vec::new();
         macro_rules! bin {
             ($d:expr, $a:expr, $b:expr, $k:expr, $r:expr) => {{
                 need(st, $a, &$k)?;
@@ -1298,6 +1408,83 @@ impl<'a> FnInfo<'a> {
                 need(st, r, &Int)?;
                 succs = vec![pc + 2, next];
             }
+            // `none` and `some(object)`: the `Option[C]` of a class, an object's address or 0
+            // (design 6.2). Any other enum value allocates and has no compiled form.
+            Op::NewVariant { d, site } => match self.chunk.sites.get(usize::from(site)) {
+                Some(Site::Variant(ty, variant, regs))
+                    if *ty == colibri_check::types::OPTION_TYPE =>
+                {
+                    match (*variant, &**regs) {
+                        (colibri_check::types::VARIANT_NONE, []) => defs.push((d, Kind::Opt(None))),
+                        (colibri_check::types::VARIANT_SOME, [r]) => match rd(st, *r)? {
+                            Kind::Obj(c) => defs.push((d, Kind::OptSome(*c))),
+                            other => {
+                                return Err(format!(
+                                    "`some` of {other}: only `some(object)` has a compiled form \
+                                     (any other `some` is boxed)"
+                                ));
+                            }
+                        },
+                        _ => return Err("an `Option` variant with another payload".into()),
+                    }
+                }
+                _ => {
+                    return Err("an enum value other than `none` and `some(object)` (it \
+                                allocates)"
+                        .into());
+                }
+            },
+            // A test is followed by a `Jmp` to where a failed test goes; one that holds skips it.
+            // The test of an `Option[C]` says which it is on each edge: the register is then
+            // `some` (and can be unpacked) or `none`, and a test whose outcome is known has one
+            // successor, so the end of an exhaustive `match` (`Unsupported`) is not reached.
+            Op::TestVariant { r, v } => {
+                use colibri_check::types::{VARIANT_NONE, VARIANT_SOME};
+                let got = rd(st, r)?.clone();
+                if !got.is_opt() || !(v == VARIANT_NONE || v == VARIANT_SOME) {
+                    return Err(format!("a variant test of {got} for variant {v}"));
+                }
+                let is_none = |k: &Kind| matches!(k, Kind::Opt(None));
+                let (can_hit, can_miss) = match (&got, v == VARIANT_SOME) {
+                    (k, true) if is_none(k) => (false, true),
+                    (k, false) if is_none(k) => (true, false),
+                    (Kind::OptSome(_), true) => (true, false),
+                    (Kind::OptSome(_), false) => (false, true),
+                    _ => (true, true),
+                };
+                let class = got.opt_class();
+                let (on_hit, on_miss) = if v == VARIANT_SOME {
+                    (class.map(Kind::OptSome), Some(Kind::Opt(None)))
+                } else {
+                    (Some(Kind::Opt(None)), class.map(Kind::OptSome))
+                };
+                succs = Vec::new();
+                if can_hit {
+                    succs.push(pc + 2);
+                    refine.extend(on_hit.map(|k| (pc + 2, r, k)));
+                }
+                if can_miss {
+                    succs.push(next);
+                    refine.extend(on_miss.map(|k| (next, r, k)));
+                }
+            }
+            // The object in a `some`, which a test has shown is one: the same address. (The
+            // second form is the first and the `Move` after it, which it skips.)
+            Op::Unpack { d, s, i } | Op::UnpackMove { l: d, s, i } => {
+                let got = rd(st, s)?.clone();
+                match got {
+                    Kind::OptSome(c) if i == 0 => defs.push((d, Kind::Obj(c))),
+                    other => {
+                        return Err(format!(
+                            "an unpack of part {i} of {other}: only the object of a `some` that a \
+                             test found has a compiled form"
+                        ));
+                    }
+                }
+                if matches!(op, Op::UnpackMove { .. }) {
+                    succs = vec![pc + 2];
+                }
+            }
             // What the bytecode compiler could not compile, or the end of a `match` or a
             // pattern that the checker proved cannot be reached. Reached here, it is a build
             // error: compiled code has no fallback (7.2), and a fault would stand for a form
@@ -1323,7 +1510,7 @@ impl<'a> FnInfo<'a> {
                     // class, dispatching on the class id): the receiver, or any other value of
                     // type `Self`, which the checker made an object of the receiver's class.
                     let dyn_self = own.is_some() && is_self(pty) && matches!(got, Kind::Obj(_));
-                    if *got != want && !dyn_self {
+                    if !got.fits(&want) && !dyn_self {
                         return Err(format!(
                             "argument {k} of the call to {} is {got}, {want} is needed",
                             callee.name
@@ -1377,7 +1564,7 @@ impl<'a> FnInfo<'a> {
                         // interface here) is an object of the receiver's class, so of this arm's:
                         // what the class's own method takes for a `Self` of the interface.
                         let self_arg = *got == the_iface && want == Kind::Obj(cls);
-                        if *got != want && !self_arg {
+                        if !got.fits(&want) && !self_arg {
                             return Err(format!(
                                 "argument {k} of the call to {} is {got}, {want} is needed",
                                 callee.name
@@ -1512,7 +1699,7 @@ impl<'a> FnInfo<'a> {
             }
             Op::Return { s } | Op::ReturnCopy { s } => {
                 let got = rd(st, s)?;
-                if *got != self.ret {
+                if !got.fits(&self.ret) {
                     return Err(format!("returns {got}, declared {}", self.ret));
                 }
                 succs = vec![];
@@ -1593,7 +1780,12 @@ impl<'a> FnInfo<'a> {
             }
             other => return Err(format!("this instruction has no compiled form: {other:?}")),
         }
-        Ok(Eff { defs, succs, known })
+        Ok(Eff {
+            defs,
+            succs,
+            known,
+            refine,
+        })
     }
 
     /// Runs the dataflow to a fixed point, fills `states`, `effs` and `calls`.
@@ -1628,6 +1820,11 @@ impl<'a> FnInfo<'a> {
                 for &(to, r, v) in &eff.known {
                     if to == s {
                         edge[usize::from(r)] = Slot::Known(v);
+                    }
+                }
+                for (to, r, k) in &eff.refine {
+                    if *to == s {
+                        edge[usize::from(*r)] = Slot::Is(k.clone());
                     }
                 }
                 match &mut self.states[s] {

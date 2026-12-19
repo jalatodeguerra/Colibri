@@ -81,6 +81,20 @@
 //! `panic("literal")`: their messages are the object's table of literals, and the `aux` of the
 //! fault is the index.
 //!
+//! `Option[C]` of a class (plan 3.1 a, design 6.2 and 7.4.6): [`kinds::Kind::Opt`], one machine
+//! word that is the address of the `ClassObj` of a `some`, or 0 for `none`. A field or a list
+//! element is read by its tag (`tag.some_obj`: the one form `some(obj)` has once the walk of
+//! `activate` has rewritten the boxed one; any other tag is `none`), `NewVariant` makes a 0 or
+//! the object's address, `TestVariant` compares with 0, and `Unpack` is the address again, which
+//! only a register that a test showed to be a `some` ([`kinds::Kind::OptSome`]) may be unpacked
+//! from: the analysis refines a register on the two edges of a test, and a test with one
+//! possible outcome has one successor, so the end of an exhaustive `match` is never reached. A
+//! `none` has no class in the bytecode ([`kinds::Kind::Opt`] of `None`) and fits every `Option`.
+//! Writing an `Option` field is a write of a reference (refused, as for every reference), `==`
+//! and the methods have no compiled form, and a root cannot take or give one (no caller outside
+//! has a convention for it). A loop never promotes a field through the object of a `some` that it
+//! tests itself (see [`promote`]).
+//!
 //! `Atomic[T]` and `ParamValues` (row 7c, part 2): a handle is a kind of its own ([`kinds::Kind::Sync`],
 //! one machine word: the address of the `SyncHandle`, read from a field, a list element or a
 //! parameter like the address of a class object). Every `Op::Sync` is inline Cranelift with no
@@ -280,6 +294,9 @@ mod tests_num;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_obj;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_option;
 #[cfg(test)]
 mod tests_promote;
 #[cfg(test)]
@@ -955,6 +972,9 @@ pub fn compile_with<M: Module>(
         let chunk = compile_body(&def.body, Some(f), &env)
             .map_err(|m| Error::Backend(format!("{}: {m}", def.name)))?;
         let mut an = FnInfo::new(prog, f, Rc::new(chunk), line_of)?;
+        if roots.contains(&f) {
+            an.check_root()?;
+        }
         an.analyse()?;
         queue.extend(an.calls.iter().copied());
         ans.insert(f, an);

@@ -855,6 +855,12 @@ pub(super) fn contents(v: &CoValue) -> Vec<u64> {
         CoValue::Float(f) => out.push(f.to_bits()),
         CoValue::Bool(b) => out.push(u64::from(*b)),
         CoValue::Obj(_) | CoValue::List(_) => out.extend(contents(x)),
+        // An `Option[C]`: `none`, or the object of a `some` (a boxed `some` is the same).
+        CoValue::SomeObj(o) => {
+            out.push(1);
+            out.extend(contents(&CoValue::Obj(Rc::clone(o))));
+        }
+        CoValue::Enum(e) if e.payload.is_empty() => out.push(0),
         // An interface value: what it wraps (a class object).
         CoValue::Dyn(d) => {
             out.push(u64::from(d.impl_id));

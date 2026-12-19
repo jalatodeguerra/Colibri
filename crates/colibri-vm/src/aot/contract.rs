@@ -25,6 +25,13 @@ pub struct Contract {
     pub value_byte: i32,
     /// `value.narrow`: the 4 bytes of the payload of an `F32`.
     pub value_narrow: i32,
+    /// `value.tag`: the byte that says which variant of `Value` a field or an element holds (the
+    /// only tag compiled code reads is that of an `Option[C]`: `some` or not).
+    pub value_tag: i32,
+    /// `tag.some_obj`: the tag of `some(obj)`, the one form of `Option[C]` that holds an object
+    /// (the walk of `activate` rewrote the boxed form into it); any other tag an `Option[C]` field
+    /// has is `none` (design 7.4.6).
+    pub tag_some_obj: u8,
     /// `rc.data`: from the pointer a `Value` holds to the object.
     pub rc_data: i32,
     /// `class.fields`: where the fields (inline) or the pointer to their block are.
@@ -315,6 +322,9 @@ impl Contract {
             value_word: off("value.word")?,
             value_byte: off("value.byte")?,
             value_narrow: off("value.narrow")?,
+            value_tag: off("value.tag")?,
+            tag_some_obj: u8::try_from(get("tag.some_obj")?)
+                .map_err(|_| "`tag.some_obj` does not fit a tag".to_string())?,
             rc_data: off("rc.data")?,
             class_fields: off("class.fields")?,
             class_inline: u32::try_from(get("class.inline")?)

@@ -8,7 +8,8 @@
 //! call dispatched on the class of the `Cell` or `Rack` it holds) and buffers and slices of every
 //! element type, and has: scalar locals and control flow (`if`, `match`, counted `for` loops over a
 //! literal or over a length, `for x in` a rack's list, `while` loops with a counter, `break`,
-//! `continue`, early `return`, `defer`), integer and float arithmetic with the edges (division by a
+//! `continue`, early `return`, `defer`), `Option[Cell]` locals and fields (`none`, `some`, `match`
+//! and `if let` on them, in loops and with a call that takes and gives them), integer and float arithmetic with the edges (division by a
 //! value that may be zero, `+` that may overflow, `int(float)` that may be out of range, narrowing
 //! conversions), the numeric methods and the math functions, element reads and writes with indices
 //! that may be out of bounds, field and list writes, the bulk operations of buffers (lengths that
@@ -204,6 +205,13 @@ class Cell { v: float, n: int, on: bool }
 class Rack {
     xs: List[float], ns: List[int], c: Cell, k: float,
     level: Atomic[float], hits: Atomic[int], pv: ParamValues,
+    link: Option[Cell], alt: Option[Cell],
+}
+fn first_of(a: Option[Cell], b: Option[Cell]) -> Option[Cell] {
+    match a {
+        some(x) => { return some(x) }
+        none => { return b }
+    }
 }
 fn mk_cell() -> Cell { return Cell { v: 1.5, n: 3, on: true } }
 interface Shape { fn area(self, x: float) -> float }
@@ -232,6 +240,7 @@ fn mk_rack() -> Rack {
     return Rack {
         xs: [1.0, 2.0, 3.0], ns: [4, 5, 6], c: Cell { v: 0.5, n: 2, on: false }, k: 0.25,
         level: Atomic[float](0.5), hits: Atomic[int](1), pv: ParamValues(4),
+        link: some(Cell { v: 0.75, n: 5, on: true }), alt: none,
     }
 }
 "#;
@@ -831,7 +840,7 @@ impl Gen {
     }
 
     fn stmt(&mut self, d: u32) {
-        match self.rng.below(33) {
+        match self.rng.below(36) {
             0..=3 => {
                 let ty = *self
                     .rng
@@ -968,6 +977,7 @@ impl Gen {
             }
             24 => self.defer_stmt(),
             30..=32 => self.field_loop(d),
+            33..=35 => self.option_stmt(d),
             _ => self.write_stmt(),
         }
     }
@@ -1079,6 +1089,194 @@ impl Gen {
     /// fields. It may also call the method of a `Shape` (a dispatch whose arms are inlined: the fields of
     /// `Cell` and `Rack` reached through a receiver that may be of any of the three classes, one
     /// of them with no field at all) and write the fields of a `Rack` and of its `Cell`.
+    /// An `Option[Cell]` expression: a field of a rack (`some` or `none` as its constructor made
+    /// it), `none`, a `some` of a cell chosen at run time, or the call that takes two.
+    fn option_expr(&mut self, cell: &str, rack: Option<&str>, d: u32) -> String {
+        match self.rng.below(8) {
+            0..=2 if rack.is_some() => format!(
+                "{}.{}",
+                rack.unwrap_or_default(),
+                self.rng.pick(&["link", "alt"])
+            ),
+            3 => "none".to_string(),
+            4 if d > 0 => format!(
+                "first_of({}, {})",
+                self.option_expr(cell, rack, d - 1),
+                self.option_expr(cell, rack, d - 1)
+            ),
+            _ => format!(
+                "(if {} {{ some({cell}) }} else {{ none }})",
+                self.boolean(2)
+            ),
+        }
+    }
+
+    /// What a `some` arm does with the cell `c` it holds.
+    fn some_arm(&mut self, c: &str, d: u32) {
+        for _ in 0..1 + self.rng.below(2) {
+            match self.rng.below(7) {
+                0 => line!(self, "{c}.v = {}", self.float(2)),
+                1 => line!(self, "{c}.n = {}", self.int(2)),
+                2 => line!(self, "{c}.on = !{c}.on"),
+                3 => {
+                    if let Some(v) = self.pick_mut(T::Float) {
+                        line!(self, "{v} += {c}.v")
+                    }
+                }
+                4 => {
+                    if let Some(v) = self.pick_mut(T::Int) {
+                        line!(self, "{v} = {v}.wrapping_add({c}.n)")
+                    }
+                }
+                5 => line!(self, "{c}.n = {c}.n * {}", self.int(1)),
+                _ if d > 0 => {
+                    let n = 1 + self.rng.below(2);
+                    self.block(d - 1, n)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// What a `none` arm does: nothing, a scalar update, a panic, or statements.
+    fn none_arm(&mut self, d: u32) {
+        match self.rng.below(6) {
+            0 => {
+                let c = self.boolean(2);
+                let m = self.name("");
+                line!(self, "if {c} {{ panic(\"P: {}{m}\") }}", self.me);
+            }
+            1 => {
+                if let Some(v) = self.pick_mut(T::Float) {
+                    line!(self, "{v} -= 1.0")
+                }
+            }
+            2 if d > 0 => {
+                let n = 1 + self.rng.below(2);
+                self.block(d - 1, n)
+            }
+            _ => {}
+        }
+    }
+
+    fn pick_mut(&mut self, ty: T) -> Option<String> {
+        let vars: Vec<String> = self
+            .scopes
+            .iter()
+            .flatten()
+            .filter(|v| v.ty == ty && v.mutable)
+            .map(|v| v.name.clone())
+            .collect();
+        (!vars.is_empty()).then(|| vars[self.rng.below(vars.len() as u64) as usize].clone())
+    }
+
+    /// `Option[Cell]` statements (design 6.2: `none`, `some(object)`, `match` and `if let`): a
+    /// local made from a field, a `none`, a `some` or a call, then a `match` with both arms (in
+    /// either order, with a guard on the `some` arm now and then), an `if let`, the same test in
+    /// a counted loop (the option is not made by the loop), or a loop inside the `some` arm.
+    fn option_stmt(&mut self, d: u32) {
+        let cells = self.refs_of(|r| r == R::Cell);
+        let rack = self.refs_of(|r| r == R::Rack).first().cloned();
+        let cell = match (cells.first(), &rack) {
+            (Some(c), _) => c.clone(),
+            (None, Some(r)) => format!("{r}.c"),
+            (None, None) => return self.write_stmt(),
+        };
+        let o = self.name("o");
+        let e = self.option_expr(&cell, rack.as_deref(), 1);
+        line!(self, "let {o}: Option[Cell] = {e}");
+        let c = self.name("c");
+        match self.rng.below(7) {
+            0..=2 => {
+                let none_first = self.rng.chance(35);
+                line!(self, "match {o} {{");
+                if none_first {
+                    self.line("none => {");
+                    self.none_arm(d);
+                    self.line("}");
+                }
+                let guard = if self.rng.chance(25) {
+                    format!(" if {c}.v > {}", self.float_leaf())
+                } else {
+                    String::new()
+                };
+                line!(self, "some({c}){guard} => {{");
+                self.scopes.push(Vec::new());
+                self.some_arm(&c, d);
+                self.scopes.pop();
+                self.line("}");
+                if !guard.is_empty() {
+                    line!(self, "some({c}) => {{");
+                    self.some_arm(&c, d);
+                    self.line("}");
+                }
+                if !none_first {
+                    self.line("none => {");
+                    self.none_arm(d);
+                    self.line("}");
+                }
+                self.line("}");
+            }
+            3 | 4 => {
+                line!(self, "if let some({c}) = {o} {{");
+                self.scopes.push(Vec::new());
+                self.some_arm(&c, d);
+                self.scopes.pop();
+                self.line("}");
+            }
+            5 if self.loops < 2 => {
+                let i = self.name("i");
+                line!(self, "for {i} in 0..{} {{", 1 + self.rng.below(5));
+                self.loops += 1;
+                self.scopes.push(vec![Var {
+                    name: i,
+                    ty: T::Int,
+                    mutable: false,
+                }]);
+                // The fields the loop reads and writes through the object, which the promotion
+                // pass takes only for an object that exists whenever the loop is reached (the
+                // test is in the loop, the option is not made there): a loop of nothing else
+                // now and then, so that it is the pass's decision that is compared.
+                let plain = self.rng.chance(50);
+                line!(self, "match {o} {{");
+                line!(self, "some({c}) => {{");
+                if plain {
+                    line!(self, "{c}.v = {c}.v * 0.5 + {}", self.float_leaf());
+                    line!(self, "{c}.n = {c}.n + {}", 1 + self.rng.below(3));
+                } else {
+                    self.some_arm(&c, 0);
+                }
+                self.line("}");
+                self.line("none => {");
+                if !plain {
+                    self.none_arm(0);
+                }
+                self.line("}");
+                self.line("}");
+                self.scopes.pop();
+                self.loops -= 1;
+                self.line("}");
+            }
+            _ if self.loops < 2 => {
+                line!(self, "if let some({c}) = {o} {{");
+                let i = self.name("i");
+                line!(self, "for {i} in 0..{} {{", 1 + self.rng.below(5));
+                self.loops += 1;
+                self.scopes.push(vec![Var {
+                    name: i,
+                    ty: T::Int,
+                    mutable: false,
+                }]);
+                self.some_arm(&c, 0);
+                self.scopes.pop();
+                self.loops -= 1;
+                self.line("}");
+                self.line("}");
+            }
+            _ => {}
+        }
+    }
+
     fn field_loop(&mut self, d: u32) {
         let cells = self.refs_of(|r| r == R::Cell);
         let shape = self.refs_of(|r| r == R::Shape).first().cloned();

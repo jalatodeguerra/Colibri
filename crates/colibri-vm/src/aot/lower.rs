@@ -61,6 +61,8 @@ pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
         Kind::Unit | Kind::Lit(_) | Kind::Io(_) => vec![],
         Kind::Int
         | Kind::Obj(_)
+        | Kind::Opt(_)
+        | Kind::OptSome(_)
         | Kind::Dyn(_)
         | Kind::List(_)
         | Kind::Sync(_)
@@ -283,6 +285,15 @@ pub enum Mutation {
     /// barrier in every one. The results do not change, the promoted fields drop: the positive
     /// control of the generator's math calls in field loops.
     MathNotPure,
+    /// A test of `some` never holds (and one of `none` always does): a `some` takes the `none` arm.
+    /// (Not the inverse, which would unpack 0.)
+    OptionNeverSome,
+    /// A field or an element of type `Option[C]` is always read as `none`.
+    OptionAlwaysNone,
+    /// The payload of a `some` is not marked for the promotion pass (see `Op::Unpack`): a loop
+    /// that tests an `Option` that it did not make gets fields promoted through a base that may
+    /// be 0.
+    OptionNoMarker,
 }
 
 /// Whether `min` and `max` may combine the bits of equal operands on `isa` ([`Em::select_flushes`]).
@@ -1343,6 +1354,25 @@ impl<'a, 'b> Em<'a, 'b> {
             Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) | Kind::Slot(_) => {
                 let w = self.ld(I64, wfl, base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
+            }
+            // An `Option[C]`: `some(obj)` is the object itself with the tag `some_obj`, and a
+            // `none` any other tag (the walk of `activate` left no other form, 7.4.6). The
+            // register holds the object's address, or 0.
+            Kind::Opt(_) | Kind::OptSome(_) => {
+                let tag = self.ld(I8, flags(), base, off + ct.value_tag);
+                let w = self.ld(I64, wfl, base, off + ct.value_word);
+                let obj = self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data));
+                #[cfg(test)]
+                let want = if self.mutation == Mutation::OptionAlwaysNone {
+                    ct.tag_some_obj.wrapping_add(1)
+                } else {
+                    ct.tag_some_obj
+                };
+                #[cfg(not(test))]
+                let want = ct.tag_some_obj;
+                let some = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(want));
+                let none = self.b.ins().iconst(I64, 0);
+                self.b.ins().select(some, obj, none)
             }
             // An interface value: the object of its `DynVal`, then the class object that its
             // `val` holds (the walk checked that it is one, of a class that implements the
@@ -2523,6 +2553,75 @@ impl<'a, 'b> Em<'a, 'b> {
                 let (t, f) = (self.block(jt(i64::from(off))), self.block(pc + 1));
                 self.b.ins().brif(done, f, &[], t, &[]);
                 return Ok(true);
+            }
+            // `none` is 0 and `some(object)` the object's address (design 6.2, 7.4.6).
+            Op::NewVariant { d, .. } => {
+                let (k, v) = match eff.defs[0].1.clone() {
+                    k @ Kind::OptSome(_) => {
+                        let Op::NewVariant { site, .. } = op else {
+                            unreachable!()
+                        };
+                        let Some(crate::bytecode::Site::Variant(_, _, regs)) =
+                            self.an.chunk.sites.get(usize::from(site))
+                        else {
+                            unreachable!("the analysis read the site")
+                        };
+                        (k, self.get(st, regs[0]))
+                    }
+                    k => (k, self.b.ins().iconst(I64, 0)),
+                };
+                self.set(d, &k, v);
+            }
+            // The test of an `Option`: the word is the object's address or 0. A test whose
+            // outcome the analysis knows has one successor (as a known `bool` has).
+            Op::TestVariant { r, v } => {
+                if let [to] = eff.succs[..] {
+                    if to == pc + 1 {
+                        return Ok(false);
+                    }
+                    let t = self.block(to);
+                    self.b.ins().jump(t, &[]);
+                    return Ok(true);
+                }
+                let x = self.get(st, r);
+                let c = if v == colibri_check::types::VARIANT_SOME {
+                    self.b.ins().icmp_imm_s(IntCC::NotEqual, x, 0)
+                } else {
+                    self.b.ins().icmp_imm_s(IntCC::Equal, x, 0)
+                };
+                #[cfg(test)]
+                let c = if self.mutation == Mutation::OptionNeverSome {
+                    let never = v == colibri_check::types::VARIANT_SOME;
+                    self.b.ins().iconst(I8, i64::from(!never))
+                } else {
+                    c
+                };
+                let (pass, fail) = (self.block(eff.succs[0]), self.block(eff.succs[1]));
+                self.b.ins().brif(c, pass, &[], fail, &[]);
+                return Ok(true);
+            }
+            // The object of a `some`: the same address, but a value of its own that the promotion
+            // pass cannot rebuild before a loop (see `promote.rs`, "Speculation"): the `or` is
+            // the marker, and the optimiser folds it away after the pass.
+            Op::Unpack { d, s, .. } | Op::UnpackMove { l: d, s, .. } => {
+                let x = self.get(st, s);
+                #[cfg(test)]
+                let marked = self.mutation != Mutation::OptionNoMarker;
+                #[cfg(not(test))]
+                let marked = true;
+                let obj = if marked {
+                    let zero = self.b.ins().iconst(I64, 0);
+                    self.b.ins().bor(x, zero)
+                } else {
+                    x
+                };
+                let k = eff.defs[0].1.clone();
+                self.set(d, &k, obj);
+                if matches!(op, Op::UnpackMove { .. }) {
+                    let t = self.block(pc + 2);
+                    self.b.ins().jump(t, &[]);
+                    return Ok(true);
+                }
             }
             Op::TestInt { r, k } => {
                 let x = self.get(st, r);

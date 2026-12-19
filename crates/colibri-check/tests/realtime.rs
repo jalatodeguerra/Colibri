@@ -361,7 +361,8 @@ fn what_blocks_or_holds_a_reference_is_refused() {
     );
     refused(
         "class N {\n    v: int = 0\n    up: weak N\n}\n@realtime\nfn f(n: N) -> int {\n    if let some(p) = n.up {\n        return p.v\n    }\n    return 0\n}\nfn main() {}\n",
-        &[Kind::NotYet, Kind::Weak],
+        // (An `Option` of a class is lowered since M2: only the weak field is refused.)
+        &[Kind::Weak],
     );
     refused(
         "@realtime\nfn f() -> int {\n    let r = 0..3\n    return 0\n}\nfn main() {}\n",
@@ -1024,26 +1025,28 @@ fn a_realtime_host_function_passes_only_scalars_views_and_handles() {
 fn a_form_is_admitted_from_its_milestone_on() {
     assert_eq!(
         COMPILED_SINCE,
-        Since::M1,
-        "the tests below assume the first compiler"
+        Since::M2,
+        "the tests below assume the compiler of M2 (strings are the M3 form that waits)"
     );
     // `for x in list` of scalars is lowered at M1 (it was M2 until the compiler held the guard).
     let list = "@realtime\nfn f(xs: List[float]) -> float {\n    let mut a = 0.0\n    for x in xs { a += x }\n    return a\n}\nfn main() {}\n";
     let f = check(list);
     assert!(f.errors.is_empty(), "{:?}", f.errors);
     assert!(f.forms.contains(&Form::ForList));
-    // `none` and `some(object)` of a class are lowered from M2.
+    // `none` and `some(object)` of a class are lowered from M2: admitted by default now, and
+    // still a form of M2 for a compiler of M1.
     let src = "class G { g: float = 0.5 }\n@realtime\nfn f(g: G, yes: bool) -> float {\n    let o: Option[G] = if yes { some(g) } else { none }\n    match o {\n        some(x) => { return x.g }\n        none => { return 0.0 }\n    }\n}\nfn main() {}\n";
     let f = check(src);
-    assert_eq!(f.kinds, vec![Kind::NotYet], "{:?}", f.errors);
-    let m = message(src);
-    assert!(
-        m.contains("none and some(object) is not yet supported by the compiler (since M2)"),
-        "{m}"
-    );
-    let f = check_with(src, &HostEnv::new(), Some(Since::M2));
     assert!(f.errors.is_empty(), "{:?}", f.errors);
     assert!(f.forms.contains(&Form::OptionObject));
+    let f = check_with(src, &HostEnv::new(), Some(Since::M1));
+    assert_eq!(f.kinds, vec![Kind::NotYet], "{:?}", f.errors);
+    assert!(
+        f.errors.iter().any(|(m, _)| m
+            .contains("none and some(object) is not yet supported by the compiler (since M2)")),
+        "{:?}",
+        f.errors
+    );
     // Strings are M3.
     let s = "@realtime\nfn f(a: str) -> bool => a == \"x\"\nfn main() {}\n";
     assert_eq!(

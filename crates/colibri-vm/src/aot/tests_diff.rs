@@ -18,7 +18,7 @@ use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
 use super::{
     tests, tests_activate, tests_buf, tests_const, tests_defer, tests_dyn, tests_forlist,
-    tests_narrow, tests_num, tests_sync, tests_vec,
+    tests_narrow, tests_num, tests_option, tests_sync, tests_vec,
 };
 
 /// A program of the corpus.
@@ -553,6 +553,21 @@ fn corpus() -> Vec<Prog> {
         .activated("seeded_chain"),
         Prog::new("defer", &["defer"], tests_defer::SRC, &tests_defer::ROOTS).makers(&["make_log"]),
         Prog::new(
+            "Option of a class",
+            &["none_and_some_of_an_object"],
+            tests_option::SRC,
+            &tests_option::ROOTS,
+        )
+        .makers(&tests_option::MAKERS),
+        Prog::new(
+            "Option of a class in an activated graph",
+            &[],
+            tests_option::SRC,
+            &tests_option::HOLDER_ROOTS,
+        )
+        .makers(&tests_option::MAKERS)
+        .activated("mk_holder"),
+        Prog::new(
             "for over a list",
             &["for_in_list_of_scalars"],
             tests_forlist::SRC,
@@ -780,20 +795,12 @@ fn table_rows() -> Vec<(String, String)> {
 /// source with the state passed in), the function to compile, and the text of the refusal. The
 /// test fails when one compiles, and says to move it to a program of [`corpus`]: a waiting row
 /// and a covered row are never the same row.
-const WAITING: [(&str, &str, &str, &str); 2] = [
-    (
-        "string_literal_and_const_compared",
-        "const NAME = \"abc\"\nfn is_abc(s: str) -> bool => s == \"abc\"\nfn f(i: int) -> int {\n let mut a = 0\n if NAME == \"abc\" { a += 1 }\n if is_abc(NAME) { a += 1 }\n return a + i\n}",
-        "f",
-        "no compiled form for the type str",
-    ),
-    (
-        "none_and_some_of_an_object",
-        "class G { g: float }\nfn f(i: int, g: G) -> float {\n let o: Option[G] = if i > 5 { some(g) } else { none }\n match o {\n  some(x) => { return x.g }\n  none => { return 1.0 }\n }\n}",
-        "f",
-        "NewVariant",
-    ),
-];
+const WAITING: [(&str, &str, &str, &str); 1] = [(
+    "string_literal_and_const_compared",
+    "const NAME = \"abc\"\nfn is_abc(s: str) -> bool => s == \"abc\"\nfn f(i: int) -> int {\n let mut a = 0\n if NAME == \"abc\" { a += 1 }\n if is_abc(NAME) { a += 1 }\n return a + i\n}",
+    "f",
+    "no compiled form for the type str",
+)];
 
 /// The rows that run through `colibri-std`'s program, because their functions are `math` module
 /// functions that the compiler lowers by name, which only the runtime's program has: their
@@ -1346,6 +1353,14 @@ fn the_generated_programs_cover_the_allow_list() {
         "assert(",
         "panic(",
         "= g0(",
+        // `Option[Cell]`: the forms of a generated option (design 6.2).
+        ": Option[Cell] = ",
+        "if let some(",
+        "none => {",
+        "some(c",
+        "first_of(",
+        ".link",
+        ".alt",
     ];
     let mut missing: Vec<&str> = wanted.to_vec();
     for seed in 0..300 {
@@ -1399,6 +1414,10 @@ fn generated_programs_report_a_defect_of_the_lowering() {
         (Mutation::NoFrozenCheck, Miss::Result),
         (Mutation::WrongAux, Miss::Aux),
         (Mutation::WrongLine, Miss::Fault),
+        // `Option[Cell]` statements: a `some` that takes the `none` arm, and a field read as
+        // `none`.
+        (Mutation::OptionNeverSome, Miss::Result),
+        (Mutation::OptionAlwaysNone, Miss::Result),
     ] {
         let mut seen = Vec::new();
         for seed in 0..n {
