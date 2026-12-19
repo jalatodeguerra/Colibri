@@ -116,7 +116,8 @@ fn qualified_name(prog: &Program, id: TypeId) -> String {
 
 /// The interfaces `spelled` can mean: the bare name (of any module), or the name with its module
 /// before it, as the program writes it at an import site, either by the last name of the module
-/// (`clap.Processor`) or by all of it (`dsp.clap.Processor`).
+/// (`clap.Processor`) or by all of it (`dsp.clap.Processor`). The module is the one the program
+/// imports it by (its import path), not an alias given with `import m as a`.
 fn interfaces_named(prog: &Program, spelled: &str) -> Vec<TypeId> {
     prog.types
         .iter()
@@ -153,10 +154,40 @@ fn implementors(
         ));
     }
     let named = interfaces_named(prog, interface);
-    let iface = match named.as_slice() {
-        [one] => *one,
-        [] => return Err(format!("no interface `{interface}` in the program")),
-        many => {
+    // A bare name means the entry file's own interface when it has one by that name; an imported
+    // module's must then be written with its module.
+    let own: Vec<TypeId> = named
+        .iter()
+        .copied()
+        .filter(|id| {
+            prog.type_modules
+                .get(id.0 as usize)
+                .is_none_or(Option::is_none)
+                && prog.types[id.0 as usize].name == interface
+        })
+        .collect();
+    let iface = match (named.as_slice(), own.as_slice()) {
+        (_, [one]) => *one,
+        ([one], _) => *one,
+        ([], _) => {
+            let last = interface.rsplit('.').next().unwrap_or(interface);
+            let mut hint: Vec<String> = interfaces_named(prog, last)
+                .iter()
+                .map(|id| format!("`{}`", qualified_name(prog, *id)))
+                .collect();
+            hint.sort();
+            let hint = if interface.contains('.') && !hint.is_empty() {
+                format!(
+                    " (a module is named by its import path, not by an alias; the interfaces of \
+                     that name are {})",
+                    hint.join(", ")
+                )
+            } else {
+                String::new()
+            };
+            return Err(format!("no interface `{interface}` in the program{hint}"));
+        }
+        (many, _) => {
             let mut spelled: Vec<String> = many
                 .iter()
                 .map(|id| format!("`{}`", qualified_name(prog, *id)))
@@ -188,11 +219,12 @@ fn implementors(
         if !matches!(def.kind, TypeDefKind::Class { .. }) {
             continue;
         }
+        let class_name = qualified_name(prog, *class);
         if !args.is_empty() || !def.params.is_empty() {
             return Err(format!(
                 "the class `{}` implements `{interface}` and is generic: a generic class has no \
                  compiled form of its own, so it cannot be a root",
-                def.display_name()
+                class_name
             ));
         }
         found += 1;
@@ -200,8 +232,7 @@ fn implementors(
             let Some(Some(root)) = imp.methods.get(i).copied() else {
                 return Err(format!(
                     "the class `{}` has no code for `{interface}.{}`",
-                    def.display_name(),
-                    methods[role]
+                    class_name, methods[role]
                 ));
             };
             realtime(prog, FnId(root.0))?;

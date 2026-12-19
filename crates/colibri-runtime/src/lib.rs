@@ -415,7 +415,8 @@ pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayload
 #[cfg(feature = "activate")]
 pub use vm::{
     ActivateError, ActivateReason, Activation, ActivationPlan, ActivationStats, HashMismatch,
-    ParamPlan, PlanError, ProgramId, RtShim, ShimTy, check_handle_param, plan_of, program_id,
+    ParamPlan, PlanError, ProgramId, RtShim, ShimTy, SlotLatch, check_handle_param, plan_of,
+    program_id,
 };
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Failed, HostModule, LoopWaker,

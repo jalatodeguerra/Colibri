@@ -36,6 +36,8 @@ fn make_stage() -> Stage {
 struct Pair { a: int }
 fn make_pair() -> Pair => Pair { a: 1 }
 fn through_stage(s: Stage) -> int => s.step()
+class Tap { s: BufferSlot[float], k: int }
+fn make_tap(s: BufferSlot[float]) -> Tap => Tap { s: s, k: 1 }
 fn grab_make() { grab(make()) }
 fn grab_make_bad() { grab(make_bad()) }
 fn drops_seen() -> int { return drops }
@@ -152,6 +154,37 @@ mod activation {
             vm.get_fn::<(colibri::Value,), i64>("through_stage")
                 .is_err()
         );
+    }
+
+    /// The audio side latches every `BufferSlot` of the activated graph through the activation
+    /// (design 8.3): a buffer published by the host shows as the slot's current one.
+    #[test]
+    fn latch_slots_takes_what_the_host_published_into_every_slot_of_the_graph() {
+        let (mut vm, _slot) = vm();
+        let s = colibri::BufferSlot::<f64>::new();
+        let make = vm
+            .get_fn::<(colibri::BufferSlot<f64>,), colibri::Value>("make_tap")
+            .unwrap();
+        let root = make.call(&mut vm, (s.clone(),)).unwrap();
+        vm.quiesce().expect("idle");
+        let act = vm.activate(root).expect("a slot in a field is accepted");
+        assert_eq!(act.slot_count(), 1);
+        assert!(s.current().unwrap().is_empty());
+        // Nothing published: nothing swaps.
+        assert_eq!(act.latch_slots(), colibri::SlotLatch::default());
+        s.publish(&[1.0, 2.0, 3.0]).unwrap();
+        // Still the old buffer until the audio side latches.
+        assert!(s.current().unwrap().is_empty());
+        let report = act.latch_slots();
+        assert_eq!(report.swapped, 1);
+        assert_eq!(report.busy, 0);
+        assert_eq!(s.current().unwrap(), vec![1.0, 2.0, 3.0]);
+        assert!(s.swapped().unwrap());
+        // A second latch with nothing new leaves the buffer.
+        assert_eq!(act.latch_slots().swapped, 0);
+        assert_eq!(s.current().unwrap(), vec![1.0, 2.0, 3.0]);
+        vm.deactivate(act);
+        drop(s);
     }
 
     #[test]

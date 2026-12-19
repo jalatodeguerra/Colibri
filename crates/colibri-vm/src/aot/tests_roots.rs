@@ -211,3 +211,40 @@ fn a_bare_interface_name_of_two_modules_is_refused_with_the_qualified_names() {
         );
     }
 }
+
+#[test]
+fn a_bare_name_prefers_the_entry_files_own_interface_over_an_imported_one() {
+    let main = "import clap\n\
+                pub interface Processor { @realtime fn process(self, x: float) -> float }\n\
+                class A { k: float }\nclass B { k: float }\n\
+                impl Processor for A { @realtime fn process(self, x: float) -> float => x }\n\
+                impl clap.Processor for B { @realtime fn process(self, x: float) -> float => x + 1.0 }\n";
+    let p = crate::source::check_files(&[("main.colibri", main), ("clap.colibri", CLAP)])
+        .unwrap_or_else(|e| panic!("does not check:\n{e}"))
+        .0;
+    for (name, class) in [("Processor", "A"), ("clap.Processor", "B")] {
+        let roots = resolve_roots(&p, &[spec(name)]).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(roots.len(), 1, "{name}");
+        assert_eq!(
+            p.fns[roots[0].root.0 as usize].name,
+            format!("{class}.process")
+        );
+    }
+}
+
+#[test]
+fn an_alias_is_not_a_module_name_and_the_error_says_which_name_to_write() {
+    let main = "import clap as c\nclass A { k: float }\n\
+                impl c.Processor for A { @realtime fn process(self, x: float) -> float => x }\n";
+    let p = crate::source::check_files(&[("main.colibri", main), ("clap.colibri", CLAP)])
+        .unwrap_or_else(|e| panic!("does not check:\n{e}"))
+        .0;
+    let e = resolve_roots(&p, &[spec("c.Processor")]).unwrap_err();
+    assert!(
+        e.contains("no interface `c.Processor`")
+            && e.contains("not by an alias")
+            && e.contains("`clap.Processor`"),
+        "{e}"
+    );
+    assert!(resolve_roots(&p, &[spec("clap.Processor")]).is_ok());
+}

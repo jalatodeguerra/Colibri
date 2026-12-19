@@ -968,4 +968,36 @@ fn let_mut_never_written(io: Io) -> int {
     // A reassigned `let mut` is unknown; one nobody writes again is as good as a `let`.
     assert_eq!(hint(&x, "let_mut_reassigned"), h(unknown, 0, 0));
     assert_eq!(hint(&x, "let_mut_never_written"), h(0, 1, 0));
+
+    // The scales are enough: each call at the largest frames and events runs to the end under
+    // exactly the budget its hint gives, and one step less faults.
+    let max_e = u32::try_from(BudgetPolicy::default().max_events).unwrap();
+    for (frames, events) in [(0u32, 0u32), (4096, 0), (0, max_e), (64, 8), (4096, max_e)] {
+        for (name, steps) in [
+            ("let_frames", u64::from(frames)),
+            ("let_count_while", u64::from(events)),
+            ("while_over_accessor", u64::from(events)),
+            ("let_mut_never_written", u64::from(frames)),
+        ] {
+            let budget = hint(&x, name).for_call(frames, events);
+            let call = x.prepare(name, &[Arg::Io(colibri_core::value::Value::Int(0))]);
+            let mut io = x.new_io();
+            io.frames = frames;
+            io.events.count = events;
+            io.budget = budget;
+            let out = x.run_prepared(&call, &mut io);
+            assert_eq!(io.fault.code, FAULT_NONE, "{name} {frames}/{events}");
+            assert!(!matches!(out, Outcome::Fault(_)), "{name}");
+            assert_eq!(out, Outcome::Int(i64::try_from(steps).unwrap()), "{name}");
+            assert!(io.budget >= 0, "{name} {frames}/{events}");
+            if steps > 0 {
+                let mut io = x.new_io();
+                io.frames = frames;
+                io.events.count = events;
+                io.budget = i64::try_from(steps).unwrap() - 1;
+                x.run_prepared(&call, &mut io);
+                assert!(faulted(&io), "{name} {frames}/{events}: one short");
+            }
+        }
+    }
 }

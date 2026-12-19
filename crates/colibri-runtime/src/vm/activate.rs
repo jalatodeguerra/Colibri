@@ -38,6 +38,15 @@ impl Vm {
     }
 }
 
+/// What [`Activation::latch_slots`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotLatch {
+    /// The slots that installed a newly published buffer.
+    pub swapped: usize,
+    /// The slots skipped because another thread was on their audio side.
+    pub busy: usize,
+}
+
 /// A graph that compiled code may run on: what [`Vm::activate`] returns and
 /// [`Vm::deactivate`] takes back. Dropping it without `deactivate` leaks the graph (it is
 /// never freed on a thread that does not own it).
@@ -76,6 +85,35 @@ impl Activation {
     /// Puts the guard words back as they were at activation (after a fault).
     pub fn restore_guards(&self) {
         self.0.restore_guards();
+    }
+
+    /// How many `BufferSlot`s the walk met in the graph (each once, however many fields hold it).
+    pub fn slot_count(&self) -> usize {
+        self.0.slots().len()
+    }
+
+    /// The audio side's latch of every `BufferSlot` of the graph: each takes the buffer the host
+    /// published last, if any (design 8.3: "the audio side latches at every block"). Call it
+    /// before each call of an entry, from the thread that runs the entries.
+    ///
+    /// It allocates and frees nothing and does not block (a flag per slot, no lock), so it is
+    /// fit for an audio thread. Thread rules: it must not run while compiled code is running on
+    /// the graph (a latch gives the previous buffer back, and code that holds a view of it
+    /// would read freed memory once the host collects it), so call it between entries on the
+    /// thread that calls them, never from another thread. The host side
+    /// ([`BufferSlot::publish`](crate::BufferSlot::publish) and `collect`) may run on any
+    /// other thread at the same time. A slot another thread is latching at that moment is
+    /// skipped and counted in [`SlotLatch::busy`]. Not valid after [`Vm::deactivate`].
+    pub fn latch_slots(&self) -> SlotLatch {
+        let mut out = SlotLatch::default();
+        for s in self.0.slots() {
+            match s.latch() {
+                Ok(true) => out.swapped += 1,
+                Ok(false) => {}
+                Err(_) => out.busy += 1,
+            }
+        }
+        out
     }
 
     /// The table that `IoBlock.consts` points at (module values compiled code reads through the

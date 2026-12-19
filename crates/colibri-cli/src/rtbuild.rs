@@ -48,7 +48,9 @@ pub struct RtArgs {
     #[arg(long = "fn", value_name = "NAME")]
     pub functions: Vec<String>,
     /// For every class that implements the interface, these methods of it, as
-    /// `INTERFACE:method,method` (a method is the class's own or the interface's default). An
+    /// `INTERFACE:method,method` (a method is the class's own or the interface's default). An interface of an imported module is
+    /// `module.Iface` by the module's import path, not an alias (or bare when only one has the
+    /// name; the entry file's own wins a bare name). An
     /// entry's key is the class's type number and its role the position of the method in the list
     /// (1, 2, ..). May be given more than once
     #[arg(long, value_name = "INTERFACE:METHODS")]
