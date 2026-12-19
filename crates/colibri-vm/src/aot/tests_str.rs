@@ -558,7 +558,7 @@ fn control_a_comparison_that_answers_the_other_way_is_seen() {
 }
 
 #[test]
-fn control_a_comparison_that_ignores_the_second_length_is_seen() {
+fn control_a_comparison_that_ignores_the_lengths_is_seen() {
     let r = miss_of(Mutation::StrIgnoresLength);
     eprintln!("{} disagreements", r.mismatch_count);
     assert!(r.count(Miss::Result) > 0, "{:?}", r.mismatches);

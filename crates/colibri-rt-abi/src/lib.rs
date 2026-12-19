@@ -277,9 +277,10 @@ pub const CONST_STR: u32 = 6;
 
 /// The function-pointer table of the runtime functions compiled code may call (7.4.5): `fns[slot]`
 /// for the slot numbers of [`slot`], which [`IOBLOCK_ABI`] fixes, and `n` entries in all. Compiled
-/// code does not test `n` or the entry: the Rust layer fills every slot the object uses before the
-/// first call (`activate` checks that, row 12), so a slot of the object that is null is a
-/// refused activation, never a call through null.
+/// code does not test `n` or the entry: the Rust layer must fill every slot the object uses before
+/// the first call. A hand-built table is not checked, and a null slot the code calls is a null
+/// call on the audio thread; [`rt::RtTableBuilder::with_object_shims`] (and
+/// [`rt::RtTableBuilder::check_slots`]) refuse a table with such a slot.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct RtTable {

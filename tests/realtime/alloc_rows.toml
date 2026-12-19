@@ -819,7 +819,7 @@ fn row() {
 
 [[row]]
 id = "for_in_list_of_strings"
-form = "for w in list over a List of str (a const list, a field's), compared"
+form = "for w in list over a const List of str, compared"
 status = "ok"
 since = "M3"
 source = '''

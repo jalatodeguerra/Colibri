@@ -765,6 +765,9 @@ pub(crate) fn table_builder(
         let shim = shim_of(&s.name).ok_or_else(|| TableError::Missing(s.name.clone()))?;
         b.host(s.slot - slot::HOST, &s.name, &shim, &s.params, s.ret)?;
     }
+    // a slot the code calls that is still null (a TSan hook of a hook-mode compilation with no
+    // `hooks`) is refused here, not called through null
+    b.check_slots(&compiled.used_slots)?;
     Ok(b)
 }
 

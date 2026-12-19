@@ -896,6 +896,23 @@ impl RtTableBuilder {
         Ok(self)
     }
 
+    /// Refuses a fixed slot that `mask` (the slot mask of a compilation or an object record:
+    /// bit `s % 64` of word `s / 64` for slot `s`) marks as called and that is null in this
+    /// table ([`TableError::NullSlot`]). [`with_object_shims`](Self::with_object_shims) does
+    /// this for a record; a host that compiles in process checks its own compilation with it.
+    pub fn check_slots(
+        &self,
+        mask: &[u64; crate::object::SLOT_MASK_WORDS],
+    ) -> Result<(), TableError> {
+        for at in 0..slot::HOST {
+            let used = mask[at as usize / 64] >> (at % 64) & 1 == 1;
+            if used && self.fns[at as usize].is_null() {
+                return Err(TableError::NullSlot(at));
+            }
+        }
+        Ok(())
+    }
+
     /// The table, with a stable address.
     pub fn finish(self) -> RtTableBuf {
         let fns = self.fns.into_boxed_slice();

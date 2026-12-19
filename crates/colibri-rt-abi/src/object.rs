@@ -135,6 +135,7 @@ pub const HEADER_SIZE: usize = 120;
 pub const SLOT_MASK_LEN: usize = 32;
 /// The words of a fixed-slot mask (see [`SLOT_MASK_LEN`]).
 pub const SLOT_MASK_WORDS: usize = SLOT_MASK_LEN / 8;
+const _: () = assert!(SLOT_MASK_LEN * 8 == crate::slot::HOST as usize);
 /// The size of an entry.
 pub const ENTRY_SIZE: usize = 48;
 /// The size of a function record.
