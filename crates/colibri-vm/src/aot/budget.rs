@@ -623,12 +623,14 @@ impl Ctx<'_, '_> {
                         continue;
                     }
                     // Where the loop is left: past its back edge, or by the one `Jmp` that the
-                    // bytecode compiler puts after the `Step` of the exit path.
+                    // bytecode compiler puts after the `Step` (and hook check) of the exit path.
                     let exits = |op_off: i64| {
                         let Ok(mut t) = usize::try_from(pc as i64 + 1 + op_off) else {
                             return false;
                         };
-                        while t < self.an.code.len() && matches!(self.an.code[t], Op::Step { .. }) {
+                        while t < self.an.code.len()
+                            && matches!(self.an.code[t], Op::Step { .. } | Op::CheckHooks)
+                        {
                             t += 1;
                         }
                         if t > back {
@@ -651,6 +653,14 @@ impl Ctx<'_, '_> {
                         }
                         Op::JmpNotLeIK { a, k, off } if exits(i64::from(off)) => {
                             (a, Val::Const(i64::from(k)), true)
+                        }
+                        // The compare was not fused into the jump: a bound that is a call with
+                        // arguments (`e < io.count()`) is dropped between the two.
+                        Op::JmpIfNot { r, off } if exits(i64::from(off)) => {
+                            match self.unfused_compare(r, pc, head) {
+                                Some((a, b, at, incl)) => (a, self.trace(b, at, 0), incl),
+                                None => continue,
+                            }
                         }
                         _ => continue,
                     };
@@ -691,6 +701,43 @@ impl Ctx<'_, '_> {
             }
             _ => None,
         }
+    }
+
+    /// The compare `LtI`/`LeI` that made the flag `r` tested by the `JmpIfNot` at `pc`, when it is
+    /// the straight line before it: the compare, then only drops of other registers and hook
+    /// checks, with nothing jumping in between. Gives the two operand registers, where the compare
+    /// is, and whether it is `<=`.
+    fn unfused_compare(&self, r: u16, pc: usize, head: usize) -> Option<(u16, u16, usize, bool)> {
+        let mut q = pc;
+        while q > head {
+            q -= 1;
+            if self.an.states[q].is_none() {
+                return None;
+            }
+            let (a, b, incl) = match self.an.code[q] {
+                Op::LtI { d, a, b } if d == r => (a, b, false),
+                Op::LeI { d, a, b } if d == r => (a, b, true),
+                Op::CheckHooks => continue,
+                Op::Drop { r: d } | Op::DropInert { r: d } | Op::DropCheck { r: d } if d != r => {
+                    continue;
+                }
+                _ => return None,
+            };
+            // The drops must not be of the operands (the compare's values are read before them,
+            // but a dropped operand is not one that the trace can follow), and nothing jumps
+            // between the compare and the test.
+            if (q + 1..=pc).any(|k| match self.an.code[k] {
+                Op::Drop { r: d } | Op::DropInert { r: d } | Op::DropCheck { r: d } => {
+                    d == a || d == b
+                }
+                _ => false,
+            }) || self.jumps.iter().any(|&(_, to)| to > q && to <= pc)
+            {
+                return None;
+            }
+            return Some((a, b, q, incl));
+        }
+        None
     }
 
     /// Whether every trip of the loop `head..=back` runs instruction `p`: no path from the head
@@ -961,6 +1008,7 @@ impl Ctx<'_, '_> {
             Op::ForRangeNext { i, .. } | Op::ForRangeNextIncl { i, .. } => one(i),
             Op::Step { .. }
             | Op::Mark
+            | Op::CheckHooks
             | Op::Jmp { .. }
             | Op::JmpIf { .. }
             | Op::JmpIfNot { .. }
@@ -976,7 +1024,7 @@ impl Ctx<'_, '_> {
             | Op::JmpNotEqIK { .. }
             | Op::JmpNotNeIK { .. }
             | Op::Site { .. } => Writes::No,
-            Op::Drop { r: d } | Op::DropInert { r: d } => one(d),
+            Op::Drop { r: d } | Op::DropInert { r: d } | Op::DropCheck { r: d } => one(d),
             _ => Writes::Unknown,
         }
     }
