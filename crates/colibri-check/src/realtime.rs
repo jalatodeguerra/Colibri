@@ -1398,7 +1398,10 @@ impl<'a> Walker<'a> {
             StmtKind::Assign { place, rhs, .. } => {
                 self.expr(rhs);
                 if self.is_io_value(&rhs.ty) && !matches!(place.anchor, Anchor::Local(_)) {
-                    self.refuse_io_store(rhs.span, "stored in a field, an element or a module value");
+                    self.refuse_io_store(
+                        rhs.span,
+                        "stored in a field, an element or a module value",
+                    );
                 }
                 self.write_place(place, s.span);
             }
@@ -1543,7 +1546,10 @@ impl<'a> Walker<'a> {
             && !matches!(place.anchor, Anchor::Local(_))
             && self.is_io_value(&e.ty)
         {
-            self.refuse_io_store(span, "read from a field, an element or a module value (it cannot be stored there)");
+            self.refuse_io_store(
+                span,
+                "read from a field, an element or a module value (it cannot be stored there)",
+            );
         }
         if !place.path.is_empty() {
             self.anchor_exprs(&place.anchor);

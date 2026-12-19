@@ -454,6 +454,10 @@ pub enum Expect {
     /// A `BufferSlot` handle whose buffers have this element type (the number of
     /// `colibri_core::buf::ElemKind`).
     Slot(ElemKind),
+    /// An object of an `@io` class (core row 21): the call's `IoBlock`. It has no value and no
+    /// machine parameter, so there is nothing to check or to pass; it is promised by a parameter
+    /// of an entry only (a field, a module value or a list element of this type is refused).
+    Io,
 }
 
 /// The element type a `BufferSlot[T]` of type `ty` must have (design 8.4: the five buffer
@@ -560,7 +564,10 @@ pub fn expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
         Ty::Ptr(_) => Expect::Ptr,
         Ty::Str => Expect::Str,
         Ty::Bytes => Expect::Bytes,
-        Ty::List(inner) => Expect::List(Box::new(expectation(program, inner)?)),
+        Ty::List(inner) => match expectation(program, inner)? {
+            Expect::Io => return refused(IO_NOT_STORED),
+            e => Expect::List(Box::new(e)),
+        },
         // `Option[C]` of a class, and nothing else (design 7.4.6).
         Ty::Option(inner) => match inner.as_ref() {
             Ty::Adt(cid, cargs) if cargs.is_empty() && user_class(*cid) => Expect::Option(*cid),
@@ -598,6 +605,7 @@ pub fn expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
                 TypeDefKind::Class { .. } => {
                     return refused(&format!("a `{}` (a runtime class)", def.name));
                 }
+                TypeDefKind::HostClass if def.io_class => Expect::Io,
                 TypeDefKind::HostClass => {
                     return refused(&format!("a host object (`{}`)", def.name));
                 }
@@ -616,13 +624,25 @@ pub fn expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
     })
 }
 
+/// Why an `@io` value is not a field, a module value or an element: it is the call's `IoBlock`.
+const IO_NOT_STORED: &str =
+    "an `@io` value (the call's `IoBlock`: it is a parameter, never stored)";
+
+/// [`expectation`] for a type that is stored (a field, a module value): an `@io` value is not.
+pub(crate) fn stored_expectation(program: &Program, ty: &Ty) -> Result<Expect, Reason> {
+    match expectation(program, ty)? {
+        Expect::Io => Err(Reason::Refused(IO_NOT_STORED.to_string())),
+        e => Ok(e),
+    }
+}
+
 /// What a field of a class promises: [`expectation`] of its type, and a `weak` field is refused
 /// (no weak reference in the graph). The per-class field expectations are this, field by field.
 pub fn field_expectation(program: &Program, field: &FieldDef) -> Result<Expect, Reason> {
     if field.weak {
         return Err(Reason::Refused("a weak reference".into()));
     }
-    expectation(program, &field.ty)
+    stored_expectation(program, &field.ty)
 }
 
 // ---- the walk ----
@@ -1040,6 +1060,9 @@ impl<'a> Walk<'a> {
                 )),
                 _ => Err(self.mismatch(at, &v, ty)),
             },
+            // The plan makes an `@io` value a promise of a parameter only (`stored_expectation`),
+            // so no field, element or module value is asked for one.
+            Expect::Io => Err(self.mismatch(at, &v, ty)),
             Expect::Ring { count, codes } => match &v {
                 Value::Sync(h) if h.kind() == colibri_core::sync::KIND_RING => {
                     match ring_shape_problem(h, *count, *codes) {
@@ -2275,6 +2298,9 @@ pub fn check_handle_param(
                 })),
             };
         }
+        // An `@io` parameter has no value: the call's `IoBlock` is the argument, so there is
+        // nothing to check.
+        Ok(Expect::Io) => return Ok(()),
         Ok(_) => return Err(fail(Reason::UnsupportedHandle(param.ty.clone()))),
         Err(reason) => return Err(fail(reason.clone())),
     };

@@ -837,6 +837,7 @@ fn describe(args: &[Arg]) -> String {
             Arg::Ref(_) => write!(s, " <ref>"),
             Arg::Buf(_) => write!(s, " <buf>"),
             Arg::View(..) => write!(s, " <view>"),
+            Arg::Io(_) => write!(s, " <io>"),
         }
         .expect("a string");
     }

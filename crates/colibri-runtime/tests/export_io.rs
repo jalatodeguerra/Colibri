@@ -104,7 +104,10 @@ fn the_interface_carries_io_on_the_class_and_its_accessors() {
     let mut vm = Vm::new();
     vm.register_type::<Io>().unwrap();
     let text = vm.interface_text();
-    assert!(text.contains("@io @host class Io {}\nimpl Io {\n"), "{text}");
+    assert!(
+        text.contains("@io @host class Io {}\nimpl Io {\n"),
+        "{text}"
+    );
     for line in [
         "    @io(frames) fn frames(self) -> int\n",
         "    @io(event_id) fn key(self, e: int) -> int\n",
@@ -119,7 +122,10 @@ fn the_interface_carries_io_on_the_class_and_its_accessors() {
         assert!(text.contains(line), "{line} in {text}");
     }
     // An accessor is realtime by its attribute: the text does not say both.
-    assert!(!text.contains("@realtime @io") && !text.contains("@io(frames) @realtime"), "{text}");
+    assert!(
+        !text.contains("@realtime @io") && !text.contains("@io(frames) @realtime"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -185,7 +191,10 @@ fn an_io_class_runs_in_the_interpreter_like_any_host_class() {
     .unwrap();
     let io = vm.insert(Io::new(64));
     let f = vm.get_fn::<(Handle<Io>,), f64>("f").unwrap();
-    assert_eq!(f.call(&mut vm, (io,)).unwrap(), 64.0 + 61.0 + 60.0 + 120.0 + 2.0);
+    assert_eq!(
+        f.call(&mut vm, (io,)).unwrap(),
+        64.0 + 61.0 + 60.0 + 120.0 + 2.0
+    );
 }
 
 #[test]
@@ -235,5 +244,8 @@ fn registration_refuses_an_unknown_accessor_and_an_accessor_on_a_plain_class() {
     }
     let mut vm = Vm::new();
     let err = vm.register_type::<NotIo>().unwrap_err().to_string();
-    assert!(err.contains("`NotIo.frames` is `io`, but `NotIo` is not an io class"), "{err}");
+    assert!(
+        err.contains("`NotIo.frames` is `io`, but `NotIo` is not an io class"),
+        "{err}"
+    );
 }

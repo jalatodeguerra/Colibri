@@ -71,6 +71,12 @@ pub(super) enum Kind {
     /// A reference to a `BufferSlot[T]` handle (a `Value::Sync` of kind `KIND_BUFFER_SLOT`): the
     /// address of the `SyncHandle`, like [`Kind::Sync`]. The element type is the buffers' (8.4).
     Slot(ElemKind),
+    /// An object of an `@io` class (core row 21): the hidden `io` pointer every compiled function
+    /// already takes first. It takes no slot of its own in any signature or register: a function
+    /// `process(self, io: AudioIO)` is `(io, self)`, and a method call on it is a load from the
+    /// block or a shim that is given the block. It is never stored (a field, a list, a module
+    /// value, a result): [`Kind::Io`] is refused there with [`IO_NOT_STORED`].
+    Io(TypeId),
     /// A string literal, by its index in the constants of the function: no machine value. It is
     /// the message of a `panic` or an `assert` (the only place a string has a compiled form,
     /// design 6.2), which the compiler turns into the index of the object's table of literals.
@@ -157,6 +163,7 @@ impl fmt::Display for Kind {
             Kind::List(e) => write!(f, "a list of {e}"),
             Kind::Dyn(t) => write!(f, "an interface value (type {})", t.0),
             Kind::Lit(_) => f.write_str("a string literal"),
+            Kind::Io(t) => write!(f, "an `@io` value (type {})", t.0),
             Kind::Sync(Handle::Bool) => f.write_str("an `Atomic[bool]`"),
             Kind::Sync(Handle::Int) => f.write_str("an `Atomic[int]`"),
             Kind::Sync(Handle::Float) => f.write_str("an `Atomic[float]`"),
@@ -176,6 +183,7 @@ impl fmt::Display for Kind {
 /// through a struct return).
 pub(super) fn ret_kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
     match kind_of(p, ty)? {
+        Kind::Io(_) => Err(format!("`{ty}` as a result: {IO_NOT_STORED}")),
         Kind::Buf(_) => Err(format!(
             "`{ty}` as a result is not compiled yet (a buffer or a view is three machine values; \
              a result of three needs a struct return)"
@@ -183,6 +191,10 @@ pub(super) fn ret_kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
         k => Ok(k),
     }
 }
+
+/// Why an `@io` value cannot be a field, a list element, a module value or a result: it is the
+/// call's `IoBlock`, which exists for the call that was handed it.
+pub(super) const IO_NOT_STORED: &str = "an `@io` value is the call's `IoBlock` and exists for that call only: it is passed down as an argument, never stored in a field, a list or a module value, captured or returned";
 
 /// The kinds of the fields of class `id`, in order, for a `Ring` of it: each a `bool`, an `int` or
 /// a `float`, and at least one.
@@ -286,23 +298,17 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
         },
         Ty::Adt(id, args) if args.is_empty() => match &p.types[id.0 as usize].kind {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
+            // An io class: the value is the `io` pointer itself (an `@io @host class` of a host
+            // interface, row 21), so it has no machine value of its own.
+            TypeDefKind::HostClass if p.types[id.0 as usize].io_class => Kind::Io(*id),
             TypeDefKind::HostClass => {
                 let name = &p.types[id.0 as usize].name;
-                return Err(
-                    if matches!(name.as_str(), "AudioIO" | "Events" | "Transport") {
-                        format!(
-                            "`{name}` has no compiled form yet: its accessors lower to loads from \
-                         the `IoBlock` (design 3.6), which come with the host package that \
-                         declares the class; not yet built"
-                        )
-                    } else {
-                        format!(
-                            "`{name}` is a host class: a `Value::Host` is never an argument, a \
-                         receiver or a node of the graph of compiled code (design 8.3); take the \
-                         numbers it needs"
-                        )
-                    },
-                );
+                return Err(format!(
+                    "`{name}` is a host class: a `Value::Host` is never an argument, a \
+                     receiver or a node of the graph of compiled code (design 8.3); take the \
+                     numbers it needs (a host class declared `@io` in its interface is the one \
+                     exception: it is the call's `IoBlock`)"
+                ));
             }
             _ => {
                 return Err(format!(
@@ -311,7 +317,10 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
                 ));
             }
         },
-        Ty::List(inner) => Kind::List(Box::new(kind_of(p, inner)?)),
+        Ty::List(inner) => match kind_of(p, inner)? {
+            Kind::Io(_) => return Err(format!("a list of `@io` values: {IO_NOT_STORED}")),
+            e => Kind::List(Box::new(e)),
+        },
         Ty::Dyn(id, args)
             if args.is_empty()
                 && id.0 >= colibri_check::types::FIRST_USER_TYPE
@@ -428,7 +437,10 @@ pub(super) fn field_kind(p: &Program, t: TypeId, idx: usize) -> Result<Kind, Str
     if f.weak {
         return Err("a weak field".into());
     }
-    kind_of(p, &f.ty)
+    match kind_of(p, &f.ty)? {
+        Kind::Io(_) => Err(format!("the field `{}`: {IO_NOT_STORED}", f.name)),
+        k => Ok(k),
+    }
 }
 
 /// The kind of an element of a buffer of `e` when it is in a register: `f32` and `float` as
@@ -726,6 +738,9 @@ impl<'a> FnInfo<'a> {
         }
         let k = kind_of(self.prog, &def.ty)
             .map_err(|e| format!("the module value `{}`: {e}", def.name))?;
+        if matches!(k, Kind::Io(_)) {
+            return Err(format!("the module value `{}`: {IO_NOT_STORED}", def.name));
+        }
         let scalar = matches!(k, Kind::Int | Kind::Float | Kind::F32 | Kind::Bool);
         let ok = match &k {
             _ if scalar => true,
@@ -1706,7 +1721,7 @@ impl<'a> FnInfo<'a> {
                         super::host::Lowering::Shim => {
                             self.shims.insert(call.id);
                         }
-                        super::host::Lowering::Math(_) => {}
+                        super::host::Lowering::Math(_) | super::host::Lowering::Io(_) => {}
                     }
                 }
                 Op::CallDyn { site, .. } | Op::CallBound { site, .. } => {

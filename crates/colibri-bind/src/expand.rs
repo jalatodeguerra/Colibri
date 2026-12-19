@@ -277,7 +277,10 @@ fn take_method_attrs(attrs: &mut Vec<syn::Attribute>) -> Result<MethodMarks> {
             })
             .parse2(rest)
             .map_err(|_| {
-                Error::new_spanned(&attr, "expected `#[colibri(io = \"accessor\")]`, the accessor a string")
+                Error::new_spanned(
+                    &attr,
+                    "expected `#[colibri(io = \"accessor\")]`, the accessor a string",
+                )
             })?;
             if marks.io.is_some() {
                 return Err(Error::new_spanned(
@@ -2614,7 +2617,10 @@ mod tests {
         assert!(out.contains("d . io () ;"), "{out}");
         assert!(out.contains("describe_methods"), "{out}");
         let bare = run("io, no_methods", "pub struct Io;");
-        assert!(bare.contains("d . io () ;") && !bare.contains("describe_methods"), "{bare}");
+        assert!(
+            bare.contains("d . io () ;") && !bare.contains("describe_methods"),
+            "{bare}"
+        );
         // A class without the option is not marked.
         assert!(!run("", "pub struct Io;").contains("d . io ()"));
         let out = run(
@@ -2638,7 +2644,11 @@ mod tests {
     #[test]
     fn io_is_refused_where_it_has_no_meaning() {
         for (args, item, what) in [
-            ("io, value", "pub struct P { pub x: f32 }", "a `value` struct"),
+            (
+                "io, value",
+                "pub struct P { pub x: f32 }",
+                "a `value` struct",
+            ),
             ("io, value", "pub enum E { A }", "an enum"),
             ("io", "pub fn f() {}", "a function"),
             ("io", "impl Io { pub fn f(&self) {} }", "an `impl` block"),
@@ -2658,7 +2668,10 @@ mod tests {
     #[test]
     fn a_method_io_attribute_is_checked() {
         for (attr, msg) in [
-            ("#[colibri(io)]", "expected `#[colibri(io = \\\"accessor\\\")]`"),
+            (
+                "#[colibri(io)]",
+                "expected `#[colibri(io = \\\"accessor\\\")]`",
+            ),
             ("#[colibri(io = 3)]", "the accessor a string"),
             ("#[colibri(io = \"a\", realtime)]", "the accessor a string"),
             (
@@ -2670,11 +2683,17 @@ mod tests {
                 "`io` already implies `realtime`",
             ),
         ] {
-            let out = error_of("", &format!("impl Io {{ {attr} pub fn f(&self) -> i64 {{ 0 }} }}"));
+            let out = error_of(
+                "",
+                &format!("impl Io {{ {attr} pub fn f(&self) -> i64 {{ 0 }} }}"),
+            );
             assert!(out.contains(msg), "{attr}: {out}");
         }
         // A method that is not exported cannot be marked.
-        let out = error_of("", "impl Io { #[colibri(io = \"frames\")] fn f(&self) -> i64 { 0 } }");
+        let out = error_of(
+            "",
+            "impl Io { #[colibri(io = \"frames\")] fn f(&self) -> i64 { 0 } }",
+        );
         assert!(out.contains("is not `pub`"), "{out}");
         // A `Ctx` is as refused for an accessor as for a realtime method.
         let out = error_of(
@@ -2686,7 +2705,13 @@ mod tests {
 
     #[test]
     fn module_refuses_the_io_option() {
-        let out = module("io".parse().unwrap(), "fn m(m: &mut Module<'_>) -> Result<(), Error> { Ok(()) }".parse().unwrap()).to_string();
+        let out = module(
+            "io".parse().unwrap(),
+            "fn m(m: &mut Module<'_>) -> Result<(), Error> { Ok(()) }"
+                .parse()
+                .unwrap(),
+        )
+        .to_string();
         assert!(out.contains("`io` is for `#[colibri::export]`"), "{out}");
     }
 

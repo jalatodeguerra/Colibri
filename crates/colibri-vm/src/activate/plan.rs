@@ -50,10 +50,10 @@ use colibri_check::types::{FIRST_USER_TYPE, Ty, TypeId};
 use colibri_core::buf::ElemKind;
 use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_PARAMS};
 
-use super::{Expect, Reason, expectation, field_expectation};
+use super::{Expect, Reason, expectation, field_expectation, stored_expectation};
 
 const MAGIC: [u8; 4] = *b"CPLN";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// How deep a `List[List[..]]` may nest in a record.
 const MAX_DEPTH: usize = 32;
 
@@ -184,7 +184,7 @@ impl Plan {
                     global: g.0,
                     name: def.name.clone(),
                     ty: def.ty.render(&program.types),
-                    expect: expectation(program, &def.ty),
+                    expect: stored_expectation(program, &def.ty),
                 }
             })
             .collect();
@@ -463,6 +463,7 @@ fn put_expect(o: &mut Vec<u8>, e: &Expect) {
             o.push(17);
             o.push(*elem as u8);
         }
+        Expect::Io => o.push(18),
         Expect::Ring { count, codes } => {
             o.push(16);
             put_u32(o, *count);
@@ -534,6 +535,8 @@ impl<'a> Cursor<'a> {
             8 => Ok(Expect::Str),
             9 => Ok(Expect::Bytes),
             10 => match self.promise(in_range, depth + 1)? {
+                // The encoder never writes one: an `@io` value is not a list element.
+                Ok(Expect::Io) => return Err(PlanError("a list of io values")),
                 Ok(inner) => Ok(Expect::List(Box::new(inner))),
                 // A list of a refused type is refused by its element: the encoder never writes
                 // one (the expectation of a list is an `Err` as a whole).
@@ -575,6 +578,7 @@ impl<'a> Cursor<'a> {
                 let elem = ElemKind::from_u8(n).ok_or(PlanError("a damaged slot element"))?;
                 Ok(Expect::Slot(elem))
             }
+            18 => Ok(Expect::Io),
             TAG_REFUSED => Err(Reason::Refused(self.str()?)),
             TAG_OPTION_PAYLOAD => Err(Reason::OptionPayload),
             TAG_GENERIC_CLASS => Err(Reason::GenericClass(self.str()?)),

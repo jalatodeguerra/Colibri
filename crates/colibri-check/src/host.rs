@@ -1252,7 +1252,9 @@ fn validate_io_method(
     if !class_is_io {
         return Err((
             at,
-            format!("`@io(accessor)` is for a method of an `@io @host class`; `{class}` is not one"),
+            format!(
+                "`@io(accessor)` is for a method of an `@io @host class`; `{class}` is not one"
+            ),
         ));
     }
     let name = match attr.args.as_slice() {
@@ -1303,10 +1305,9 @@ fn validate_io_method(
     let ok = decl.receiver.is_some()
         && decl.generics.is_empty()
         && decl.params.len() == want_params
-        && decl
-            .params
-            .first()
-            .is_none_or(|p| p.ty.as_ref().is_some_and(|t| named(t, IoTy::Int)) && p.default.is_none())
+        && decl.params.first().is_none_or(|p| {
+            p.ty.as_ref().is_some_and(|t| named(t, IoTy::Int)) && p.default.is_none()
+        })
         && decl.ret.as_ref().is_some_and(|r| named(r, acc.result()));
     if !ok {
         return Err((

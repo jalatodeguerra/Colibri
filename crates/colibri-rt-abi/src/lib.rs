@@ -596,11 +596,14 @@ pub struct RtShim {
     pub ret: ShimTy,
 }
 
+/// How many entries of [`layout_numbers`] name the fields that the io accessors load.
+const IO_NUMBERS: usize = 20;
+
 /// The offsets and size that the compiler records in the layout contract (`io.*`) and that
 /// compiled code uses, then the slot numbers: `(name, value)` in a fixed order. The names are the
 /// part after `io.`.
 pub fn layout_numbers() -> impl Iterator<Item = (&'static str, u64)> {
-    let base: [(&'static str, u64); 15] = [
+    let base: [(&'static str, u64); 15 + IO_NUMBERS] = [
         ("abi", IOBLOCK_ABI as u64),
         ("size", size_of::<IoBlock>() as u64),
         ("budget", offset_of!(IoBlock, budget) as u64),
@@ -616,6 +619,64 @@ pub fn layout_numbers() -> impl Iterator<Item = (&'static str, u64)> {
         ("const.size", size_of::<ConstEntry>() as u64),
         ("const.kind", offset_of!(ConstEntry, kind) as u64),
         ("const.payload", offset_of!(ConstEntry, payload) as u64),
+        // What the io accessors of a host interface load (`@io(accessor)`, core row 21): offsets
+        // from the start of the block, in the order of `IO_ACCESSOR_NUMBERS`.
+        ("frames", offset_of!(IoBlock, frames) as u64),
+        ("in_channels", offset_of!(IoBlock, in_channels) as u64),
+        ("out_channels", offset_of!(IoBlock, out_channels) as u64),
+        ("side_channels", offset_of!(IoBlock, side_channels) as u64),
+        ("constant_in", offset_of!(IoBlock, constant_in) as u64),
+        ("inputs", offset_of!(IoBlock, inputs) as u64),
+        ("outputs", offset_of!(IoBlock, outputs) as u64),
+        ("sidechain", offset_of!(IoBlock, sidechain) as u64),
+        (
+            "events.count",
+            (offset_of!(IoBlock, events) + offset_of!(EventBlock, count)) as u64,
+        ),
+        (
+            "events.kind",
+            (offset_of!(IoBlock, events) + offset_of!(EventBlock, kind)) as u64,
+        ),
+        (
+            "events.time",
+            (offset_of!(IoBlock, events) + offset_of!(EventBlock, time)) as u64,
+        ),
+        (
+            "events.id",
+            (offset_of!(IoBlock, events) + offset_of!(EventBlock, id)) as u64,
+        ),
+        (
+            "events.chan",
+            (offset_of!(IoBlock, events) + offset_of!(EventBlock, chan)) as u64,
+        ),
+        (
+            "events.value",
+            (offset_of!(IoBlock, events) + offset_of!(EventBlock, value)) as u64,
+        ),
+        (
+            "transport.valid",
+            (offset_of!(IoBlock, transport) + offset_of!(TransportBlock, valid)) as u64,
+        ),
+        (
+            "transport.tempo",
+            (offset_of!(IoBlock, transport) + offset_of!(TransportBlock, tempo)) as u64,
+        ),
+        (
+            "transport.beat_position",
+            (offset_of!(IoBlock, transport) + offset_of!(TransportBlock, beat_position)) as u64,
+        ),
+        (
+            "transport.bar_start",
+            (offset_of!(IoBlock, transport) + offset_of!(TransportBlock, bar_start)) as u64,
+        ),
+        (
+            "transport.sig_num",
+            (offset_of!(IoBlock, transport) + offset_of!(TransportBlock, sig_num)) as u64,
+        ),
+        (
+            "transport.sig_den",
+            (offset_of!(IoBlock, transport) + offset_of!(TransportBlock, sig_den)) as u64,
+        ),
     ];
     base.into_iter()
         .chain(slot::NAMED.iter().map(|(n, v)| (*n, u64::from(*v))))
@@ -735,7 +796,7 @@ mod tests {
     #[test]
     fn the_layout_numbers_name_the_block_and_every_slot() {
         let all: std::vec::Vec<_> = layout_numbers().collect();
-        assert_eq!(all.len(), 15 + slot::NAMED.len());
+        assert_eq!(all.len(), 15 + IO_NUMBERS + slot::NAMED.len());
         let get = |n: &str| all.iter().find(|(m, _)| *m == n).map(|(_, v)| *v);
         assert_eq!(get("rt"), Some(offset_of!(IoBlock, rt) as u64));
         assert_eq!(get("rt.fns"), Some(offset_of!(RtTable, fns) as u64));

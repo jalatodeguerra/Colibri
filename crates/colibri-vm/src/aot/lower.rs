@@ -52,12 +52,13 @@ use super::kinds::{
     Eff, FnInfo, Handle, Kind, RangeTest, Refusal, Reg, RingElem, Slot, ring_fields,
 };
 use crate::bytecode::{BufKind, Op, SyncKind};
+use colibri_check::hir::IoAccessor;
 
 /// The Cranelift types of the machine values of a value of `k`: none for `()`, three for a
 /// buffer (address, length, frozen byte), one for every other kind.
 pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
     match k {
-        Kind::Unit | Kind::Lit(_) => vec![],
+        Kind::Unit | Kind::Lit(_) | Kind::Io(_) => vec![],
         Kind::Int
         | Kind::Obj(_)
         | Kind::Dyn(_)
@@ -779,6 +780,112 @@ impl<'a, 'b> Em<'a, 'b> {
         Ok(())
     }
 
+    // ---- the io accessors ----
+
+    /// A load of a `u32` field of the block (or of an array element) as an `int`: zero-extended.
+    fn io_u32(&mut self, off: i32) -> Value {
+        let v = self
+            .b
+            .ins()
+            .load(I32, flags().with_readonly(true), self.io, off);
+        self.b.ins().uextend(I64, v)
+    }
+
+    /// The array that the pointer at `off` of the block points at, at element `ix` of `size`
+    /// bytes, as the address of the element. The pointer is the host's, valid for the call.
+    fn io_elem_addr(&mut self, off: i32, ix: Value, size: i64) -> Value {
+        let base = self
+            .b
+            .ins()
+            .load(I64, flags().with_readonly(true), self.io, off);
+        let scaled = self.b.ins().imul_imm_s(ix, size);
+        self.b.ins().iadd(base, scaled)
+    }
+
+    /// The accessor of an io class's method, inline (design 3.6, core row 21): a load from the
+    /// block, after the compare of the index with the count it is bounded by where there is one.
+    /// `args` are the machine values of the arguments after the receiver (the index). An index
+    /// at or past the count (unsigned: a negative index too) is the `BOUNDS` fault of this
+    /// function and line, with the count as the length.
+    fn io_accessor(&mut self, acc: IoAccessor, args: &[Value], d: Reg, ret: &Kind, pc: usize) {
+        let f = self.ct.io_in;
+        let ro = flags().with_readonly(true);
+        let v = match acc {
+            IoAccessor::Frames => self.io_u32(f.frames),
+            IoAccessor::InChannels => self.io_u32(f.in_channels),
+            IoAccessor::OutChannels => self.io_u32(f.out_channels),
+            IoAccessor::SideChannels => self.io_u32(f.side_channels),
+            IoAccessor::EventCount => self.io_u32(f.event_count),
+            IoAccessor::TransportValid => self.io_u32(f.transport_valid),
+            IoAccessor::SigNum => self.io_u32(f.sig_num),
+            IoAccessor::SigDen => self.io_u32(f.sig_den),
+            IoAccessor::Tempo => self.b.ins().load(F64, ro, self.io, f.tempo),
+            IoAccessor::BeatPosition => self.b.ins().load(F64, ro, self.io, f.beat_position),
+            IoAccessor::BarStart => self.b.ins().load(F64, ro, self.io, f.bar_start),
+            IoAccessor::Input | IoAccessor::Sidechain | IoAccessor::Output => {
+                let (count, array) = match acc {
+                    IoAccessor::Input => (f.in_channels, f.inputs),
+                    IoAccessor::Sidechain => (f.side_channels, f.sidechain),
+                    _ => (f.out_channels, f.outputs),
+                };
+                let c = args[0];
+                let len = self.io_u32(count);
+                self.check_bounds(c, len, pc);
+                let at = self.io_elem_addr(array, c, 8);
+                let ptr = self.b.ins().load(I64, flags(), at, 0);
+                let frames = self.io_u32(f.frames);
+                let frozen = self.b.ins().iconst(I8, 0);
+                self.set_parts(d, ret, &[ptr, frames, frozen]);
+                return;
+            }
+            IoAccessor::IsConstant => {
+                let c = args[0];
+                let len = self.io_u32(f.in_channels);
+                self.check_bounds(c, len, pc);
+                let mask = self.b.ins().load(I64, ro, self.io, f.constant_in);
+                let bit = self.b.ins().ushr(mask, c);
+                let bit = self.b.ins().band_imm_u(bit, 1);
+                self.b.ins().ireduce(I8, bit)
+            }
+            IoAccessor::EventKind
+            | IoAccessor::EventTime
+            | IoAccessor::EventId
+            | IoAccessor::EventChan
+            | IoAccessor::EventValue => {
+                let i = args[0];
+                let len = self.io_u32(f.event_count);
+                self.check_bounds(i, len, pc);
+                match acc {
+                    IoAccessor::EventKind => {
+                        let at = self.io_elem_addr(f.event_kind, i, 1);
+                        let x = self.b.ins().load(I8, flags(), at, 0);
+                        self.b.ins().uextend(I64, x)
+                    }
+                    IoAccessor::EventTime => {
+                        let at = self.io_elem_addr(f.event_time, i, 4);
+                        let x = self.b.ins().load(I32, flags(), at, 0);
+                        self.b.ins().uextend(I64, x)
+                    }
+                    IoAccessor::EventId | IoAccessor::EventChan => {
+                        let off = if acc == IoAccessor::EventId {
+                            f.event_id
+                        } else {
+                            f.event_chan
+                        };
+                        let at = self.io_elem_addr(off, i, 4);
+                        let x = self.b.ins().load(I32, flags(), at, 0);
+                        self.b.ins().sextend(I64, x)
+                    }
+                    _ => {
+                        let at = self.io_elem_addr(f.event_value, i, 8);
+                        self.b.ins().load(F64, flags(), at, 0)
+                    }
+                }
+            }
+        };
+        self.set(d, ret, v);
+    }
+
     // ---- the run-time table ----
 
     /// Calls the function in slot `slot` of the `RtTable` of the block (`io.rt`, 7.4.5): the
@@ -1253,7 +1360,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.set_parts(d, k, &[ptr, len, frozen]);
                 return;
             }
-            Kind::Unit | Kind::Lit(_) => return,
+            Kind::Unit | Kind::Lit(_) | Kind::Io(_) => return,
         };
         self.set(d, k, v);
     }
@@ -2661,15 +2768,17 @@ impl<'a, 'b> Em<'a, 'b> {
             }
             Op::CallHost { d, base, site } => {
                 let call = host::host_call(self.an.prog, &self.an.chunk, site)?;
+                // The machine values of the arguments: an io receiver has none (it is `io`).
                 let mut args = Vec::new();
                 for k in 0..call.params.len() {
-                    args.push(self.get(st, base + k as u16));
+                    args.extend(self.get_parts(st, base + k as u16));
                 }
                 match call.lowering {
                     Lowering::Math(m) => {
                         let v = self.math_host(m, &args, pc);
                         self.set(d, &call.ret, v);
                     }
+                    Lowering::Io(acc) => self.io_accessor(acc, &args, d, &call.ret, pc),
                     Lowering::Shim => {
                         let slot = self.ct.slots.host + self.shims[&call.id];
                         let mut params = vec![I64];

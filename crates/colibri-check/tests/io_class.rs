@@ -94,9 +94,17 @@ fn an_io_class_with_every_accessor_is_accepted() {
         }
     }
     assert_eq!(seen.len(), IoAccessor::ALL.len());
-    let poke = p.host_fns.iter().find(|h| h.name.ends_with("poke")).unwrap();
+    let poke = p
+        .host_fns
+        .iter()
+        .find(|h| h.name.ends_with("poke"))
+        .unwrap();
     assert!(poke.realtime && poke.io.is_none());
-    let slow = p.host_fns.iter().find(|h| h.name.ends_with("slow")).unwrap();
+    let slow = p
+        .host_fns
+        .iter()
+        .find(|h| h.name.ends_with("slow"))
+        .unwrap();
     assert!(!slow.realtime && slow.io.is_none());
 }
 
@@ -126,8 +134,14 @@ fn a_wrong_signature_is_refused_for_every_accessor() {
         match a.index() {
             Some(_) => {
                 wrong.push(format!("fn {name}(self) -> {}", a.result().text()));
-                wrong.push(format!("fn {name}(self, c: float) -> {}", a.result().text()));
-                wrong.push(format!("fn {name}(self, c: int = 0) -> {}", a.result().text()));
+                wrong.push(format!(
+                    "fn {name}(self, c: float) -> {}",
+                    a.result().text()
+                ));
+                wrong.push(format!(
+                    "fn {name}(self, c: int = 0) -> {}",
+                    a.result().text()
+                ));
             }
             None => wrong.push(format!("fn {name}(self, c: int) -> {}", a.result().text())),
         }
@@ -162,26 +176,45 @@ fn a_wrong_signature_is_refused_for_every_accessor() {
 
 #[test]
 fn an_unknown_accessor_or_a_malformed_attribute_is_refused() {
-    for attr in ["@io(volume)", "@io", "@io(frames, input)", "@io(\"frames\")", "@io(3)"] {
-        let body = format!("@io @host class Io {{}}\nimpl Io {{\n    {attr} fn frames(self) -> int\n}}\n");
+    for attr in [
+        "@io(volume)",
+        "@io",
+        "@io(frames, input)",
+        "@io(\"frames\")",
+        "@io(3)",
+    ] {
+        let body =
+            format!("@io @host class Io {{}}\nimpl Io {{\n    {attr} fn frames(self) -> int\n}}\n");
         let err = interface(&body).expect_err(&body);
         assert!(err.contains("@io"), "{attr}: {err}");
     }
     let err = interface("@io @host class Io {}\nimpl Io {\n    @io(volume) fn v(self) -> int\n}\n")
         .unwrap_err();
-    assert!(err.contains("no such accessor") && err.contains("event_value"), "{err}");
+    assert!(
+        err.contains("no such accessor") && err.contains("event_value"),
+        "{err}"
+    );
 }
 
 #[test]
 fn io_goes_on_host_classes_and_their_methods_only() {
     // A method of a class that is not an io class.
-    let err = interface("@host class Plain {}\nimpl Plain {\n    @io(frames) fn frames(self) -> int\n}\n")
-        .unwrap_err();
-    assert!(err.contains("is for a method of an `@io @host class`"), "{err}");
+    let err = interface(
+        "@host class Plain {}\nimpl Plain {\n    @io(frames) fn frames(self) -> int\n}\n",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("is for a method of an `@io @host class`"),
+        "{err}"
+    );
     // A value type's method.
-    let err = interface("struct S { x: int }\nimpl S {\n    @io(frames) fn frames(self) -> int\n}\n")
-        .unwrap_err();
-    assert!(err.contains("is for a method of an `@io @host class`"), "{err}");
+    let err =
+        interface("struct S { x: int }\nimpl S {\n    @io(frames) fn frames(self) -> int\n}\n")
+            .unwrap_err();
+    assert!(
+        err.contains("is for a method of an `@io @host class`"),
+        "{err}"
+    );
     // On a struct, an enum, a function, a constant.
     for body in [
         "@io struct S { x: int }\n",

@@ -115,7 +115,7 @@ fn the_contract_adds_the_io_entries_after_the_core_ones() {
             .collect::<Vec<_>>(),
         want
     );
-    assert_eq!(io.len(), 15 + colibri_rt_abi::slot::NAMED.len());
+    assert_eq!(io.len(), 35 + colibri_rt_abi::slot::NAMED.len());
     assert_eq!(l.get("io.rt.slot.sin"), Some(0));
     assert_eq!(l.get("io.rt.slot.host"), Some(256));
     assert_eq!(
@@ -1747,11 +1747,16 @@ fn a_host_function_the_compiler_cannot_call_is_refused_with_its_name_and_the_rea
         m.contains("`host.open`") && m.contains("a `Value::Host` is never"),
         "{m}"
     );
+    // A host class that is not declared `@io` has no compiled form, whatever it is called; the
+    // message says what would give it one.
     let m = refuse(
-        "@host class AudioIO {}\nimpl AudioIO {\n    @realtime fn frames(self) -> int\n}\n@realtime fn get() -> AudioIO\n",
+        "@host class Audio {}\nimpl Audio {\n    @realtime fn frames(self) -> int\n}\n@realtime fn get() -> Audio\n",
         "@realtime\nfn f() -> int {\n    let io = get()\n    return io.frames()\n}\n",
     );
-    assert!(m.contains("not yet") && m.contains("host package"), "{m}");
+    assert!(
+        m.contains("a `Value::Host` is never") && m.contains("`@io`"),
+        "{m}"
+    );
     let m = refuse(
         "@realtime fn view(a: int) -> Slice[float]\n",
         "@realtime\nfn f(a: int) -> int {\n    let v = view(a)\n    return v.len()\n}\n",

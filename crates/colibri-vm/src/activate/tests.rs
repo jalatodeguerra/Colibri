@@ -671,10 +671,17 @@ fn a_plan_damaged_into_another_valid_plan_never_makes_the_walk_panic() {
 fn counts_that_the_bytes_cannot_hold_are_refused_before_anything_is_allocated() {
     let head = |n_types: u32| {
         let mut b = b"CPLN".to_vec();
-        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
         b.extend_from_slice(&n_types.to_le_bytes());
         b
     };
+    // The plan of version 2 had no `Io` expectation; a runner that reads version 3 refuses it.
+    let mut old = head(0);
+    old[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        Plan::decode(&old).unwrap_err().0,
+        "another version of the plan"
+    );
     // A table of four billion types in a few bytes.
     assert_eq!(
         Plan::decode(&head(u32::MAX)).unwrap_err().0,
