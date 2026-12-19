@@ -631,7 +631,8 @@ pub(super) fn refusal(src: &str, root: &str) -> super::Refusal {
 
 #[test]
 fn what_cannot_be_typed_is_refused_with_function_and_line() {
-    // A string value: no compiled kind.
+    // A `str` parameter of a root: the host of an entry hands over no string (inside the graph a
+    // string is a value, see `tests_str`).
     let r = refusal("fn f(s: str) -> int { return 1 }\n", "f");
     assert_eq!((r.function.as_str(), r.line), ("f", 1), "{r}");
     assert!(r.reason.contains("parameter 0"), "{r}");

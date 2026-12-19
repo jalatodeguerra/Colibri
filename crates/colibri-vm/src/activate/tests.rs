@@ -45,6 +45,7 @@ class Box[T] { v: T }
 class Bad { m: Map[int, int] }
 const TABLE = [0.5, 0.25, 0.125]
 const RATE = 48000.0
+const LABEL = "colibri"
 fn voice(g: float) -> Voice {
     return Voice { gain: g, buf: [g, g], inner: Inner { a: g, b: 1 }, next: none }
 }
@@ -339,11 +340,11 @@ fn a_runner_activates_from_the_record_alone_and_the_program_path_agrees() {
 #[test]
 fn the_const_table_holds_scalars_by_value_and_aggregates_as_frozen_copies() {
     let mut r = rig(SRC);
-    let object = record(&r.plan(&["TABLE", "RATE"]));
+    let object = record(&r.plan(&["TABLE", "RATE", "LABEL"]));
     let root = r.call("make");
     let act = act_record(&mut r, root, &object).expect("activates");
     let entries = act.const_entries();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 3);
     assert_eq!(
         entries[0].kind,
         colibri_rt_abi::CONST_OBJ,
@@ -364,6 +365,17 @@ fn the_const_table_holds_scalars_by_value_and_aggregates_as_frozen_copies() {
         (colibri_rt_abi::CONST_FLOAT, 48000.0f64.to_bits())
     );
     drop(own);
+    // A string is a shared payload, not a copy: its entry is `CONST_STR` and carries the address
+    // of the `Value` in the table (the table's buffer does not move while the activation lives).
+    let Value::Str(text) = &act.const_table()[2] else {
+        panic!("a string")
+    };
+    assert_eq!(&**text, "colibri");
+    assert_eq!(entries[2].kind, colibri_rt_abi::CONST_STR);
+    assert_eq!(
+        entries[2].payload,
+        std::ptr::from_ref(&act.const_table()[2]) as usize as u64
+    );
     act.deactivate(&mut r.machine);
 }
 

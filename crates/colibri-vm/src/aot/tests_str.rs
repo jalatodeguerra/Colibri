@@ -30,7 +30,25 @@ fn make_name() -> str { return "ab" + "c" }
 // Built when the module starts, so its bytes are a fresh allocation, not the program text.
 const BUILT = make_name()
 
-class Tag { name: str, other: str, n: int, words: List[str] }
+// An interface whose method takes a string, two classes that implement it, and a method of a class
+// that takes two: the strings cross a `Dyn` call and a method call as two machine values each.
+interface Namer { fn is_name(self, s: str) -> bool }
+class Plain { name: str }
+class Quoted { name: str }
+impl Namer for Plain { fn is_name(self, s: str) -> bool => self.name == s }
+impl Namer for Quoted { fn is_name(self, s: str) -> bool => s == "abc" || self.name != s }
+class Tag { name: str, other: str, n: int, words: List[str], who: Namer }
+impl Tag {
+    fn both(self, a: str, b: str) -> bool { return self.name == a && self.other == b }
+    fn count_of(self, w: str, v: str) -> int {
+        let mut c = 0
+        for x in self.words {
+            if x == w { c += 1 }
+            if x == v { c += 10 }
+        }
+        return c
+    }
+}
 class Hold { tags: List[Tag] }
 
 // What the constructors pick from: equal strings, a prefix and its extension, the empty string,
@@ -46,7 +64,11 @@ fn mk_tag(k: int) -> Tag {
     for i in 0..10 { ws.push(pool(i)) }
     ws.push("abc")
     ws.push("")
-    return Tag { name: pool(k), other: pool(k * 3 + 1), n: k, words: ws }
+    return Tag { name: pool(k), other: pool(k * 3 + 1), n: k, words: ws, who: mk_namer(k) }
+}
+fn mk_namer(k: int) -> Namer {
+    if k % 2 == 0 { return Plain { name: pool(k + 1) } }
+    return Quoted { name: pool(k) }
 }
 fn mk_hold() -> Hold {
     let mut ts: List[Tag] = []
@@ -215,9 +237,37 @@ fn w_message_and_value(h: Hold, k: int) -> int { return message_and_value(h.tags
 fn w_big(h: Hold, k: int) -> int { return big(h.tags[k]) }
 fn w_pair(h: Hold, k: int, i: int, j: int) -> bool { return pair(h.tags[k], i, j) }
 fn w_pair_ne(h: Hold, k: int, i: int, j: int) -> bool { return pair_ne(h.tags[k], i, j) }
+// A call through the interface with a list element, a field, a literal and a `const`.
+fn w_dyn(h: Hold, k: int, i: int) -> bool {
+    let t = h.tags[k]
+    return t.who.is_name(t.words[i])
+}
+fn w_dyn_fields(h: Hold, k: int) -> int {
+    let t = h.tags[k]
+    let mut a = 0
+    if t.who.is_name(t.name) { a += 1 }
+    if t.who.is_name(t.other) { a += 2 }
+    if t.who.is_name("abc") { a += 4 }
+    if t.who.is_name(NAME) { a += 8 }
+    if t.who.is_name(t.words[k]) { a += 16 }
+    return a
+}
+// A method that takes two strings, and one that loops over a list with two.
+fn w_both(h: Hold, k: int, i: int, j: int) -> bool {
+    let t = h.tags[k]
+    return t.both(t.words[i], t.words[j])
+}
+fn w_both_fields(h: Hold, k: int) -> bool {
+    let t = h.tags[k]
+    return t.both(t.name, t.other) || t.both("abc", NAME)
+}
+fn w_count_of(h: Hold, k: int, i: int) -> int {
+    let t = h.tags[k]
+    return t.count_of(t.words[i], "")
+}
 "#;
 
-pub(super) const ROOTS: [&str; 25] = [
+pub(super) const ROOTS: [&str; 30] = [
     "row",
     "const_word_is_abcd",
     "const_len",
@@ -243,6 +293,11 @@ pub(super) const ROOTS: [&str; 25] = [
     "w_big",
     "w_pair",
     "w_pair_ne",
+    "w_dyn",
+    "w_dyn_fields",
+    "w_both",
+    "w_both_fields",
+    "w_count_of",
 ];
 
 pub(super) const MAKERS: [&str; 1] = ["mk_hold"];
@@ -287,6 +342,15 @@ fn strings_run_as_the_interpreter_does() {
     );
     assert!(faults("row") > 0, "a + i overflows");
     assert!(faults("w_big") > 0, "n * 2^62 overflows");
+    // The roots that pass strings through a `Dyn` call and a method were called (they compile:
+    // a refusal would be a disagreement above) and some of their calls faulted on an index.
+    for root in DYN_AND_METHOD_ROOTS {
+        assert!(
+            r.per_fn.iter().any(|f| f.0 == root),
+            "{root} was not called"
+        );
+    }
+    assert!(faults("w_dyn") > 0 && faults("w_both") > 0 && faults("w_count_of") > 0);
     assert!(r.fault_codes[FAULT_BOUNDS as usize] > 0);
     assert!(r.fault_codes[FAULT_ASSERT as usize] > 0);
     assert!(r.fault_codes[FAULT_PANIC as usize] > 0);
@@ -498,6 +562,41 @@ fn control_a_comparison_that_ignores_the_second_length_is_seen() {
     let r = miss_of(Mutation::StrIgnoresLength);
     eprintln!("{} disagreements", r.mismatch_count);
     assert!(r.count(Miss::Result) > 0, "{:?}", r.mismatches);
+}
+
+/// The roots of strings that cross a `Dyn` call or are the arguments of a method.
+const DYN_AND_METHOD_ROOTS: [&str; 5] = [
+    "w_dyn",
+    "w_dyn_fields",
+    "w_both",
+    "w_both_fields",
+    "w_count_of",
+];
+
+/// The comparisons inside a `Dyn` call and a method with string arguments are the lowering's own
+/// too: a defect there is seen through these roots alone.
+#[test]
+fn control_a_defect_is_seen_through_a_dyn_call_and_a_method_of_strings() {
+    for m in [Mutation::StrEqInverted, Mutation::StrIgnoresLength] {
+        let r = run_program(
+            &src(),
+            &spec(
+                &DYN_AND_METHOD_ROOTS,
+                Options {
+                    mutation: m,
+                    ..Options::default()
+                },
+            ),
+            Setup::default(),
+        );
+        assert!(r.count(Miss::Result) > 0, "{m:?}: {:?}", r.mismatches);
+    }
+    let clean = run_program(
+        &src(),
+        &spec(&DYN_AND_METHOD_ROOTS, Options::default()),
+        Setup::default(),
+    );
+    clean.assert_clean("dyn and method");
 }
 
 #[test]
