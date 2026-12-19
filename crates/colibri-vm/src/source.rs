@@ -167,7 +167,7 @@ fn check_source_against(
 }
 
 /// Checks a program of several files held in memory; the first is the entry file.
-#[cfg(test)]
+#[cfg(all(test, feature = "aot"))]
 pub(crate) fn check_files(files: &[(&str, &str)]) -> Result<(Program, SourceMap), String> {
     check_files_against(files, DEFAULT_STACK_BUDGET, &HostEnv::new())
 }
