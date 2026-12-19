@@ -2230,7 +2230,9 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
         else {
             return CALL_RERUN;
         };
-        let Some(code) = callee.native.code.borrow().clone() else {
+        let code = callee.native.code.borrow().clone();
+        let Some(code) = code else {
+            super::want_for_native_caller(&callee);
             return CALL_RERUN;
         };
         let (mut steps, mut start) = (1i64, 0u32);

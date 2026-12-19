@@ -200,7 +200,7 @@ pub(crate) fn compile(
 ) -> Result<NativeCode, Declined> {
     // The context's scratch area has a slot for each register of a chunk that is compiled: an
     // exit, a flush or a preload puts the i-th register of its list (each register at most once)
-    // in slot i (`scratch_off`), so a larger chunk could write past the context. The machine asks before it compiles (`native_may_compile`);
+    // in slot i (`scratch_off`), so a larger chunk could write past the context. The machine asks before it compiles (`native_can_compile`);
     // this is the check by the code that depends on it.
     if usize::from(chunk.nregs) > MAX_REGS {
         return Err(Declined::Other(format!(
