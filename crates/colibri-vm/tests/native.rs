@@ -1731,7 +1731,24 @@ fn main() {
 ";
     let (o, auto_stats) = compare_auto(src_auto, None, 10_000);
     assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "for_list Auto");
+    // `main`'s loop compiles first and calls `sum_all`, which has no code yet: the call makes it
+    // worth compiling, so the loop stays in native code (before, it left at each of the 200
+    // calls that remained). The one deopt is not the callee's: it is `main`'s code leaving, now
+    // that its loop runs to the end, at the `print` after the loop (the tier does not compile it,
+    // and an exit at an op it leaves to the interpreter counts as a deopt). Before, the loop never
+    // got there in native code, so `ran_natively`'s count of none held.
+    assert!(
+        auto_stats.compiled > 0 && auto_stats.entries > 0,
+        "{auto_stats:?}"
+    );
+    // Under the exit stress `main`'s loop leaves before it reaches the call, so the callee is
+    // never wanted: the counts are pinned only without it, as everywhere in this file.
+    if !stressed() {
+        assert!(
+            auto_stats.compiled >= 2 && auto_stats.entries < 50 && auto_stats.deopts <= 1,
+            "{auto_stats:?}"
+        );
+    }
 }
 
 #[test]
@@ -3271,4 +3288,126 @@ fn main() {
     assert_eq!(o.panic, None);
     assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
     compare_auto(src, None, 10_000);
+}
+
+/// A loop that compiled code runs, calling a small function with no loop of its own, must not
+/// leave native code at every call (the callee used to stay interpreted, and each call exited the
+/// loop's code and came back by a new entry: several times slower than the interpreter). Counts
+/// the entries and the direct calls, not time.
+#[test]
+fn a_compiled_loop_calls_a_small_function_without_leaving_native_code() {
+    if stressed() {
+        return; // an exit stress leaves native code every few instructions by design
+    }
+    let src = "fn add1(x: int) -> int => x + 1
+fn loop_call() -> int {
+    let mut s = 0
+    for i in 0..100000 { s = add1(s) }
+    return s
+}
+fn main() { print(loop_call()) }
+";
+    let off = run_source_native(src, &Options::default(), Some(NativeMode::Off));
+    let auto = run_source_native(src, &Options::default(), Some(NativeMode::Auto));
+    same(&off, &auto, "add1 loop");
+    assert_eq!(auto.stdout, "100000\n");
+    let s = auto.native;
+    assert_eq!(s.panicked, 0);
+    // The loop's code and the callee's are compiled, and the calls go from one to the other.
+    assert!(s.compiled >= 2, "{s:?}");
+    // The inline-record calls are counted by `native-test-env` code only.
+    assert!(!fast_calls_counted() || s.fast_calls >= 90_000, "{s:?}");
+    assert!(s.entries < 50 && s.exits < 50, "{s:?}");
+}
+
+/// A function with a loop that calls an uncompilable one only on a cold branch keeps its native
+/// code for the native code that calls it: the calls of `peek` the warm-up makes (it is wanted by
+/// compiled code and compiled or not) change nothing for `f`'s own code. `f` has a loop and calls
+/// `peek` only when `x` is negative; the warm-up calls it with a negative one, the hot loop with a
+/// positive one. The hot loop and `f` both run to the end in native code (6+ instructions an
+/// iteration; a loop that left native code at every call of `f` would stop at a few percent of
+/// them).
+#[test]
+fn a_function_with_a_cold_uncompilable_call_keeps_native_code_for_native_callers() {
+    if stressed() {
+        return;
+    }
+    let src = "class P { pos: int, src: Bytes }
+fn peek(p: P) -> int => if p.pos < p.src.len() { int(p.src[p.pos]) } else { 0 }
+fn f(p: P, x: int) -> int {
+    let mut s = 0
+    for j in 0..3 { s += j }
+    if x < 0 { s += peek(p) }
+    return s
+}
+fn warm(p: P) -> int {
+    let mut t = 0
+    for i in 0..2000 { t += f(p, -1) }
+    return t
+}
+fn hot(p: P) -> int {
+    let mut t = 0
+    for i in 0..200000 { t += f(p, i) }
+    return t
+}
+fn main() {
+    let p = P { pos: 1, src: \"abcdef\".to_bytes() }
+    print(warm(p))
+    print(hot(p))
+}
+";
+    let off = run_source_native(src, &Options::default(), Some(NativeMode::Off));
+    let auto = run_source_native(src, &Options::default(), Some(NativeMode::Auto));
+    same(&off, &auto, "cold f");
+    let s = auto.native;
+    assert_eq!(s.panicked, 0);
+    assert!(s.compiled >= 2, "{s:?}");
+    // 200000 iterations of the hot loop and of `f`'s own loop (3 trips): well over 3 million
+    // instructions when both stay native; the warm-up is a few ten thousand.
+    assert!(!fast_calls_counted() || s.insns >= 3_000_000, "{s:?}");
+}
+
+/// What a call from native code reopens is a callee the tier declined only for having no loop and
+/// no recursion. One it declined for another reason (here a chunk with more instructions than
+/// `MAX_CODE`) stays declined: the decline is not reopened, which `declined` would count again.
+#[test]
+fn a_chunk_declined_for_another_reason_is_not_reopened_by_a_native_caller() {
+    if stressed() {
+        return;
+    }
+    let mut body = String::new();
+    for i in 0..1500 {
+        body.push_str(&format!("    s = s + x * {} + {}\n", i % 7 + 1, i));
+    }
+    let src = format!(
+        "fn big(x: int) -> int {{
+    let mut s = 0
+{body}    return s
+}}
+fn warm() -> int {{
+    let mut t = 0
+    for i in 0..600 {{ t = t + big(i) % 1000 + big(i + 1) % 1000 }}
+    return t
+}}
+fn loop_call() -> int {{
+    let mut t = 0
+    for i in 0..5000 {{ t = t + big(i) % 1000 }}
+    return t
+}}
+fn main() {{
+    print(warm())
+    print(loop_call())
+}}
+"
+    );
+    let off = run_source_native(&src, &Options::default(), Some(NativeMode::Off));
+    let auto = run_source_native(&src, &Options::default(), Some(NativeMode::Auto));
+    same(&off, &auto, "big callee");
+    let s = auto.native;
+    assert_eq!(s.panicked, 0);
+    // `warm` runs `big` past the threshold in the interpreter, so it is declined (by size) before
+    // `loop_call`'s loop is compiled. Only that loop is compiled; the calls it makes from native
+    // code do not reopen `big`, which would be declined a second time.
+    assert_eq!(s.compiled, 1, "{s:?}");
+    assert_eq!(s.declined, 1, "{s:?}");
 }

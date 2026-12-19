@@ -556,6 +556,15 @@ pub(crate) struct ChunkNative {
     pub phase: Cell<Phase>,
     pub compiles: Cell<u8>,
     pub has_code: Cell<bool>,
+    /// Set once, by the call helper, when compiled code called this chunk and found no code for it
+    /// (the call left native code, ran in the interpreter and came back by a new entry: far more
+    /// than the call costs). `auto` then compiles the chunk even without a loop, so that the
+    /// call stays in native code (`want_for_native_caller`).
+    pub wanted: Cell<bool>,
+    /// The tier declined the chunk in `auto` only because it has no loop, no recursion and no
+    /// native caller yet (`native_may_compile`), so a native caller may reopen it
+    /// (`want_for_native_caller`); not set for any other reason to decline.
+    pub unprofitable: Cell<bool>,
     /// Loop/entry PCs that will never run natively again (refused, hit `DEOPT_LIMIT`, or
     /// declined after `MAX_COMPILES`), checked in O(1) without borrowing `code`.
     pub dead_pcs: Cell<[u32; 8]>,
@@ -572,6 +581,22 @@ pub(crate) struct ChunkNative {
     pub hooks: Box<[u64]>,
 }
 
+/// Compiled code called `chunk` and it has no code: marks it as worth compiling in `auto` (once),
+/// and, when the tier declined it only for being a function with no loop and no recursion (what
+/// nothing but a call from native code makes worth compiling: `ChunkNative::unprofitable`), gives
+/// it another chance. A chunk declined for any other reason (too big, a debug chunk, the compiler
+/// refused it) stays declined.
+pub(crate) fn want_for_native_caller(chunk: &Chunk) {
+    let n = &chunk.native;
+    if n.wanted.replace(true) {
+        return;
+    }
+    if n.phase.get() == Phase::Failed && n.unprofitable.replace(false) && !n.has_code.get() {
+        n.phase.set(Phase::Cold);
+        n.hot.set(THRESHOLD - 1);
+    }
+}
+
 impl Default for ChunkNative {
     fn default() -> Self {
         ChunkNative {
@@ -579,6 +604,8 @@ impl Default for ChunkNative {
             phase: Cell::new(Phase::Cold),
             compiles: Cell::new(0),
             has_code: Cell::new(false),
+            wanted: Cell::new(false),
+            unprofitable: Cell::new(false),
             dead_pcs: Cell::new([0; 8]),
             dead_len: Cell::new(0),
             dead_extra: RefCell::new(Vec::new()),
@@ -1043,6 +1070,8 @@ impl Machine {
             }
             if !self.native_may_compile(&chunk) {
                 n.phase.set(Phase::Failed);
+                // Declined only for what a native caller can change?
+                n.unprofitable.set(self.native_can_compile(&chunk));
                 self.native.stats.declined += 1;
                 return None;
             }
@@ -1128,6 +1157,21 @@ impl Machine {
 
     /// Whether `chunk` may be compiled at all.
     fn native_may_compile(&self, chunk: &Chunk) -> bool {
+        self.native_can_compile(chunk)
+            // A call from native code goes through a helper that costs more than the
+            // interpreter's own call, and so does every entry from the interpreter: only a loop,
+            // a recursive self-call or a callee that compiled code has called earns its compile
+            // when the tier decides by itself (`always` is for tests). The last one is what keeps
+            // a compiled loop that calls a small function from leaving native code at every call.
+            && (self.native.mode != NativeMode::Auto
+                || has_loop(chunk)
+                || has_self_call(chunk)
+                || chunk.native.wanted.get())
+    }
+
+    /// What `native_may_compile` asks apart from the profit: whether the chunk could be compiled
+    /// in any mode.
+    fn native_can_compile(&self, chunk: &Chunk) -> bool {
         chunk.verified_len != 0
             && chunk.debug.is_none()
             && !chunk.hidden
@@ -1135,11 +1179,6 @@ impl Machine {
             && self.rc.is_none()
             && chunk.code.len() <= MAX_CODE
             && usize::from(chunk.nregs) <= MAX_REGS
-            // A call from native code goes through a helper that costs more than the
-            // interpreter's own call, and so does every entry from the interpreter: only a loop
-            // or a recursive self-call earns its compile when the tier decides by itself (`always`
-            // is for tests).
-            && (self.native.mode != NativeMode::Auto || has_loop(chunk) || has_self_call(chunk))
     }
 
     /// Compiles `chunk` with an entry at `pc` (and at its function start), plus the entries of
