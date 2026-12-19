@@ -124,6 +124,19 @@ fn flags() -> MemFlagsData {
     MemFlagsData::trusted()
 }
 
+/// The flags of a `readonly` load (a field block, a list header, a const table entry). It is
+/// never `can_move`: the promotion pass rebuilds a `readonly` load before a loop without asking
+/// where it was (module documentation of `promote`, "Speculation"), which is sound only because
+/// a load that the optimiser could hoist past the test guarding it is never `readonly` here.
+fn ro_flags() -> MemFlagsData {
+    let f = flags().with_readonly(true);
+    debug_assert!(
+        !f.can_move(),
+        "a readonly load of the lowering is never `can_move`"
+    );
+    f
+}
+
 /// The bytes of an element of `el`.
 fn el_size(el: ElemKind) -> i64 {
     match el {
@@ -778,7 +791,7 @@ impl<'a, 'b> Em<'a, 'b> {
             ConstSite::Fold(Folded::Bool(x)) => self.b.ins().iconst(I8, i64::from(x)),
             ConstSite::Table(i) => {
                 let ct = self.ct;
-                let ro = flags().with_readonly(true);
+                let ro = ro_flags();
                 let table = self.b.ins().load(I64, ro, self.io, ct.io_consts);
                 let off = i64::from(i) * i64::from(ct.const_size) + i64::from(ct.const_payload);
                 let off =
@@ -795,20 +808,14 @@ impl<'a, 'b> Em<'a, 'b> {
 
     /// A load of a `u32` field of the block (or of an array element) as an `int`: zero-extended.
     fn io_u32(&mut self, off: i32) -> Value {
-        let v = self
-            .b
-            .ins()
-            .load(I32, flags().with_readonly(true), self.io, off);
+        let v = self.b.ins().load(I32, ro_flags(), self.io, off);
         self.b.ins().uextend(I64, v)
     }
 
     /// The array that the pointer at `off` of the block points at, at element `ix` of `size`
     /// bytes, as the address of the element. The pointer is the host's, valid for the call.
     fn io_elem_addr(&mut self, off: i32, ix: Value, size: i64) -> Value {
-        let base = self
-            .b
-            .ins()
-            .load(I64, flags().with_readonly(true), self.io, off);
+        let base = self.b.ins().load(I64, ro_flags(), self.io, off);
         let scaled = self.b.ins().imul_imm_s(ix, size);
         self.b.ins().iadd(base, scaled)
     }
@@ -820,7 +827,7 @@ impl<'a, 'b> Em<'a, 'b> {
     /// function and line, with the count as the length.
     fn io_accessor(&mut self, acc: IoAccessor, args: &[Value], d: Reg, ret: &Kind, pc: usize) {
         let f = self.ct.io_in;
-        let ro = flags().with_readonly(true);
+        let ro = ro_flags();
         let v = match acc {
             IoAccessor::Frames => self.io_u32(f.frames),
             IoAccessor::InChannels => self.io_u32(f.in_channels),
@@ -935,7 +942,7 @@ impl<'a, 'b> Em<'a, 'b> {
         #[cfg(test)]
         let pure = pure && self.mutation != Mutation::MathNotPure;
         self.table_used = true;
-        let ro = flags().with_readonly(true);
+        let ro = ro_flags();
         let ct = self.ct;
         let rt = self.b.ins().load(I64, ro, self.io, ct.io_rt);
         let fns = self.b.ins().load(I64, ro, rt, ct.rt_fns);
@@ -1336,7 +1343,7 @@ impl<'a, 'b> Em<'a, 'b> {
         if ct.fields_inline(fields.len()) {
             (o, ct.class_fields + idx as i32 * ct.value_size)
         } else {
-            let block = self.ld(I64, flags().with_readonly(true), o, ct.class_fields);
+            let block = self.ld(I64, ro_flags(), o, ct.class_fields);
             (block, idx as i32 * ct.value_size)
         }
     }
@@ -1463,12 +1470,7 @@ impl<'a, 'b> Em<'a, 'b> {
     /// `payload` word. The word is fixed for the life of the handle (the layout contract), which
     /// is longer than any borrow of it, so the load is `readonly`.
     fn sync_payload(&mut self, handle: Value) -> Value {
-        self.ld(
-            I64,
-            flags().with_readonly(true),
-            handle,
-            self.ct.sync_payload,
-        )
+        self.ld(I64, ro_flags(), handle, self.ct.sync_payload)
     }
 
     /// The address of cell `ix` of the array at `payload`, after the bounds compare: `ix >= len`
@@ -1477,7 +1479,7 @@ impl<'a, 'b> Em<'a, 'b> {
     /// never change once the array is made, hence `readonly`.
     fn param_cell(&mut self, payload: Value, ix: Value, pc: usize) -> Value {
         let ct = self.ct;
-        let ro = flags().with_readonly(true);
+        let ro = ro_flags();
         let len = self.ld(I64, ro, payload, ct.sync_array_len);
         self.check_bounds(ix, len, pc);
         let cells = self.ld(I64, ro, payload, ct.sync_array_cells);
@@ -1644,12 +1646,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 unreachable!("a buffer slot operation is lowered by `slot_op`")
             }
             SyncKind::ParamLen => {
-                let len = self.ld(
-                    I64,
-                    flags().with_readonly(true),
-                    payload,
-                    self.ct.sync_array_len,
-                );
+                let len = self.ld(I64, ro_flags(), payload, self.ct.sync_array_len);
                 self.set(x, &Kind::Int, len);
             }
         }
@@ -1681,7 +1678,7 @@ impl<'a, 'b> Em<'a, 'b> {
 
     /// The address of the slot for index `i` (the first word of it).
     fn ring_slot(&mut self, payload: Value, i: Value, nfields: usize) -> Value {
-        let ro = flags().with_readonly(true);
+        let ro = ro_flags();
         let mask = self.ld(I64, ro, payload, self.ct.ring_mask);
         let slots = self.ld(I64, ro, payload, self.ct.ring_slots);
         let at = self.b.ins().band(i, mask);
@@ -1749,7 +1746,7 @@ impl<'a, 'b> Em<'a, 'b> {
         self.tsan_edge(true, other_at);
         let blocked = if push {
             let used = self.b.ins().isub(mine, other);
-            let cap = self.ld(I64, flags().with_readonly(true), payload, ct.ring_cap);
+            let cap = self.ld(I64, ro_flags(), payload, ct.ring_cap);
             let full = self
                 .b
                 .ins()

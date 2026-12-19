@@ -200,7 +200,7 @@ pub struct Generated {
     pub loose: bool,
 }
 
-const PRELUDE: &str = r#"
+pub(super) const PRELUDE: &str = r#"
 class Cell { v: float, n: int, on: bool }
 class Rack {
     xs: List[float], ns: List[int], c: Cell, k: float,
@@ -226,7 +226,7 @@ class Dot { }
 impl Shape for Dot { fn area(self, x: float) -> float => x * 0.5 }
 fn mk_shape(seed: int) -> Shape {
     if seed % 3 == 0 { return mk_cell() }
-    if seed % 3 == 1 { return mk_rack() }
+    if seed % 3 == 1 { return mk_rack(seed) }
     return Dot { }
 }
 const GAIN = 0.5
@@ -236,11 +236,13 @@ const TABLE = [0.5, -0.25, 1.5, 0.0]
 const IDS = [1, -2, 3]
 let SCALE = 0.75
 let COUNT = seven() * 2
-fn mk_rack() -> Rack {
+fn mk_rack(seed: int) -> Rack {
+    let link: Option[Cell] = if seed % 3 != 1 { some(Cell { v: 0.75, n: 5, on: true }) } else { none }
+    let alt: Option[Cell] = if seed % 2 == 0 { some(Cell { v: -1.25, n: 9, on: false }) } else { none }
     return Rack {
         xs: [1.0, 2.0, 3.0], ns: [4, 5, 6], c: Cell { v: 0.5, n: 2, on: false }, k: 0.25,
         level: Atomic[float](0.5), hits: Atomic[int](1), pv: ParamValues(4),
-        link: some(Cell { v: 0.75, n: 5, on: true }), alt: none,
+        link: link, alt: alt,
     }
 }
 "#;
@@ -1082,13 +1084,6 @@ impl Gen {
         self.line("}");
     }
 
-    /// A loop that reads and writes the fields of one or two cells: the shape the promotion of
-    /// loop-carried fields (row 17) turns into register arithmetic. The two cells may be the
-    /// same object (the aliasing variant of the harness), and the body may leave the loop early.
-    /// It may call the math functions of the run-time table (pure, no barrier of the pass) on the
-    /// fields. It may also call the method of a `Shape` (a dispatch whose arms are inlined: the fields of
-    /// `Cell` and `Rack` reached through a receiver that may be of any of the three classes, one
-    /// of them with no field at all) and write the fields of a `Rack` and of its `Cell`.
     /// An `Option[Cell]` expression: a field of a rack (`some` or `none` as its constructor made
     /// it), `none`, a `some` of a cell chosen at run time, or the call that takes two.
     fn option_expr(&mut self, cell: &str, rack: Option<&str>, d: u32) -> String {
@@ -1277,6 +1272,13 @@ impl Gen {
         }
     }
 
+    /// A loop that reads and writes the fields of one or two cells: the shape the promotion of
+    /// loop-carried fields (row 17) turns into register arithmetic. The two cells may be the
+    /// same object (the aliasing variant of the harness), and the body may leave the loop early.
+    /// It may call the math functions of the run-time table (pure, no barrier of the pass) on the
+    /// fields. It may also call the method of a `Shape` (a dispatch whose arms are inlined: the fields of
+    /// `Cell` and `Rack` reached through a receiver that may be of any of the three classes, one
+    /// of them with no field at all) and write the fields of a `Rack` and of its `Cell`.
     fn field_loop(&mut self, d: u32) {
         let cells = self.refs_of(|r| r == R::Cell);
         let shape = self.refs_of(|r| r == R::Shape).first().cloned();

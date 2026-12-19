@@ -1357,7 +1357,7 @@ fn the_generated_programs_cover_the_allow_list() {
         ": Option[Cell] = ",
         "if let some(",
         "none => {",
-        "some(c",
+        "} else { none })",
         "first_of(",
         ".link",
         ".alt",
@@ -1368,6 +1368,39 @@ fn the_generated_programs_cover_the_allow_list() {
         missing.retain(|w| !g.src.contains(w));
     }
     assert!(missing.is_empty(), "no program of 300 has {missing:?}");
+}
+
+/// The `Rack` that `mk_shape` and `mk_rack` make has `some` and `none` in each of `link` and
+/// `alt`, by seed, so that a generated read of either field reaches both arms.
+#[test]
+fn the_generated_rack_has_both_arms_in_each_option_field() {
+    use super::tests::{Arg, Harness, Outcome};
+    let src = format!(
+        "{}\nfn link_some(r: Rack) -> int {{ if let some(c) = r.link {{ return 1 }} return 0 }}\n\
+         fn alt_some(r: Rack) -> int {{ if let some(c) = r.alt {{ return 1 }} return 0 }}\nfn main() {{}}\n",
+        super::diff_gen::PRELUDE
+    );
+    let mut h = Harness::new(&src, &["link_some", "alt_some"]);
+    let mut seen = [[false; 2]; 2];
+    for seed in 0..6 {
+        let id = h.fn_id("mk_rack");
+        let r = h
+            .machine
+            .call(
+                &mut h.fiber,
+                id,
+                vec![colibri_core::value::Value::Int(seed)],
+            )
+            .unwrap();
+        h.keep(&r);
+        for (i, name) in ["link_some", "alt_some"].into_iter().enumerate() {
+            let Outcome::Int(v) = h.interpret(name, &[Arg::Ref(r.clone())]) else {
+                panic!("{name}")
+            };
+            seen[i][v as usize] = true;
+        }
+    }
+    assert_eq!(seen, [[true; 2]; 2], "[link, alt] x [none, some] by seed");
 }
 
 /// The generated field loops call the pure math functions of the run-time table (row 19), and

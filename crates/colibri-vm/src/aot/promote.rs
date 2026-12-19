@@ -194,7 +194,11 @@
 //! additions of a constant and the loads below), and which is defined in the arm the test
 //! guards: a base made in the loop is no base, and one made before the loop, outside the arm's
 //! test, is one the loop is reached through (`if let some(x) = o { for ... { x.g } }` promotes as
-//! any object does). The marker is folded away by the optimiser after the pass. (The reasoning
+//! any object does). The guard rests on a second fact: the pass rebuilds a `readonly` load (the field
+//! block, a list header) wherever it finds it, so it relies on no `readonly` load ever being
+//! marked `can_move` (which would let the optimiser hoist it past the test that guards it);
+//! `lower::ro_flags` builds every one of them and asserts it in debug builds. The marker is
+//! folded away by the optimiser after the pass. (The reasoning
 //! lives in `Unpack` of `lower.rs`; `Mutation::OptionNoMarker` and `tests_option` show that
 //! without it the field of the first shape is promoted.) The second is **the receiver of an
 //! interface call**. Its arms, once inlined, access the

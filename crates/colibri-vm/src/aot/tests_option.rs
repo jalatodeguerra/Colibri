@@ -291,8 +291,10 @@ fn the_same_program_without_inlining_or_promotion_and_in_hook_mode() {
     }
 }
 
-/// The compiled side's graph is an activated one: the walk checks the tag of every `Option`
-/// field and element, and the compiled code reads what it leaves.
+/// The compiled side's graph is an activated one: the walk visits every `Option` field and
+/// element, and the compiled code reads what it leaves. This is the end-to-end run over the
+/// generated shapes; that the walk really rewrites a boxed `some` is
+/// `a_boxed_some_is_read_as_some_after_the_walk`, since every `some` here is already a `SomeObj`.
 #[test]
 fn an_activated_graph_is_read_through_the_normalised_tag() {
     let makers = MAKERS;
@@ -323,7 +325,7 @@ fn an_activated_graph_is_read_through_the_normalised_tag() {
 #[test]
 fn a_boxed_some_is_read_as_some_after_the_walk() {
     use crate::activate::{ActivateOptions, activate};
-    let mut h = Harness::new(&src(), &["first_g", "second_n"]);
+    let mut h = Harness::new(&src(), &["first_g", "second_n", "slot_at"]);
     let root = h.make("mk_holder_both");
     let CoValue::Obj(o) = &root else { panic!() };
     // Field 0 holds `SomeObj`; replace it with the boxed spelling of the same object, and field 1
@@ -331,16 +333,28 @@ fn a_boxed_some_is_read_as_some_after_the_walk() {
     let CoValue::SomeObj(g) = o.field(0).unwrap() else {
         panic!()
     };
+    if let Ok(old) = o.set_field(1, h.machine.core.none()) {
+        h.machine.release_in_entry(old);
+    }
+    let unboxed = contents(&root);
     let boxed = CoValue::option(Some(CoValue::Obj(Rc::clone(&g))));
     drop(g);
     if let Ok(old) = o.set_field(0, boxed) {
         h.machine.release_in_entry(old);
     }
-    if let Ok(old) = o.set_field(1, h.machine.core.none()) {
-        h.machine.release_in_entry(old);
-    }
+    assert!(
+        matches!(o.field(0).unwrap(), CoValue::Enum(_)),
+        "a boxed some"
+    );
+    assert_eq!(
+        contents(&root),
+        unboxed,
+        "a boxed some holds what its object does"
+    );
     let want = h.interpret("first_g", &[Arg::Ref(root.clone())]);
     assert_eq!(want, Outcome::Float(2.5f64.to_bits()));
+    let want_slot = h.interpret("slot_at", &[Arg::Ref(root.clone()), Arg::Int(0)]);
+    assert_eq!(want_slot, Outcome::Float(2.5f64.to_bits()));
     // The activated graph owns the object; hand the root over without keeping the harness's
     // own reference (the count check would see it).
     let root2 = {
@@ -359,6 +373,21 @@ fn a_boxed_some_is_read_as_some_after_the_walk() {
     if let Ok(old) = o2.set_field(1, h.machine.core.none()) {
         h.machine.release_in_entry(old);
     }
+    // The list element `slots[0]` is the same object: box it too, so that the walk's rewriting
+    // of list elements is what compiled code reads through `slot_at`.
+    let CoValue::List(slots) = o2.field(2).unwrap() else {
+        panic!()
+    };
+    let mut items = slots.snapshot();
+    let CoValue::SomeObj(e0) = items[0].clone() else {
+        panic!()
+    };
+    items[0] = CoValue::option(Some(CoValue::Obj(Rc::clone(&e0))));
+    drop(e0);
+    for old in slots.replace_all(items) {
+        h.machine.release_in_entry(old);
+    }
+    drop(slots);
     let act = activate(
         &mut h.machine,
         &mut h.fiber,
@@ -377,6 +406,21 @@ fn a_boxed_some_is_read_as_some_after_the_walk() {
     let (got, io) = h.run_compiled("first_g", &[Arg::Ref(live.clone())]);
     assert_eq!(io.fault.code, FAULT_NONE);
     assert_eq!(got, want, "the field read through the rewritten tag");
+    let CoValue::List(ls) = lo.field(2).unwrap() else {
+        panic!()
+    };
+    assert!(
+        matches!(ls.at(0), Some(CoValue::SomeObj(_))),
+        "{:?}",
+        ls.at(0)
+    );
+    drop(ls);
+    let (got, io) = h.run_compiled("slot_at", &[Arg::Ref(live.clone()), Arg::Int(0)]);
+    assert_eq!(io.fault.code, FAULT_NONE);
+    assert_eq!(
+        got, want_slot,
+        "the list element read through the rewritten tag"
+    );
     let (got, _) = h.run_compiled("second_n", &[Arg::Ref(live.clone())]);
     assert_eq!(got, Outcome::Int(-1), "a none field takes the none arm");
     drop(live);
