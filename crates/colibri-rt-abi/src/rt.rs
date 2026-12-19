@@ -144,6 +144,33 @@ pub unsafe extern "C" fn rt_gcd(io: *mut IoBlock, a: i64, b: i64) -> i64 {
     }
 }
 
+/// `a == b` of two `str`s of compiled code, as byte strings: 1 when equal, else 0 (the `str_eq`
+/// slot, design 7.4.6). It reads the two byte ranges and nothing else: no allocation, no fault, and
+/// nothing that can panic (a length mismatch answers before a byte is read, and an empty string reads
+/// none).
+///
+/// # Safety
+/// `a` must be valid for reads of `a_len` bytes and `b` for `b_len` bytes (a `str`'s data and
+/// length: both are, for a `str` of the graph or a literal of the object).
+pub unsafe extern "C" fn rt_str_eq(a: *const u8, a_len: u64, b: *const u8, b_len: u64) -> u64 {
+    if a_len != b_len {
+        return 0;
+    }
+    if a_len == 0 || core::ptr::eq(a, b) {
+        return 1;
+    }
+    // SAFETY: the caller guarantees both ranges are readable for their length, and they are the
+    // same length here. A length that does not fit `usize` is not a length of a real `str`.
+    let (x, y) = unsafe {
+        let n = a_len as usize;
+        (
+            core::slice::from_raw_parts(a, n),
+            core::slice::from_raw_parts(b, n),
+        )
+    };
+    u64::from(x == y)
+}
+
 // ---- the buffer kernels ----
 //
 // Raw pointers throughout: the host may hand the same memory as input and output (a plug-in
@@ -732,6 +759,13 @@ impl RtTableBuilder {
         self
     }
 
+    /// Sets every slot of the string range (`str_eq`, [`rt_str_eq`]).
+    pub fn with_strings(&mut self) -> &mut Self {
+        type StrEq = unsafe extern "C" fn(*const u8, u64, *const u8, u64) -> u64;
+        self.fns[slot::STR_EQ as usize] = rt_str_eq as StrEq as *const ();
+        self
+    }
+
     /// Sets every slot of the buffer range (the kernels of this module).
     pub fn with_buffers(&mut self) -> &mut Self {
         type Fill = unsafe extern "C" fn(*mut IoBlock, *mut u8, u64, u32, u64);
@@ -1011,6 +1045,54 @@ mod tests {
         assert_eq!(io.fault.code, FAULT_SHIM_PANIC);
     }
 
+    /// The `str_eq` slot: equal bytes, a different byte at each position, a different length (a
+    /// prefix in both directions), the empty string, one string read twice, multi-byte text, and
+    /// the table builder's `with_strings` fills the string range and nothing else.
+    #[test]
+    fn str_eq_compares_bytes_and_nothing_else() {
+        let eq = |a: &[u8], b: &[u8]| {
+            // SAFETY: both slices are live for the call.
+            unsafe { rt_str_eq(a.as_ptr(), a.len() as u64, b.as_ptr(), b.len() as u64) }
+        };
+        assert_eq!(eq(b"abc", b"abc"), 1);
+        assert_eq!(
+            eq(b"abc", b"abc".to_vec().as_slice()),
+            1,
+            "another address, the same bytes"
+        );
+        for at in 0..3 {
+            let mut other = *b"abc";
+            other[at] ^= 1;
+            assert_eq!(eq(b"abc", &other), 0, "byte {at}");
+        }
+        assert_eq!(eq(b"abc", b"ab"), 0);
+        assert_eq!(eq(b"ab", b"abc"), 0);
+        assert_eq!(eq(b"", b""), 1);
+        assert_eq!(eq(b"", b"a"), 0);
+        assert_eq!(eq(b"a", b""), 0);
+        let long = [b'x'; 1000];
+        let mut longer = long;
+        assert_eq!(eq(&long, &longer), 1);
+        longer[999] = b'y';
+        assert_eq!(eq(&long, &longer), 0, "the last byte of a long string");
+        assert_eq!(eq("héllo".as_bytes(), "héllo".as_bytes()), 1);
+        assert_eq!(eq("héllo".as_bytes(), "héllp".as_bytes()), 0);
+        // An empty string reads no byte: a dangling pointer is fine for it.
+        // SAFETY: a length of 0 is never dereferenced.
+        let empty = unsafe { rt_str_eq(core::ptr::dangling(), 0, core::ptr::null(), 0) };
+        assert_eq!(empty, 1);
+        // Different lengths answer before a byte is read: pointers that are not readable are fine.
+        // SAFETY: nothing is read when the lengths differ.
+        let apart = unsafe { rt_str_eq(core::ptr::dangling(), 1, core::ptr::dangling(), 2) };
+        assert_eq!(apart, 0);
+        let mut b = RtTableBuilder::new();
+        b.with_strings();
+        let t = b.finish();
+        for n in 0..slot::HOST {
+            assert_eq!(!t.get(n).is_null(), n == slot::STR_EQ, "slot {n}");
+        }
+    }
+
     #[test]
     fn the_builder_fills_the_math_range_and_numbers_the_shims_from_host() {
         extern "C" fn shim(_io: *mut IoBlock, x: f64) -> f64 {
@@ -1031,7 +1113,7 @@ mod tests {
         }
         // The ranges of later rows are empty (the buffer kernels are `with_buffers`), and so is
         // the shim that was not set.
-        for n in [slot::BUFFER, slot::SYNC, slot::TSAN, slot::HOST] {
+        for n in [slot::BUFFER, slot::SYNC, slot::TSAN, slot::STR, slot::HOST] {
             assert!(t.get(n).is_null(), "{n}");
         }
         assert_eq!(t.get(slot::HOST + 1), s.ptr);

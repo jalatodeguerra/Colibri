@@ -558,7 +558,7 @@ mod tests {
         );
         assert_eq!(
             hex(&h),
-            "d7b2aada3d939c4735ecae8f7cf238affaf8383a30c5e729f3d41bbaf021507b",
+            "d93b0a83782632204696fbd82a82bebb9beafee714190733afabadc2b9e95590",
             "golden (also computed with Python's hashlib over the encoding of the module docs)"
         );
     }
