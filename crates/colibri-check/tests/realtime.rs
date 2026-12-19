@@ -1137,6 +1137,33 @@ fn strings_are_passed_along_and_compared_and_nothing_more() {
 }
 
 #[test]
+fn a_for_over_a_list_of_strings_is_admitted_as_strings_and_a_list_loop() {
+    // The compiler builds `for w in List[str]`: a field's list, a parameter's, a `const` list.
+    let src = "const WORDS = [\"a\", \"b\"]\nclass T { names: List[str] }\n\
+         @realtime\nfn f(t: T, xs: List[str], s: str) -> int {\n    let mut n = 0\n    for w in t.names { if w == s { n += 1 } }\n    for w in xs { if w != \"\" { n += 2 } }\n    for w in WORDS { if w == s { n += 4 } }\n    return n\n}\nfn main() {}\n";
+    let f = accepted(src);
+    assert!(f.forms.contains(&Form::ForList), "{:?}", f.forms);
+    assert!(f.forms.contains(&Form::Strings), "{:?}", f.forms);
+    // The elements being strings is a form of M3: a compiler of M2 has none of it.
+    let f = check_with(src, &HostEnv::new(), Some(Since::M2));
+    assert_eq!(f.kinds, vec![Kind::NotYet], "{:?}", f.errors);
+    // The loop of a list of anything else that is not a scalar is still refused, and so is a
+    // hold on each string's place.
+    refused(
+        "class T { n: int }\n@realtime\nfn f(xs: List[T]) -> int {\n    let mut n = 0\n    for t in xs { n += t.n }\n    return n\n}\nfn main() {}\n",
+        &[Kind::Collection],
+    );
+    refused(
+        "@realtime\nfn f(xs: List[List[int]]) -> int {\n    let mut n = 0\n    for t in xs { n += 1 }\n    return n\n}\nfn main() {}\n",
+        &[Kind::Collection],
+    );
+    refused(
+        "@realtime\nfn f(xs: List[str]) -> int {\n    let mut n = 0\n    for mut w in xs { n += 1 }\n    return n\n}\nfn main() {}\n",
+        &[Kind::ForMut],
+    );
+}
+
+#[test]
 fn f32_and_the_narrow_types_are_values_of_realtime_code_from_m1() {
     // A literal stored into an `i32` or `f32` buffer is the constant of the store, like the
     // conversion `i32(x)`; a narrow local, parameter, field or arithmetic is lowered from M1 too.

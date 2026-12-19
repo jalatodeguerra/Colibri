@@ -2108,15 +2108,22 @@ impl<'a> Walker<'a> {
                 self.expr(end);
             }
             ForSource::List { list, .. } => {
+                // The elements are scalars or strings (a `str` is two machine values, read from
+                // the list's own element; the compiler builds `for w in List[str]`).
                 let scalar = matches!(&list.ty, Ty::List(t) if is_scalar(t));
-                if !scalar && !f.places {
+                let strings = matches!(&list.ty, Ty::List(t) if matches!(**t, Ty::Str));
+                if !scalar && !strings && !f.places {
                     self.refuse(
                         Kind::Collection,
                         span,
-                        "a `for` over a list whose elements are not scalars is refused".to_string(),
+                        "a `for` over a list whose elements are not scalars or strings is refused"
+                            .to_string(),
                     );
                 } else if !f.places {
                     self.allow(Form::ForList, span);
+                    if strings {
+                        self.allow(Form::Strings, span);
+                    }
                 }
                 self.expr(list);
             }
