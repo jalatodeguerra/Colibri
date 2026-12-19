@@ -49,6 +49,14 @@ impl Activation {
         self.0.root_addr()
     }
 
+    /// The key of the root's class in an object's entry table: an entry whose `key` equals it is
+    /// compiled code for this root (a build's `--implements` gives each implementing class's
+    /// entries the class's type number as their key). A runner selects the entries of the
+    /// class `make` returned with it, never by guessing from the table.
+    pub fn entry_key(&self) -> u64 {
+        u64::from(self.0.root_type().0)
+    }
+
     /// What the walk visited and copied.
     pub fn stats(&self) -> ActivationStats {
         self.0.stats()
