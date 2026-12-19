@@ -370,7 +370,8 @@ fn main() {
 }
 
 /// A program whose function `big` has more locals than a frame has registers: the checker accepts
-/// such a program (it is made here by adding locals to a checked one), the compiler cannot.
+/// such a program (it is made here by adding locals to a checked one), the compiler cannot. That
+/// is the program's doing, so the VM says so plainly.
 fn program_with_an_uncompilable_function() -> colibri_check::hir::Program {
     let (mut program, _) =
         check_source("fn big() -> int => 1\nfn main() { print(big()) }\n").expect("checks");
@@ -384,6 +385,21 @@ fn program_with_an_uncompilable_function() -> colibri_check::hir::Program {
         span: colibri_syntax::Span::new(colibri_syntax::FileId(0), 0, 0),
     };
     body.locals.extend(std::iter::repeat_n(local, 70_000));
+    program
+}
+
+/// A program whose function `big` breaks out of a loop that is not there: the checker would not
+/// accept it, and the compiler fails on it, which is an internal error.
+fn program_with_a_function_the_compiler_fails_on() -> colibri_check::hir::Program {
+    let (mut program, _) =
+        check_source("fn big() -> int => 1\nfn main() { print(big()) }\n").expect("checks");
+    let big = fn_id(&program, "big");
+    let body = Rc::get_mut(&mut program.fns[big.0 as usize].body).expect("the only holder");
+    let span = body.span;
+    body.block.stmts.push(colibri_check::hir::Stmt {
+        span,
+        kind: colibri_check::hir::StmtKind::Break(colibri_check::hir::LoopId(99)),
+    });
     program
 }
 
@@ -402,7 +418,7 @@ fn panic_text(f: impl FnOnce()) -> Option<String> {
 /// that calls it; with `set_compile_all` the load finds it, whether or not anything calls it.
 #[test]
 fn compile_all_finds_an_uncompilable_function_at_load() {
-    let program = program_with_an_uncompilable_function();
+    let program = program_with_a_function_the_compiler_fails_on();
     let mut lazy = Machine::new(Box::new(Out::default()), 100);
     lazy.load(&program);
     let mut fiber = VmFiber::new();
@@ -414,8 +430,10 @@ fn compile_all_finds_an_uncompilable_function_at_load() {
     let mut eager = Machine::new(Box::new(Out::default()), 100);
     eager.set_compile_all(true);
     let text = panic_text(|| eager.load(&program)).expect("the load fails");
-    assert!(text.contains("cannot compile `big`"), "{text}");
-    assert!(text.contains("registers"), "{text}");
+    assert!(
+        text.contains("internal error: cannot compile `big`: a `break` or `continue` outside"),
+        "{text}"
+    );
 }
 
 /// The same for a patch: the new bodies are compiled when they are swapped in.
@@ -430,12 +448,15 @@ fn compile_all_covers_a_patch_and_compiles_what_the_program_has() {
         m.fns[big.0 as usize].chunk.get().is_some(),
         "compiled at the load, not at a call"
     );
-    let bad = program_with_an_uncompilable_function();
+    let bad = program_with_a_function_the_compiler_fails_on();
     let text = panic_text(|| {
         let _ = m.patch(&bad);
     })
     .expect("the patch fails");
-    assert!(text.contains("cannot compile `big`"), "{text}");
+    assert!(
+        text.contains("internal error: cannot compile `big`"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1556,4 +1577,90 @@ fn a_function_that_needs_too_many_registers_panics_plainly() {
             "case {n}"
         );
     }
+}
+
+/// A list literal whose every element needs a temporary of its own: each bound of the checker is
+/// met, the function needs more registers than a frame has.
+fn list_that_needs_too_many_registers() -> String {
+    let items = (0..59_000)
+        .map(|i| format!("[{i}][0]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{items}]")
+}
+
+/// The function that cannot be compiled is reached by a closure, by `go`, by a module-level
+/// initialiser and by a call from Rust: each says what the program did, plainly, as a panic that
+/// names the body, and not that the VM failed.
+#[test]
+fn a_body_that_needs_too_many_registers_panics_plainly_on_every_way_in() {
+    let list = list_that_needs_too_many_registers();
+    let cases = [
+        (
+            "a closure",
+            format!(
+                "fn main() {{\n    let f = fn() -> int {{\n        let x = {list}\n        return x.len()\n    }}\n    print(f())\n}}\n"
+            ),
+        ),
+        (
+            "a coroutine",
+            format!(
+                "fn big() -> int {{\n    let x = {list}\n    return x.len()\n}}\nfn main() {{\n    let t = go big()\n    print(t.join())\n}}\n"
+            ),
+        ),
+        (
+            "a module-level value",
+            format!("let g = {list}\nfn main() {{\n    print(g.len())\n}}\n"),
+        ),
+    ];
+    for (what, src) in &cases {
+        let out = crate::source::run_source(src);
+        let panic = out
+            .panic
+            .unwrap_or_else(|| panic!("{what} ran: {}", out.stdout));
+        assert!(
+            panic.contains("needs more than 65,535 registers; split it into smaller functions"),
+            "{what}: {panic}"
+        );
+        assert!(!panic.contains("internal error"), "{what}: {panic}");
+        assert!(!panic.contains("cannot compile"), "{what}: {panic}");
+    }
+}
+
+/// A body that has more call sites than a chunk can number is reported like one that needs too
+/// many registers.
+#[test]
+fn a_function_with_too_many_call_sites_panics_plainly() {
+    let calls = "    s += f()\n".repeat(66_000);
+    let src = format!(
+        "fn f() -> int {{\n    return 1\n}}\nfn main() {{\n    let mut s = 0\n{calls}    print(s)\n}}\n"
+    );
+    let out = crate::source::run_source(&src);
+    let panic = out
+        .panic
+        .unwrap_or_else(|| panic!("it ran: {}", out.stdout));
+    assert_eq!(
+        panic,
+        "`main` has more than 65,535 call sites; split it into smaller functions"
+    );
+}
+
+/// A program limit is not a reason for `compile_all` to panic in Rust: the load goes on and the
+/// run that needs the body reports it, as it does without `compile_all`.
+#[test]
+fn compile_all_leaves_a_program_limit_to_the_run() {
+    let program = program_with_an_uncompilable_function();
+    let mut m = Machine::new(Box::new(Out::default()), 100);
+    m.set_compile_all(true);
+    m.load(&program);
+    let mut fiber = VmFiber::new();
+    let err = m
+        .call(&mut fiber, fn_id(&program, "main"), vec![])
+        .expect_err("`big` cannot be compiled");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("`big` needs more than 65,535 registers"),
+        "{text}"
+    );
+    assert!(!text.contains("internal error"), "{text}");
 }

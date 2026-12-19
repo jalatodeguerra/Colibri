@@ -536,7 +536,7 @@ impl Machine {
                             Err(msg) => {
                                 self.release_all(values);
                                 self.release(f);
-                                Err(self.panic(fiber, span, crate::calls::closure_message(&msg)))
+                                Err(self.panic(fiber, span, msg.message()))
                             }
                         }
                     }
@@ -612,11 +612,10 @@ impl Machine {
                 if let Some(k) = keep {
                     self.release(k);
                 }
-                let message = match other {
-                    Some(Err(msg)) => format!("cannot compile: {msg}"),
-                    _ => "unknown function".to_string(),
-                };
-                Err(self.internal(fiber, span, &message))
+                match other {
+                    Some(Err(e)) => Err(self.panic(fiber, span, e.panic_message())),
+                    _ => Err(self.internal(fiber, span, "unknown function")),
+                }
             }
         }
     }

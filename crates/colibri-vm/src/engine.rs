@@ -98,7 +98,11 @@ impl Machine {
                     self.enter_guarded(fiber, chunk, args, None, true, Some(span))
                 }
                 Some(Ok(chunk)) => self.enter_taking(fiber, chunk, args, None, true),
-                _ => {
+                Some(Err(e)) => {
+                    self.release_all(args);
+                    (Err(self.panic(fiber, span, e.panic_message())), None)
+                }
+                None => {
                     self.release_all(args);
                     (Err(self.internal(fiber, span, "unknown function")), None)
                 }
@@ -107,7 +111,7 @@ impl Machine {
                 Ok(chunk) => self.enter_taking(fiber, chunk, args, Some(c), true),
                 Err(msg) => {
                     self.release_all(args);
-                    let ctl = self.panic(fiber, span, crate::calls::closure_message(&msg));
+                    let ctl = self.panic(fiber, span, msg.message());
                     (Err(ctl), None)
                 }
             },
@@ -329,9 +333,9 @@ impl Engine for Machine {
                 self.enter_guarded(fiber, chunk, args, None, false, None)
             }
             Some(Ok(chunk)) => self.enter(fiber, chunk, args),
-            Some(Err(msg)) => {
+            Some(Err(e)) => {
                 self.release_all(args);
-                let ctl = self.internal(fiber, no_span(), &format!("cannot compile: {msg}"));
+                let ctl = self.panic(fiber, no_span(), e.panic_message());
                 (Err(ctl), None)
             }
             None => {
@@ -349,7 +353,7 @@ impl Engine for Machine {
                 Ok(chunk) => self.enter_with(fiber, chunk, args, Some(c)).0,
                 Err(msg) => {
                     self.release_all(args);
-                    Err(self.panic(fiber, span, crate::calls::closure_message(&msg)))
+                    Err(self.panic(fiber, span, msg.message()))
                 }
             },
             _ => {

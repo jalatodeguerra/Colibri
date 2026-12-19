@@ -363,28 +363,59 @@ fn free_types(program: &Program) -> Vec<bool> {
     }
 }
 
-/// What a body that needs more registers than a frame can number is told: the one compile
-/// failure that is the program's doing (the checker's bounds on locals, list elements and
-/// interpolation parts keep most bodies away from it, but the temporaries of the expressions
-/// around them count too), so it reaches the user as a plain panic and not an internal error.
-const TOO_MANY_REGISTERS: &str =
-    "needs more than 65,535 registers; split it into smaller functions";
+/// Why a body did not compile. Two are the program's doing (the checker's bounds on locals,
+/// list elements and interpolation parts keep most bodies away from them, but the temporaries
+/// of the expressions around them, and every call, count too): they reach the user as plain
+/// panics. Anything else is the compiler's own failure, an internal error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompileError {
+    /// The body needs more registers than a frame can number.
+    TooManyRegisters { name: String },
+    /// The body has more call sites than a chunk's site table can number.
+    TooManySites { name: String },
+    /// The checker accepted a body that the compiler cannot compile.
+    Internal { name: String, why: String },
+}
 
-/// The text of the panic for a body that did not compile: the program's own doing is said
-/// plainly, anything else is an internal error.
-pub(crate) fn compile_failure_message(why: &str) -> String {
-    if why.ends_with(TOO_MANY_REGISTERS) {
-        why.to_string()
-    } else {
-        format!("internal error: {why}")
+impl CompileError {
+    /// Whether the program's own size is at fault, not the compiler.
+    pub fn is_program_limit(&self) -> bool {
+        !matches!(self, CompileError::Internal { .. })
+    }
+
+    /// The text of the panic that reports this failure when a run needs the body: the
+    /// program's own doing is said plainly, anything else is an internal error.
+    pub fn panic_message(&self) -> String {
+        match self {
+            CompileError::Internal { .. } => format!("internal error: {self}"),
+            _ => self.to_string(),
+        }
     }
 }
 
-/// Why a body did not compile.
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompileError::TooManyRegisters { name } => write!(
+                f,
+                "`{name}` needs more than 65,535 registers; split it into smaller functions"
+            ),
+            CompileError::TooManySites { name } => write!(
+                f,
+                "`{name}` has more than 65,535 call sites; split it into smaller functions"
+            ),
+            CompileError::Internal { name, why } => write!(f, "cannot compile `{name}`: {why}"),
+        }
+    }
+}
+
+/// Why one compile of a body failed.
 #[derive(Debug)]
 pub(crate) enum Fail {
     /// A fused compare-and-branch jumps too far for its 16-bit offset: compile again unfused.
     TooFar,
+    TooManyRegisters,
+    TooManySites,
     Message(String),
 }
 
@@ -393,17 +424,26 @@ pub fn compile_body(
     body: &Rc<Body>,
     fn_id: Option<FnId>,
     env: &CompileEnv,
-) -> Result<Chunk, String> {
+) -> Result<Chunk, CompileError> {
     // A debugger sees one instruction per step of the source, so nothing is fused for it.
-    match FnCompiler::compile(body, fn_id, env, env.debug.is_none()) {
+    let failed = match FnCompiler::compile(body, fn_id, env, env.debug.is_none()) {
+        Ok(chunk) => return Ok(chunk),
         Err(Fail::TooFar) => match FnCompiler::compile(body, fn_id, env, false) {
-            Ok(chunk) => Ok(chunk),
-            Err(Fail::TooFar) => Err("a jump is too far for the bytecode".to_string()),
-            Err(Fail::Message(m)) => Err(m),
+            Ok(chunk) => return Ok(chunk),
+            Err(f) => f,
         },
-        Err(Fail::Message(m)) => Err(m),
-        Ok(chunk) => Ok(chunk),
-    }
+        Err(f) => f,
+    };
+    let name = body.name.clone();
+    Err(match failed {
+        Fail::TooManyRegisters => CompileError::TooManyRegisters { name },
+        Fail::TooManySites => CompileError::TooManySites { name },
+        Fail::TooFar => CompileError::Internal {
+            name,
+            why: "a jump is too far for the bytecode".to_string(),
+        },
+        Fail::Message(why) => CompileError::Internal { name, why },
+    })
 }
 
 /// A jump target.
@@ -924,19 +964,11 @@ impl<'a> FnCompiler<'a> {
         c.function();
         c.emit_pads();
         if let Some(f) = c.failure.take() {
-            return Err(match f {
-                Fail::Message(m) if m == TOO_MANY_REGISTERS => {
-                    Fail::Message(format!("`{}` {TOO_MANY_REGISTERS}", body.name))
-                }
-                f => f,
-            });
+            return Err(f);
         }
         let nregs = c.nlocals + c.max_temps;
         if nregs >= usize::from(u16::MAX) {
-            return Err(Fail::Message(format!(
-                "`{}` {TOO_MANY_REGISTERS}",
-                body.name
-            )));
+            return Err(Fail::TooManyRegisters);
         }
         // Never in a chunk compiled for a debugger: it may exchange the `Step` a back edge
         // would skip for a `Breakpoint`.
@@ -1338,7 +1370,7 @@ impl<'a> FnCompiler<'a> {
 
     pub(crate) fn add_site(&mut self, s: Site) -> u16 {
         if self.sites.len() >= usize::from(u16::MAX) {
-            self.fail("a body has more call sites than the bytecode VM supports");
+            self.failure.get_or_insert(Fail::TooManySites);
             return 0;
         }
         self.sites.push(s);
@@ -1496,7 +1528,7 @@ impl<'a> FnCompiler<'a> {
     pub(crate) fn alloc(&mut self, kind: Kind) -> Reg {
         let r = self.next_reg();
         if r >= usize::from(u16::MAX) {
-            self.fail(TOO_MANY_REGISTERS);
+            self.failure.get_or_insert(Fail::TooManyRegisters);
             return 0;
         }
         let inline = if kind == Kind::Scalar {

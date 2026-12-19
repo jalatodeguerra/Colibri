@@ -80,13 +80,9 @@ impl Machine {
         };
         let init = match self.global_inits[usize::from(g)].chunk(None, &self.env) {
             Ok(c) => c,
-            Err(msg) => {
+            Err(e) => {
                 let span = chunk.spans[pc - 1];
-                return Err(self.internal(
-                    fiber,
-                    span,
-                    &format!("cannot compile an initialiser: {msg}"),
-                ));
+                return Err(self.panic(fiber, span, e.panic_message()));
             }
         };
         self.push_call(
@@ -113,10 +109,7 @@ impl Machine {
         match self.chunk_of(f) {
             // A guarded function is called through its stub, which the compile just made.
             Some(Ok(c)) => Ok(self.fns[f.0 as usize].chunk.get().map_or(c, Rc::clone)),
-            Some(Err(msg)) => {
-                let text = crate::compile::compile_failure_message(&msg);
-                Err(self.panic(fiber, span, text))
-            }
+            Some(Err(e)) => Err(self.panic(fiber, span, e.panic_message())),
             None => Err(self.internal(fiber, span, "unknown function")),
         }
     }

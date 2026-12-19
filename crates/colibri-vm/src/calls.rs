@@ -13,6 +13,7 @@ use colibri_core::prelude::*;
 use colibri_core::value::{DynVal, Value};
 
 use crate::bytecode::{Chunk, IcEntry, IcKey, OpIcEntry, Site};
+use crate::compile::CompileError;
 use crate::fiber::VmFiber;
 use crate::machine::Machine;
 
@@ -55,14 +56,14 @@ impl Machine {
     /// one table read. Note that `Machine::patch` swaps function bodies without advancing
     /// `core.generation()`, so `captures_match` cannot be skipped within a generation.
     #[inline]
-    pub(crate) fn closure_chunk(&mut self, c: &ClosureObj) -> Result<Rc<Chunk>, String> {
+    pub(crate) fn closure_chunk(&mut self, c: &ClosureObj) -> Result<Rc<Chunk>, ClosureError> {
         if c.generation == self.core.generation()
             && let Some(chunk) = self.fns.get(c.f.0 as usize).and_then(|s| s.chunk.get())
         {
             if Self::captures_match(chunk, c) {
                 return Ok(Rc::clone(chunk));
             }
-            return Err("a closure does not match its body".to_string());
+            return Err(ClosureError::Mismatch);
         }
         self.closure_chunk_slow(c)
     }
@@ -79,19 +80,19 @@ impl Machine {
     }
 
     #[inline(never)]
-    fn closure_chunk_slow(&mut self, c: &ClosureObj) -> Result<Rc<Chunk>, String> {
+    fn closure_chunk_slow(&mut self, c: &ClosureObj) -> Result<Rc<Chunk>, ClosureError> {
         let Some(f) = self.core.closure_fn(c) else {
-            return Err(CLOSURE_GONE.to_string());
+            return Err(ClosureError::Gone);
         };
         let chunk = match self.chunk_of(f) {
             Some(Ok(chunk)) => chunk,
-            Some(Err(msg)) => return Err(format!("cannot compile a closure: {msg}")),
-            None => return Err(CLOSURE_GONE.to_string()),
+            Some(Err(e)) => return Err(ClosureError::Compile(e)),
+            None => return Err(ClosureError::Gone),
         };
         if Self::captures_match(&chunk, c) {
             Ok(chunk)
         } else {
-            Err("a closure does not match its body".to_string())
+            Err(ClosureError::Mismatch)
         }
     }
 
@@ -148,7 +149,7 @@ impl Machine {
                 Ok(callee) => (callee, (!c.captures.is_empty()).then(|| Rc::clone(c))),
                 Err(msg) => {
                     let span = chunk.spans[pc - 1];
-                    return Err(self.panic(fiber, span, closure_message(&msg)));
+                    return Err(self.panic(fiber, span, msg.message()));
                 }
             },
             _ => {
@@ -530,15 +531,30 @@ impl Machine {
 
 /// What `closure_chunk` says of a closure whose function is not in the tables: it was made by an
 /// entry of a REPL session that failed and was rolled back, or in a function the session replaced.
-pub(crate) const CLOSURE_GONE: &str = "this closure was made by a REPL entry that failed and was rolled back, or in a function that a REPL entry replaced; its code is gone";
+const CLOSURE_GONE: &str = "this closure was made by a REPL entry that failed and was rolled back, or in a function that a REPL entry replaced; its code is gone";
 
-/// The text of the panic for a closure that cannot be called: the one case that is the program's
-/// doing is said plainly, anything else is an internal error.
-pub(crate) fn closure_message(msg: &str) -> String {
-    if msg == CLOSURE_GONE {
-        msg.to_string()
-    } else {
-        format!("internal error: {msg}")
+/// Why a closure cannot be called.
+#[derive(Debug)]
+pub(crate) enum ClosureError {
+    /// Its function is not in the tables (see `CLOSURE_GONE`): the program's doing.
+    Gone,
+    /// Its captures are not those its body expects.
+    Mismatch,
+    /// Its body did not compile.
+    Compile(CompileError),
+}
+
+impl ClosureError {
+    /// The text of the panic for a closure that cannot be called: what is the program's doing is
+    /// said plainly, anything else is an internal error.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            ClosureError::Gone => CLOSURE_GONE.to_string(),
+            ClosureError::Mismatch => {
+                "internal error: a closure does not match its body".to_string()
+            }
+            ClosureError::Compile(e) => e.panic_message(),
+        }
     }
 }
 
