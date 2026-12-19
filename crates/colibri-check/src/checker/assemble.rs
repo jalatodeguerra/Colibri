@@ -7,7 +7,7 @@ use colibri_syntax::ast::BindKind;
 use crate::hir::{
     Block, Body, FnDef, FnId, GlobalDef, GlobalId, HostFnDef, HostFnId, ImplDef, Program, TestDef,
 };
-use crate::modules::BASE;
+use crate::modules::{BASE, ModKind};
 use crate::prelude;
 use crate::types::{FnSig, Ty};
 
@@ -189,6 +189,13 @@ impl<'a> Checker<'a> {
                 .skip(crate::types::FIRST_USER_TYPE as usize)
                 .take(self.host_type_count as usize)
                 .map(|x| self.mods[x.module.unwrap_or(BASE).0 as usize].name.clone())
+                .collect(),
+            type_modules: (0..self.types.len())
+                .map(|i| {
+                    let m = self.type_extra.get(i)?.module?;
+                    let info = &self.mods[m.0 as usize];
+                    (info.kind == ModKind::Source && !info.entry).then(|| info.name.clone())
+                })
                 .collect(),
             c_layouts: self.c_layouts.clone(),
         })

@@ -209,6 +209,52 @@ pub struct RingBusy {
     pub producer: bool,
 }
 
+/// One of the two ends of a ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingEnd {
+    /// The end that pushes.
+    Producer,
+    /// The end that pops.
+    Consumer,
+}
+
+/// An end of a ring, held (see [`RingBuf::hold_end`]): released when this is dropped.
+///
+/// `Send + Sync`, so a host keeps it in its activation state. Leaking it leaves the end held
+/// for ever.
+pub struct RingEndHold {
+    ring: Arc<RingBuf>,
+    end: RingEnd,
+}
+
+impl fmt::Debug for RingEndHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RingEndHold({:?})", self.end)
+    }
+}
+
+impl RingEndHold {
+    /// The end held.
+    pub fn end(&self) -> RingEnd {
+        self.end
+    }
+
+    /// The ring.
+    pub fn ring(&self) -> &Arc<RingBuf> {
+        &self.ring
+    }
+}
+
+impl Drop for RingEndHold {
+    fn drop(&mut self) {
+        let flag = match self.end {
+            RingEnd::Producer => &self.ring.producing,
+            RingEnd::Consumer => &self.ring.consuming,
+        };
+        flag.store(false, Ordering::Release);
+    }
+}
+
 /// The payload of a `Ring[T]` (see the module documentation).
 ///
 /// `cap`, `words` and `slots` are private and never change after construction: compiled code
@@ -387,7 +433,11 @@ impl RingBuf {
             self.nfields,
             "a slot of the wrong width"
         );
-        if self.producing.swap(true, Ordering::Acquire) {
+        if self
+            .producing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(RingBusy { producer: true });
         }
         // SAFETY: the flag makes this the only user of the producer end, and its release below
@@ -400,7 +450,11 @@ impl RingBuf {
     /// [`RingBuf::pop_raw`] with the end taken for the call.
     pub fn try_pop(&self, out: &mut [u64]) -> Result<bool, RingBusy> {
         assert_eq!(out.len() as u64, self.nfields, "a slot of the wrong width");
-        if self.consuming.swap(true, Ordering::Acquire) {
+        if self
+            .consuming
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(RingBusy { producer: false });
         }
         // SAFETY: as in `try_push`, for the consumer end.
@@ -409,13 +463,47 @@ impl RingBuf {
         Ok(r)
     }
 
+    /// Takes `end` for as long as the returned [`RingEndHold`] lives: what an embedder that knows
+    /// which end its compiled code uses does for the life of its activation. The checked calls
+    /// of that end ([`RingBuf::try_push`] or [`RingBuf::try_pop`], and so the interpreter's
+    /// `push` and `pop` of any copy of the handle, on any thread) then fail [`RingBusy`]
+    /// instead of racing the compiled code, which takes no flag. The other end is not touched
+    /// (a held consumer end still lets the producer push), and neither is compiled code. Holding
+    /// the consumer end also makes [`RingBuf::snapshot`] busy.
+    ///
+    /// # Errors
+    ///
+    /// [`RingBusy`] if the end is held already, or a checked call is inside it at this moment.
+    pub fn hold_end(self: &Arc<Self>, end: RingEnd) -> Result<RingEndHold, RingBusy> {
+        let flag = match end {
+            RingEnd::Producer => &self.producing,
+            RingEnd::Consumer => &self.consuming,
+        };
+        if flag
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(RingBusy {
+                producer: end == RingEnd::Producer,
+            });
+        }
+        Ok(RingEndHold {
+            ring: Arc::clone(self),
+            end,
+        })
+    }
+
     /// The two indices (`tail`, `head`) and the words of the queued elements, oldest first,
     /// without taking them: a copy for tests and the differential runner, which compare the state
     /// that two runs left in their rings. It takes the consumer end for the call, so it is
     /// [`RingBusy`] while a pop runs; a push may run meanwhile, as it never writes the slots
     /// between `head` and `tail`. It allocates.
     pub fn snapshot(&self) -> Result<(u64, u64, Vec<u64>), RingBusy> {
-        if self.consuming.swap(true, Ordering::Acquire) {
+        if self
+            .consuming
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(RingBusy { producer: false });
         }
         let h = self.head.0.load(Ordering::Relaxed);

@@ -83,6 +83,9 @@ class Msg { id: int, gain: float }
 class Rings { q: Ring[int], m: Ring[Msg] }
 fn make_rings() -> Rings { return Rings { q: Ring[int](capacity: 4), m: Ring[Msg](capacity: 2) } }
 fn feed(q: Ring[int], m: Ring[Msg]) -> int { return q.try_pop_or(0) }
+class Chans { s: BufferSlot[int], q: Ring[int] }
+fn make_chans() -> Chans { return Chans { s: BufferSlot[int](), q: Ring[int](capacity: 4) } }
+fn tap(c: Chans) -> int { return c.s.current()[0] * 100 + c.q.try_pop_or(-1) }
 class Slots { w: BufferSlot[float], i: BufferSlot[int], again: BufferSlot[float] }
 fn make_slots() -> Slots {
     let s = BufferSlot[float]()
@@ -1540,7 +1543,7 @@ fn a_slot_has_the_kind_and_the_element_the_type_declares_and_the_walk_lists_each
     let root = build(&mut h, "make_slots");
     let act = go(&mut h, root).expect("slots of the declared elements");
     assert_eq!(act.slots().len(), 2, "the walk lists each slot once");
-    let elems: Vec<ElemKind> = act.slots().iter().map(|s| s.elem()).collect();
+    let elems: Vec<ElemKind> = act.slots().iter().map(|s| s.slot().elem()).collect();
     assert!(elems.contains(&ElemKind::F64) && elems.contains(&ElemKind::I64));
     act.deactivate(&mut h.machine);
     // Nothing to latch in a graph without slots.
@@ -1651,4 +1654,76 @@ fn the_slot_check_for_a_parameter_reads_the_plan_and_a_damaged_element_is_refuse
         refused >= 2,
         "both slot parameters carry a checked element: {refused}"
     );
+}
+
+/// The graph's slot has its audio side held and its ring end is held by the host for the life of
+/// the activation: the interpreter's use of them (a copy of the handle outside the graph) is
+/// busy, and compiled code, which takes no flag, still reads the latched buffer and pops the
+/// ring (design 8.3, 14).
+#[test]
+fn held_ends_are_busy_for_the_interpreter_and_compiled_code_still_runs() {
+    use colibri_core::sync::{Published, RingEnd};
+    let mut h = Harness::new(PROC, &["tap"]);
+    let root = build(&mut h, "make_chans");
+    let (CoValue::Sync(slot_h), CoValue::Sync(ring_h)) = (field(&root, 0), field(&root, 1)) else {
+        panic!("handles")
+    };
+    let act = go(&mut h, root).expect("a slot and a ring in fields");
+    assert_eq!((act.slots().len(), act.rings().len()), (1, 1));
+    let hold = act.rings()[0]
+        .hold_end(RingEnd::Consumer)
+        .expect("the consumer end is free");
+    // The interpreter's calls on copies of the handles are refused.
+    assert!(slot_h.slot_latch().is_err());
+    assert!(slot_h.slot_swapped().is_err());
+    assert!(ring_h.ring_pop().is_err());
+    // The host publishes, latches through the activation and pushes: the producer end is free.
+    let s = slot_h.slot_arc().unwrap();
+    s.publish(Published::from_bytes(ElemKind::I64, &7i64.to_ne_bytes()).unwrap())
+        .unwrap();
+    // SAFETY: no compiled code runs between entries.
+    assert_eq!(unsafe { act.slots()[0].latch() }, Ok(true));
+    assert_eq!(act.rings()[0].try_push(&[5]), Ok(true));
+    let root = act.root().expect("live").clone();
+    let (out, io) = h.run_compiled("tap", &[Arg::Ref(root.clone())]);
+    assert_eq!(out, Outcome::Int(705), "{out:?}");
+    assert_eq!(io.fault.code, FAULT_NONE);
+    drop(root);
+    drop(hold);
+    assert_eq!(ring_h.ring_pop().unwrap(), None, "the end is free again");
+    act.deactivate(&mut h.machine);
+    assert!(!slot_h.slot_latch().unwrap(), "released by deactivate");
+}
+
+/// A refusal after a slot was held (the second slot of the graph is held elsewhere) releases
+/// what it took, and names the path of the slot it could not hold.
+#[test]
+fn a_slot_held_elsewhere_refuses_the_activation_and_leaves_no_hold() {
+    let mut h = proc_harness();
+    let root = build(&mut h, "make_slots");
+    let CoValue::Sync(second) = field(&root, 1) else {
+        panic!("a handle")
+    };
+    let CoValue::Sync(first) = field(&root, 0) else {
+        panic!("a handle")
+    };
+    // The very slot the refused activation held before it met the second one.
+    let first = first.slot_arc().unwrap();
+    let theirs = second.slot_arc().unwrap();
+    let held = theirs.hold_audio().expect("free");
+    let e = go(&mut h, root).expect_err("a slot whose audio side is held");
+    assert_eq!(e.path, "root.i");
+    assert_eq!(e.reason, Reason::SlotInUse);
+    drop(held);
+    // The first slot (`w`) was held before the refusal: the refusal released it (a leaked hold
+    // would refuse this one, and the next activation too).
+    assert!(
+        first.latch().is_ok(),
+        "the refusal left its hold on the first slot"
+    );
+    assert!(first.hold_audio().is_ok());
+    let root = build(&mut h, "make_slots");
+    let act = go(&mut h, root).expect("nothing is held now");
+    assert_eq!(act.slots().len(), 2);
+    act.deactivate(&mut h.machine);
 }

@@ -96,7 +96,7 @@ use colibri_core::heap::ListObj;
 #[cfg(target_pointer_width = "64")]
 use colibri_core::layout::{Layout, LayoutError};
 use colibri_core::prelude::*;
-use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_PARAMS};
+use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_PARAMS, SlotHold};
 use colibri_core::value::Value;
 pub use colibri_rt_abi::ConstEntry;
 use colibri_rt_abi::object::ObjectView;
@@ -243,6 +243,17 @@ pub enum Reason {
     /// A `Ring` whose slots are not those of the declared element type (another number of words
     /// or another kind of word, or a scalar where a class is declared).
     WrongRingShape { expected: String, found: String },
+    /// A `BufferSlot` whose audio side is held already: by another activation that has the same
+    /// slot in its graph, or by a call inside it at this moment. Activation holds the audio side
+    /// of every slot of the graph until `deactivate` (design 8.3), so that a copy of the handle
+    /// outside the graph cannot latch, read or collect under compiled code.
+    ///
+    /// The flag cannot tell the two causes apart. A refusal because **a checked call is inside
+    /// the side** (another thread in the middle of `latch`, `current` or `swapped` on a copy of
+    /// the handle) is transient: a retry a moment later may succeed. One because **another
+    /// activation holds it** lasts until that activation is deactivated (two live activations
+    /// never share a slot).
+    SlotInUse,
     /// A `BufferSlot` of another element type than the declared one.
     WrongSlotElem { expected: String, found: String },
     /// A handle of a type with no compiled form (an `Atomic` of something but `bool`, `int`,
@@ -339,6 +350,10 @@ impl fmt::Display for Reason {
             Reason::WrongRingShape { expected, found } => write!(
                 f,
                 "holds a `Ring` of {found}, the declared type needs {expected}"
+            ),
+            Reason::SlotInUse => f.write_str(
+                "holds a `BufferSlot` whose audio side is held already (another activation has it in \
+                 its graph, or a call is inside it)",
             ),
             Reason::WrongSlotElem { expected, found } => write!(
                 f,
@@ -719,8 +734,11 @@ struct Walk<'a> {
     index: HashMap<usize, usize>,
     todo: Vec<usize>,
     patches: Vec<Patch>,
-    /// The `BufferSlot`s the walk met, once each: what the audio side latches at every block.
-    slots: Vec<std::sync::Arc<colibri_core::sync::SlotBuf>>,
+    /// The `BufferSlot`s the walk met, once each, with where the first was met: what the audio
+    /// side latches at every block, and what the activation holds.
+    slots: Vec<(std::sync::Arc<colibri_core::sync::SlotBuf>, Origin)>,
+    /// The `Ring`s the walk met, once each.
+    rings: Vec<std::sync::Arc<colibri_core::sync::RingBuf>>,
     /// See [`ActivateOptions::share_frozen_lists`].
     #[cfg(test)]
     share_lists: bool,
@@ -1040,9 +1058,12 @@ impl<'a> Walk<'a> {
                     match slot_elem_problem(h, *elem) {
                         None => {
                             if let Some(s) = h.slot_arc()
-                                && !self.slots.iter().any(|t| std::sync::Arc::ptr_eq(t, &s))
+                                && !self
+                                    .slots
+                                    .iter()
+                                    .any(|(t, _)| std::sync::Arc::ptr_eq(t, &s))
                             {
-                                self.slots.push(s);
+                                self.slots.push((s, at));
                             }
                             Ok(v.clone())
                         }
@@ -1066,7 +1087,14 @@ impl<'a> Walk<'a> {
             Expect::Ring { count, codes } => match &v {
                 Value::Sync(h) if h.kind() == colibri_core::sync::KIND_RING => {
                     match ring_shape_problem(h, *count, *codes) {
-                        None => Ok(v.clone()),
+                        None => {
+                            if let Some(r) = h.ring_arc()
+                                && !self.rings.iter().any(|t| std::sync::Arc::ptr_eq(t, &r))
+                            {
+                                self.rings.push(r);
+                            }
+                            Ok(v.clone())
+                        }
                         Some((expected, found)) => {
                             Err(self.err(at, Reason::WrongRingShape { expected, found }))
                         }
@@ -1501,8 +1529,10 @@ struct Live {
     /// The block points into this vector, whose buffer does not move while the token lives.
     const_entries: Vec<ConstEntry>,
     guards: Vec<GuardRecord>,
-    /// The graph's buffer slots (see [`Activation::slots`]).
-    slots: Vec<std::sync::Arc<colibri_core::sync::SlotBuf>>,
+    /// The graph's buffer slots, their audio sides held (see [`Activation::slots`]).
+    slots: Vec<SlotHold>,
+    /// The graph's rings (see [`Activation::rings`]).
+    rings: Vec<std::sync::Arc<colibri_core::sync::RingBuf>>,
     /// What the replacements took out of the graph (the frozen sources, the boxed `Option`s):
     /// released at `deactivate`, so that no `Drop` hook runs between `quiesce` and the hand-over.
     displaced: Vec<Value>,
@@ -1572,8 +1602,27 @@ impl Activation {
 
     /// The `BufferSlot`s the walk met, once each (design 8.3: "the walk records every
     /// `BufferSlot`"): the list the audio side latches before every block.
-    pub fn slots(&self) -> &[std::sync::Arc<colibri_core::sync::SlotBuf>] {
+    ///
+    /// **Each slot's audio side is held** from the activation until [`Activation::deactivate`]
+    /// (design 8.3): the checked audio-side calls of the slot (the interpreter's `latch`,
+    /// `current` and `swapped` on any copy of the handle that is not in the graph, a stashed
+    /// module global, the host's own [`SlotBuf::latch`]) fail busy, so that nothing but the audio
+    /// thread's compiled code reads the current buffer and nothing can latch it away and
+    /// collect it under that code. The audio side's calls are those of [`SlotHold`] (`unsafe`: only
+    /// between entries, never while compiled code runs on the graph). A slot
+    /// that is in two graphs is held by the first activation, and the second is refused
+    /// ([`Reason::SlotInUse`]). A token that is dropped without `deactivate` (it leaks the
+    /// graph) leaves the sides held.
+    pub fn slots(&self) -> &[SlotHold] {
         self.live.as_ref().map_or(&[], |l| &l.slots)
+    }
+
+    /// The `Ring`s the walk met, once each. The walk cannot tell which end compiled code uses,
+    /// so none is held here: a host that knows takes [`RingBuf::hold_end`] of the end the
+    /// processor uses and keeps the guard until it deactivates, so that the interpreter's use
+    /// of that end (any copy of the handle outside the graph) fails busy.
+    pub fn rings(&self) -> &[std::sync::Arc<colibri_core::sync::RingBuf>] {
+        self.live.as_ref().map_or(&[], |l| &l.rings)
     }
 
     /// Every private frozen copy, in the order they were made.
@@ -1631,11 +1680,14 @@ impl Activation {
             const_entries,
             guards,
             slots,
+            rings,
             displaced,
         } = live;
         // The extra references first, so that the root's release is the last one of the graph.
+        // The holds of the slots go with them: from here the interpreter may use the slots again.
         drop(guards);
         drop(slots);
+        drop(rings);
         drop(const_table);
         drop(const_entries);
         if machine.refused {
@@ -1925,7 +1977,8 @@ struct Parts {
     const_table: Vec<Value>,
     const_entries: Vec<ConstEntry>,
     guards: Vec<GuardRecord>,
-    slots: Vec<std::sync::Arc<colibri_core::sync::SlotBuf>>,
+    slots: Vec<SlotHold>,
+    rings: Vec<std::sync::Arc<colibri_core::sync::RingBuf>>,
     displaced: Vec<Value>,
     root_type: TypeId,
     root_addr: usize,
@@ -1942,6 +1995,7 @@ impl Parts {
                 const_entries: self.const_entries,
                 guards: self.guards,
                 slots: self.slots,
+                rings: self.rings,
                 displaced: self.displaced,
             }),
             root_type: self.root_type,
@@ -2022,28 +2076,60 @@ fn try_activate(
         todo: Vec::new(),
         patches: Vec::new(),
         slots: Vec::new(),
+        rings: Vec::new(),
         #[cfg(test)]
         share_lists: opts.share_frozen_lists,
     };
     let result = walk_all(&mut walk, root, &root_decl, consts, &mut opts);
     match result {
         Ok((const_table, const_entries)) => {
-            let parts = finish(walk, const_table, const_entries, class, root_addr);
-            Ok(parts)
+            // The last thing that can refuse, before anything is replaced: the audio side of every
+            // slot. A hold taken is released when the vector drops, so a refusal leaves no flag.
+            let mut holds = Vec::with_capacity(walk.slots.len());
+            let mut refusal = None;
+            for (s, at) in &walk.slots {
+                match s.hold_audio() {
+                    Ok(h) => holds.push(h),
+                    Err(_) => {
+                        refusal = Some(walk.err(*at, Reason::SlotInUse));
+                        break;
+                    }
+                }
+            }
+            match refusal {
+                None => Ok(finish(
+                    walk,
+                    holds,
+                    const_table,
+                    const_entries,
+                    class,
+                    root_addr,
+                )),
+                Some(e) => {
+                    drop(holds);
+                    abandon(walk);
+                    Err(e)
+                }
+            }
         }
         Err(e) => {
-            let Walk {
-                copier,
-                nodes,
-                patches,
-                ..
-            } = walk;
-            drop(patches);
-            drop(nodes);
-            copier.abandon();
+            abandon(walk);
             Err(e)
         }
     }
+}
+
+/// The walk is refused: nothing was replaced, the private copies go.
+fn abandon(walk: Walk<'_>) {
+    let Walk {
+        copier,
+        nodes,
+        patches,
+        ..
+    } = walk;
+    drop(patches);
+    drop(nodes);
+    copier.abandon();
 }
 
 /// The entry of a const table value, or `None` for one the table cannot carry (a string, a
@@ -2101,6 +2187,7 @@ fn walk_all(
 /// Every check passed: applies the replacements and records the guard words.
 fn finish(
     walk: Walk<'_>,
+    slots: Vec<SlotHold>,
     const_table: Vec<Value>,
     const_entries: Vec<ConstEntry>,
     class: TypeId,
@@ -2110,7 +2197,7 @@ fn finish(
         copier,
         nodes,
         patches,
-        slots,
+        rings,
         ..
     } = walk;
     let mut displaced = Vec::new();
@@ -2154,6 +2241,7 @@ fn finish(
         const_entries,
         guards,
         slots,
+        rings,
         displaced,
         root_type: class,
         root_addr,

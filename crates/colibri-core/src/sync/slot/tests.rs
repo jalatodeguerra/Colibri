@@ -508,3 +508,50 @@ fn a_handle_describes_itself_and_two_handles_on_one_slot_are_one() {
     let cell = SyncHandle::atomic_with(crate::sync::KIND_INT, &Value::Int(1)).unwrap();
     assert_eq!(cell.slot_latch(), Err(SyncError::IllTyped));
 }
+
+#[test]
+fn a_held_audio_side_refuses_every_checked_audio_call_and_not_the_main_side() {
+    let s = SlotBuf::new(ElemKind::I64);
+    let (p, _) = ints(2, 1);
+    s.publish(p).unwrap();
+    let hold = s.hold_audio().expect("free");
+    let busy = SlotBusy { main: false };
+    assert_eq!(s.latch(), Err(busy));
+    assert_eq!(s.swapped(), Err(busy));
+    assert_eq!(s.current_shared().map(|_| ()), Err(busy));
+    assert_eq!(
+        s.hold_audio().map(|_| ()),
+        Err(busy),
+        "a second hold is refused"
+    );
+    // The main side is the host's and stays open; the hold's own latch works.
+    assert_eq!(s.collect(), Ok(0));
+    // SAFETY: no compiled code in this test.
+    assert_eq!(unsafe { hold.latch() }, Ok(true));
+    let (p, _) = ints(3, 2);
+    s.publish(p).unwrap();
+    // SAFETY: no compiled code in this test.
+    assert_eq!(unsafe { hold.latch() }, Ok(true));
+    assert_eq!(s.collect(), Ok(1));
+    // SAFETY: as above.
+    unsafe {
+        assert_eq!(hold.swapped(), Ok(true));
+        assert!(hold.current_shared().unwrap().is_some());
+    }
+    drop(hold);
+    assert_eq!(s.swapped(), Ok(true));
+    assert!(s.current_shared().unwrap().is_some());
+    assert!(s.hold_audio().is_ok(), "released when the hold drops");
+}
+
+#[test]
+fn a_hold_is_refused_while_a_checked_call_is_inside_the_side() {
+    let s = SlotBuf::new(ElemKind::I64);
+    // A checked call that is in the side at this moment: stand in for it with the flag itself.
+    s.audio.store(true, Ordering::SeqCst);
+    assert_eq!(s.hold_audio().map(|_| ()), Err(SlotBusy { main: false }));
+    assert!(
+        s.audio.load(Ordering::SeqCst),
+        "a refusal does not release it"
+    );
+}

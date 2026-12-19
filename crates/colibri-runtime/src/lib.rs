@@ -379,6 +379,9 @@ pub use colibri_core::external::Completer;
 pub use colibri_core::leaks::Leak;
 pub use colibri_core::mem::CountingAlloc;
 pub use colibri_core::ordered::{prime_table_seed, set_table_seed};
+/// The ends of a [`Ring`], the guard that holds one ([`Ring::hold_end`]) and the refusal of a
+/// call on a held end.
+pub use colibri_core::sync::{RingBusy, RingEnd, RingEndHold};
 /// The refusals of [`BufferSlot`]'s calls.
 pub use colibri_core::sync::{SlotBusy, SlotError};
 pub use colibri_syntax::{Diagnostic, Severity, SourceMap, Span};
@@ -415,7 +418,8 @@ pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayload
 #[cfg(feature = "activate")]
 pub use vm::{
     ActivateError, ActivateReason, Activation, ActivationPlan, ActivationStats, HashMismatch,
-    ParamPlan, PlanError, ProgramId, RtShim, ShimTy, check_handle_param, plan_of, program_id,
+    ParamPlan, PlanError, ProgramId, RtShim, ShimTy, SlotLatch, check_handle_param, plan_of,
+    program_id,
 };
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Failed, HostModule, LoopWaker,

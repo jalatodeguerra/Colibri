@@ -16,6 +16,8 @@ pub use colibri_vm::{QuiesceError, QuiesceReport};
 
 use colibri_vm::activate as vm;
 
+use colibri_core::sync::{RingBusy, RingEnd, RingEndHold};
+
 use super::Vm;
 use crate::Value;
 use crate::reflect::GlobalId;
@@ -36,6 +38,15 @@ impl Vm {
         }
         self.engine.quiesce()
     }
+}
+
+/// What [`Activation::latch_slots`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotLatch {
+    /// The slots that installed a newly published buffer.
+    pub swapped: usize,
+    /// The slots skipped because another thread was on their audio side.
+    pub busy: usize,
 }
 
 /// A graph that compiled code may run on: what [`Vm::activate`] returns and
@@ -76,6 +87,79 @@ impl Activation {
     /// Puts the guard words back as they were at activation (after a fault).
     pub fn restore_guards(&self) {
         self.0.restore_guards();
+    }
+
+    /// How many `BufferSlot`s the walk met in the graph (each once, however many fields hold it).
+    /// The activation holds the audio side of each until [`Vm::deactivate`]: the interpreter's
+    /// `latch`, `current` and `swapped` on any copy of the handle outside the graph (a module
+    /// global that kept one, say) fail "busy" instead of racing compiled code, and so does
+    /// [`BufferSlot::latch`](crate::BufferSlot::latch) of the host's own copy; the host
+    /// latches through [`Activation::latch_slots`]. `publish` and `collect` are not affected. A
+    /// slot that another live activation holds refuses this one ([`ActivateReason::SlotInUse`]):
+    /// two live activations never share a slot (the same reason is given, and may be transient,
+    /// when a call on the slot is in progress on another thread at that moment).
+    /// A token dropped without `deactivate` leaves the sides held (the graph is leaked).
+    pub fn slot_count(&self) -> usize {
+        self.0.slots().len()
+    }
+
+    /// The audio side's latch of every `BufferSlot` of the graph: each takes the buffer the host
+    /// published last, if any (design 8.3: "the audio side latches at every block"). Call it
+    /// before each call of an entry, from the thread that runs the entries.
+    ///
+    /// It allocates and frees nothing and does not block (a flag per slot, no lock), so it is
+    /// fit for an audio thread. Thread rules: it must not run while compiled code is running on
+    /// the graph (a latch gives the previous buffer back, and code that holds a view of it
+    /// would read freed memory once the host collects it), so call it between entries on the
+    /// thread that calls them, never from another thread. The host side
+    /// ([`BufferSlot::publish`](crate::BufferSlot::publish) and `collect`) may run on any
+    /// other thread at the same time. A slot another thread is latching at that moment is
+    /// skipped and counted in [`SlotLatch::busy`] (only another call of this method can be on
+    /// it: the activation holds the side against everything else).
+    ///
+    /// # Safety
+    ///
+    /// The caller is the audio side of the graph: no compiled code runs on the graph while this
+    /// call does (call it between entries, on the thread that calls them, or on one ordered
+    /// with it). A latch gives the previous buffer back, which the main side may then free, so
+    /// code that still reads it in place would read freed memory.
+    #[allow(unsafe_code)]
+    pub unsafe fn latch_slots(&self) -> SlotLatch {
+        let mut out = SlotLatch::default();
+        for s in self.0.slots() {
+            // SAFETY: the caller's contract.
+            match unsafe { s.latch() } {
+                Ok(true) => out.swapped += 1,
+                Ok(false) => {}
+                Err(_) => out.busy += 1,
+            }
+        }
+        out
+    }
+
+    /// How many `Ring`s the walk met in the graph (each once). See [`Activation::hold_ring_end`].
+    pub fn ring_count(&self) -> usize {
+        self.0.rings().len()
+    }
+
+    /// Holds one end of ring number `index` (`0..ring_count()`, in the order the walk met them)
+    /// until the returned guard drops: the interpreter's use of that end, on any copy of the
+    /// handle outside the graph, fails "busy" meanwhile, and compiled code (which takes no flag)
+    /// is unaffected. The walk cannot know which end the processor uses, so the host that knows
+    /// calls this once per ring and end and keeps the guards (they are `Send`) in its activation
+    /// state until the audio thread has stopped, dropping them with or after [`Vm::deactivate`].
+    /// The host's own [`Ring::try_pop`](crate::Ring::try_pop) or `try_push` on the held end is
+    /// busy too. `None` for an index out of range or after deactivation.
+    ///
+    /// # Errors
+    ///
+    /// [`RingBusy`] if the end is held already or in use at this moment.
+    pub fn hold_ring_end(
+        &self,
+        index: usize,
+        end: RingEnd,
+    ) -> Option<Result<RingEndHold, RingBusy>> {
+        self.0.rings().get(index).map(|r| r.hold_end(end))
     }
 
     /// The table that `IoBlock.consts` points at (module values compiled code reads through the

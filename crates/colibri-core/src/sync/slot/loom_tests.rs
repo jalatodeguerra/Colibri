@@ -150,3 +150,49 @@ fn a_latch_without_room_and_a_racing_publish_lose_nothing() {
         );
     });
 }
+
+/// The hold's audio-side calls on two threads race a publish and a collect: a call that finds
+/// another inside the hold gets `SlotBusy` (never a race on the current buffer or the queue),
+/// a latch that wins takes the buffer, and in the end nothing is leaked.
+#[test]
+fn the_calls_of_a_hold_race_each_other_and_the_main_side() {
+    loom::model(|| {
+        let s = SlotBuf::new(ElemKind::I64);
+        let hold = Arc::new(s.hold_audio().unwrap());
+        let (a, wa) = buffer(0);
+        let main = {
+            let s = Arc::clone(&s);
+            thread::spawn(move || {
+                a.write_witness(1);
+                s.publish(a).unwrap();
+                s.collect().unwrap();
+            })
+        };
+        let other = {
+            let hold = Arc::clone(&hold);
+            thread::spawn(move || {
+                // SAFETY: no compiled code in this model; the flag of the hold orders the calls.
+                if let Ok(Some(p)) = unsafe { hold.current_shared() } {
+                    assert_eq!(p.read_witness(), 1);
+                }
+            })
+        };
+        // SAFETY: as above.
+        let _ = unsafe { hold.latch() };
+        other.join().unwrap();
+        main.join().unwrap();
+        // SAFETY: as above; every other thread has finished.
+        // Every call through the hold has ended, so its flag is free again. The flags are taken
+        // with a compare-exchange: a swap is just as correct in C11 (a losing swap writes right
+        // after the winner's take, before its release), but loom 0.7 does not order a
+        // read-modify-write against later stores and reports the flag still taken.
+        assert!(
+            unsafe { hold.latch() }.is_ok(),
+            "the hold's flag stayed taken"
+        );
+        s.collect().unwrap();
+        drop(hold);
+        drop(s);
+        assert!(wa.upgrade().is_none(), "the buffer leaked");
+    });
+}

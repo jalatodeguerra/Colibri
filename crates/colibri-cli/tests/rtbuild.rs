@@ -607,6 +607,51 @@ fn nest(n: int) -> int {
         assert!(!dir.exists("o") && !dir.exists("p"));
     }
 
+    /// An interface of an imported module is named as the program writes it (`clap.Processor`);
+    /// the bare name works while it is unambiguous and is refused, with the qualified names, when
+    /// two modules declare it.
+    #[test]
+    fn an_interface_of_an_imported_module_is_named_with_its_module() {
+        let iface = "pub interface Processor { @realtime fn process(self, x: float) -> float }\n";
+        let imp = |m: &str, c: &str| {
+            format!(
+                "class {c} {{ k: float }}\nimpl {m}.Processor for {c} {{ @realtime fn process(self, x: float) -> float => x }}\n"
+            )
+        };
+        let one = format!("import clap\n{}", imp("clap", "A"));
+        let two = format!(
+            "import clap\nimport other\n{}{}",
+            imp("clap", "A"),
+            imp("other", "B")
+        );
+        let dir = Dir::new(
+            "qualified",
+            &[
+                ("one.colibri", &one),
+                ("two.colibri", &two),
+                ("clap.colibri", iface),
+                ("other.colibri", iface),
+            ],
+        );
+        let build = |prog: &str, name: &str| {
+            let spec = format!("{name}:process");
+            dir.colibri(&[prog, "--object", "o", "--pack", "p", "--implements", &spec])
+        };
+        for name in ["clap.Processor", "Processor"] {
+            let out = build("one.colibri", name);
+            assert!(out.status.success(), "{name}: {}", text(&out.stderr));
+        }
+        let out = build("two.colibri", "other.Processor");
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let out = build("two.colibri", "Processor");
+        assert_eq!(out.status.code(), Some(1));
+        let said = text(&out.stderr);
+        assert!(
+            said.contains("`clap.Processor`") && said.contains("`other.Processor`"),
+            "{said}"
+        );
+    }
+
     /// `@when(os == ..)` and `@when(arch == ..)` are decided for the object's target, not for
     /// the system the build runs on: the pack holds the target's files and settings, and so the
     /// program the host loads is the one that was compiled.

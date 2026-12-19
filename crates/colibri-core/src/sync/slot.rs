@@ -319,7 +319,11 @@ impl SlotBuf {
     /// succeeded, so a refusal loses nothing. Dropping the guard without [`Publishing::send`]
     /// publishes nothing.
     pub fn begin_publish(&self) -> Result<Publishing<'_>, SlotError> {
-        if self.main.swap(true, Ordering::Acquire) {
+        if self
+            .main
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotError::Busy(SlotBusy { main: true }));
         }
         let guard = Publishing { slot: self };
@@ -361,7 +365,11 @@ impl SlotBuf {
         if new.elem != self.elem {
             return Err(SlotError::Elem);
         }
-        if self.main.swap(true, Ordering::Acquire) {
+        if self
+            .main
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotError::Busy(SlotBusy { main: true }));
         }
         Ok(Publishing { slot: self }.send(new))
@@ -369,7 +377,11 @@ impl SlotBuf {
 
     /// Frees the buffers the audio side gave back; how many. Main side.
     pub fn collect(&self) -> Result<usize, SlotBusy> {
-        if self.main.swap(true, Ordering::Acquire) {
+        if self
+            .main
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: true });
         }
         let n = self.collect_held();
@@ -445,7 +457,11 @@ impl SlotBuf {
     /// [`SlotBuf::latch_raw`] for a caller that may share the audio side with another thread:
     /// the side is taken for the call, and `Err` says another call holds it.
     pub fn latch(&self) -> Result<bool, SlotBusy> {
-        if self.audio.swap(true, Ordering::Acquire) {
+        if self
+            .audio
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: false });
         }
         // SAFETY: the flag makes this the only user of the audio side, and its release below and
@@ -479,7 +495,11 @@ impl SlotBuf {
 
     /// [`SlotBuf::swapped_raw`] with the audio side taken for the call.
     pub fn swapped(&self) -> Result<bool, SlotBusy> {
-        if self.audio.swap(true, Ordering::Acquire) {
+        if self
+            .audio
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: false });
         }
         // SAFETY: the flag makes this the only user of the audio side.
@@ -488,12 +508,43 @@ impl SlotBuf {
         Ok(r)
     }
 
+    /// Takes the audio side for as long as the returned [`SlotHold`] lives: what an embedder that
+    /// runs compiled code on the slot does for the life of its activation (design 8.3). Every
+    /// checked audio-side call ([`SlotBuf::latch`], [`SlotBuf::swapped`],
+    /// [`SlotBuf::current_shared`], so the interpreter's `latch`, `current` and `swapped` of any
+    /// copy of the handle, on any thread) then fails [`SlotBusy`] instead of racing the code
+    /// that reads the buffer in place, while compiled code (which takes no flag) and the
+    /// holder's own [`SlotHold::latch`] are unaffected. The main side (`publish`, `collect`) is
+    /// not touched.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotBusy`] if the audio side is held already (by another hold) or a checked call is
+    /// inside it at this moment.
+    pub fn hold_audio(self: &Arc<Self>) -> Result<SlotHold, SlotBusy> {
+        if self
+            .audio
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(SlotBusy { main: false });
+        }
+        Ok(SlotHold {
+            slot: Arc::clone(self),
+            latching: AtomicBool::new(false),
+        })
+    }
+
     /// The current buffer, shared: one more owner of it, so that it outlives a latch that gives
     /// it back and a `collect` that frees it, for as long as the caller keeps this (what the
     /// interpreter's view does). `None` before the first latch. The audio side taken for the
     /// call. Dropping the returned `Arc` may free the buffer, on the dropping thread.
     pub fn current_shared(&self) -> Result<Option<Arc<Published>>, SlotBusy> {
-        if self.audio.swap(true, Ordering::Acquire) {
+        if self
+            .audio
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: false });
         }
         let p = self.cur.load(Ordering::Relaxed);
@@ -519,6 +570,107 @@ impl SlotBuf {
         let p = self.cur.load(Ordering::Relaxed);
         // SAFETY: `p` is the buffer `cur` owns; loom checks the read against the writes.
         (!p.is_null()).then(|| unsafe { (*p).read_witness() })
+    }
+}
+
+/// The audio side of a slot, held (see [`SlotBuf::hold_audio`]): released when this is dropped.
+///
+/// `Send + Sync`, so a host keeps it in its activation state and moves it to the audio thread.
+/// Leaking it (`mem::forget`) leaves the side held for ever, which is what a leaked activation
+/// wants: the buffer compiled code may still read stays unreachable to the interpreter.
+pub struct SlotHold {
+    slot: Arc<SlotBuf>,
+    /// Taken by each audio-side call of the hold for its duration, so two threads that call it at once get
+    /// [`SlotBusy`] and not a race.
+    latching: AtomicBool,
+}
+
+impl fmt::Debug for SlotHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SlotHold({})", self.slot.elem.name())
+    }
+}
+
+impl SlotHold {
+    /// The held slot. Its checked audio-side calls fail while this lives.
+    pub fn slot(&self) -> &Arc<SlotBuf> {
+        &self.slot
+    }
+
+    /// The audio side's latch, through the hold ([`SlotBuf::latch_raw`] with no per-call flag
+    /// on the slot's own, which this holds). `Err` when another call through this hold is inside
+    /// it.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the slot's audio side: no compiled code runs on the graph that holds the
+    /// slot while this call does (a latch gives the previous buffer back, and code that holds a
+    /// view of it would read freed memory once the main side collects it). That is, call it
+    /// only between entries, from the embedder's audio thread (or a thread ordered with it).
+    pub unsafe fn latch(&self) -> Result<bool, SlotBusy> {
+        self.with_audio(|slot| {
+            // SAFETY: the slot's audio flag is held by this value, so no checked call uses the
+            // side, and `latching` makes this the only call through the hold; the caller's
+            // contract keeps compiled code off the buffer.
+            unsafe { slot.latch_raw() }
+        })
+    }
+
+    /// [`SlotBuf::swapped`] through the hold. `Err` when another call through this hold is
+    /// inside it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`SlotHold::latch`]: only the audio side, between entries.
+    pub unsafe fn swapped(&self) -> Result<bool, SlotBusy> {
+        // SAFETY: as in `latch`; the caller's contract.
+        self.with_audio(|slot| unsafe { slot.swapped_raw() })
+    }
+
+    /// [`SlotBuf::current_shared`] through the hold. `Err` when another call through this hold
+    /// is inside it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`SlotHold::latch`]: only the audio side, between entries (the buffer's owner
+    /// moves only in a latch, which this call excludes through the hold's own flag).
+    pub unsafe fn current_shared(&self) -> Result<Option<Arc<Published>>, SlotBusy> {
+        self.with_audio(|slot| {
+            let p = slot.cur.load(Ordering::Relaxed);
+            if p.is_null() {
+                None
+            } else {
+                // SAFETY: `p` is the pointer of an `Arc<Published>` that `cur` owns; a buffer
+                // leaves `cur` only in a latch, which cannot run now (`latching` is ours).
+                unsafe {
+                    Arc::increment_strong_count(p);
+                    Some(Arc::from_raw(p))
+                }
+            }
+        })
+    }
+
+    /// Runs `f` with `latching` taken, so that two threads in the hold's calls get
+    /// [`SlotBusy`] and not a race; its release and the next acquire order the calls.
+    fn with_audio<R>(&self, f: impl FnOnce(&SlotBuf) -> R) -> Result<R, SlotBusy> {
+        // A compare-exchange, not a swap: a call that loses writes nothing, so the flag's last
+        // write is always the winner's release.
+        if self
+            .latching
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(SlotBusy { main: false });
+        }
+        let r = f(&self.slot);
+        self.latching.store(false, Ordering::Release);
+        Ok(r)
+    }
+}
+
+impl Drop for SlotHold {
+    fn drop(&mut self) {
+        self.slot.audio.store(false, Ordering::Release);
     }
 }
 

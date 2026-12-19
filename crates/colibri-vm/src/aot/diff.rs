@@ -35,10 +35,11 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use colibri_check::types::{BUFFER_TYPE, IntTy, SLICE_MUT_TYPE, SLICE_TYPE, Ty};
 use colibri_core::buf::{BufObj, ElemKind};
-use colibri_core::sync::{KIND_FLOAT, SyncHandle};
+use colibri_core::sync::{KIND_FLOAT, SlotHold, SyncHandle};
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{FAULT_NONE, fault_name};
 
@@ -333,13 +334,16 @@ impl Report {
 /// A NaN of one pattern, in place of every NaN of a loose comparison.
 const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
 
-struct Walk {
+struct Walk<'a> {
     loose: bool,
+    /// The holds of the activated graph's slots: read through them (the checked calls of a held
+    /// slot are busy).
+    holds: &'a [SlotHold],
     ids: HashMap<usize, u64>,
     out: Vec<u64>,
 }
 
-impl Walk {
+impl Walk<'_> {
     fn float(&mut self, f: f64) {
         self.out.push(if self.loose && f.is_nan() {
             CANONICAL_NAN
@@ -397,6 +401,7 @@ impl Walk {
         }
     }
 
+    #[allow(unsafe_code)]
     fn sync(&mut self, h: &SyncHandle) {
         self.out.extend([12, u64::from(h.kind())]);
         if let Some(c) = h.cell_arc() {
@@ -419,10 +424,16 @@ impl Walk {
         if let Some(sl) = h.slot_arc() {
             self.out.push(u64::from(sl.has_pending()));
             self.out.push(sl.returned() as u64);
-            self.out.push(u64::from(
-                sl.swapped().expect("no audio call is in progress"),
-            ));
-            match sl.current_shared().expect("no audio call is in progress") {
+            let hold = self.holds.iter().find(|x| Arc::ptr_eq(x.slot(), &sl));
+            let (swapped, current) = match hold {
+                // SAFETY: no compiled code runs while the runner compares (between calls), and
+                // the runner is the only user of the hold.
+                Some(x) => unsafe { (x.swapped(), x.current_shared()) },
+                None => (sl.swapped(), sl.current_shared()),
+            };
+            self.out
+                .push(u64::from(swapped.expect("no audio call is in progress")));
+            match current.expect("no audio call is in progress") {
                 Some(p) => {
                     let bytes = p.to_bytes();
                     self.out.extend([1, p.len() as u64]);
@@ -536,9 +547,10 @@ impl Walk {
 /// The state reachable from `roots`, as words: every field of every object, every element of
 /// every list and buffer, the cells of the handles, which of them are frozen, and which of them
 /// are the same node (aliasing). With `loose`, every NaN is one pattern.
-pub(super) fn graph_bits(roots: &[CoValue], loose: bool) -> Vec<u64> {
+pub(super) fn graph_bits(roots: &[CoValue], holds: &[SlotHold], loose: bool) -> Vec<u64> {
     let mut w = Walk {
         loose,
+        holds,
         ids: HashMap::new(),
         out: Vec::new(),
     };
@@ -704,7 +716,7 @@ impl Session {
             return true;
         };
         act.restore_guards();
-        let same = state_of(&self.a, loose) == state_of(&self.b, loose);
+        let same = state_of(&self.a, &[], loose) == state_of(&self.b, act.slots(), loose);
         self.b.clear();
         h.consts = std::ptr::null();
         act.deactivate(&mut h.machine);
@@ -858,7 +870,7 @@ fn same_outcome(a: &Outcome, b: &Outcome, loose: bool) -> bool {
             })
 }
 
-fn state_of(args: &[Option<Arg>], loose: bool) -> Vec<u64> {
+fn state_of(args: &[Option<Arg>], holds: &[SlotHold], loose: bool) -> Vec<u64> {
     let vals: Vec<CoValue> = args
         .iter()
         .flatten()
@@ -868,7 +880,7 @@ fn state_of(args: &[Option<Arg>], loose: bool) -> Vec<u64> {
             other => panic!("not a reference argument: {other:?}"),
         })
         .collect();
-    graph_bits(&vals, loose)
+    graph_bits(&vals, holds, loose)
 }
 
 /// One call on both sides. `Ok(true)` when it faulted in both, the same fault.
@@ -961,7 +973,11 @@ fn one_call(
             ),
         );
     }
-    let (sa, sb) = (state_of(&s.a, spec.loose), state_of(&s.b, spec.loose));
+    let holds = s.act.as_ref().map_or(&[][..], |a| a.slots());
+    let (sa, sb) = (
+        state_of(&s.a, &[], spec.loose),
+        state_of(&s.b, holds, spec.loose),
+    );
     r.states += usize::from(!sa.is_empty());
     if sa != sb {
         at(

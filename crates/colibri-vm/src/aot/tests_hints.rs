@@ -881,3 +881,123 @@ fn io_other(io: Io) -> int {
     let unknown = BudgetPolicy::default().unknown_trip;
     assert_eq!(hint(&x, "io_other"), h(unknown, 0, 0));
 }
+
+/// A local that is bound once, straight from an accessor, is the scale too: `let n = io.frames()`
+/// then `for i in 0..n`, and `let count = io.count()` then `while e < count`; and a `while` over
+/// the accessor itself. A `let mut` that is assigned again is not: it is as unknown as any value.
+#[test]
+fn a_local_bound_to_an_accessor_and_a_while_over_one_are_the_scales_too() {
+    const IO_BODY: &str = "@io @host class Io {}\nimpl Io {\n    @io(frames) fn frames(self) -> int\n    @io(event_count) fn count(self) -> int\n}\n";
+    const IO_SRC: &str = r#"
+@realtime
+fn let_frames(io: Io) -> int {
+    let n = io.frames()
+    let mut s = 0
+    for i in 0..n {
+        s += 1
+    }
+    return s
+}
+@realtime
+fn let_count_while(io: Io) -> int {
+    let count = io.count()
+    let mut e = 0
+    let mut s = 0
+    while e < count {
+        e += 1
+        s += 1
+    }
+    return s
+}
+@realtime
+fn while_over_accessor(io: Io) -> int {
+    let mut e = 0
+    let mut s = 0
+    while e < io.count() {
+        e += 1
+        s += 1
+    }
+    return s
+}
+@realtime
+fn let_mut_reassigned(io: Io, k: int) -> int {
+    let mut n = io.frames()
+    if k > 0 {
+        n = k
+    }
+    let mut s = 0
+    for i in 0..n {
+        s += 1
+    }
+    return s
+}
+@realtime
+fn let_mut_never_written(io: Io) -> int {
+    let mut n = io.frames()
+    let mut s = 0
+    for i in 0..n {
+        s += 1
+    }
+    return s
+}
+"#;
+    let roots = [
+        "let_frames",
+        "let_count_while",
+        "while_over_accessor",
+        "let_mut_reassigned",
+        "let_mut_never_written",
+    ];
+    let setup = Setup {
+        host: Some(host_env(IO_BODY)),
+        options: Options {
+            budget: true,
+            budget_policy: BudgetPolicy {
+                safety: 1,
+                ..BudgetPolicy::default()
+            },
+            ..Options::default()
+        },
+        ..Setup::default()
+    };
+    let x = Harness::build(&setup, IO_SRC, &roots).expect("compiles");
+    let unknown = BudgetPolicy::default().unknown_trip;
+    assert_eq!(hint(&x, "let_frames"), h(0, 1, 0));
+    assert_eq!(hint(&x, "let_count_while"), h(0, 0, 1));
+    assert_eq!(hint(&x, "while_over_accessor"), h(0, 0, 1));
+    // A reassigned `let mut` is unknown; one nobody writes again is as good as a `let`.
+    assert_eq!(hint(&x, "let_mut_reassigned"), h(unknown, 0, 0));
+    assert_eq!(hint(&x, "let_mut_never_written"), h(0, 1, 0));
+
+    // The scales are enough: each call at the largest frames and events runs to the end under
+    // exactly the budget its hint gives, and one step less faults.
+    let max_e = u32::try_from(BudgetPolicy::default().max_events).unwrap();
+    for (frames, events) in [(0u32, 0u32), (4096, 0), (0, max_e), (64, 8), (4096, max_e)] {
+        for (name, steps) in [
+            ("let_frames", u64::from(frames)),
+            ("let_count_while", u64::from(events)),
+            ("while_over_accessor", u64::from(events)),
+            ("let_mut_never_written", u64::from(frames)),
+        ] {
+            let budget = hint(&x, name).for_call(frames, events);
+            let call = x.prepare(name, &[Arg::Io(colibri_core::value::Value::Int(0))]);
+            let mut io = x.new_io();
+            io.frames = frames;
+            io.events.count = events;
+            io.budget = budget;
+            let out = x.run_prepared(&call, &mut io);
+            assert_eq!(io.fault.code, FAULT_NONE, "{name} {frames}/{events}");
+            assert!(!matches!(out, Outcome::Fault(_)), "{name}");
+            assert_eq!(out, Outcome::Int(i64::try_from(steps).unwrap()), "{name}");
+            assert!(io.budget >= 0, "{name} {frames}/{events}");
+            if steps > 0 {
+                let mut io = x.new_io();
+                io.frames = frames;
+                io.events.count = events;
+                io.budget = i64::try_from(steps).unwrap() - 1;
+                x.run_prepared(&call, &mut io);
+                assert!(faulted(&io), "{name} {frames}/{events}: one short");
+            }
+        }
+    }
+}
