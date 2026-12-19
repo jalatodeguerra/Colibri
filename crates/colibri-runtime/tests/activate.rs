@@ -27,6 +27,15 @@ fn make_bad() -> Bad {
     m[1] = 2
     return Bad { m: m }
 }
+interface Stage { fn step(self) -> int }
+impl Stage for Voice { fn step(self) -> int => 1 }
+fn make_stage() -> Stage {
+    let s: Stage = voice(1.0)
+    return s
+}
+struct Pair { a: int }
+fn make_pair() -> Pair => Pair { a: 1 }
+fn through_stage(s: Stage) -> int => s.step()
 fn grab_make() { grab(make()) }
 fn grab_make_bad() { grab(make_bad()) }
 fn drops_seen() -> int { return drops }
@@ -121,6 +130,27 @@ mod activation {
             drops(&mut vm),
             1,
             "deactivate frees the graph, here, and its `Drop` ran"
+        );
+    }
+
+    /// A class value comes out of a call as a `Value` with no host function to hand it to, and
+    /// goes to `activate`; an interface value is accepted the same way, and only as a result.
+    #[test]
+    fn a_class_result_is_taken_with_get_fn_and_activated() {
+        let (mut vm, _slot) = vm();
+        let make = vm.get_fn::<(), colibri::Value>("make").unwrap();
+        vm.get_fn::<(), colibri::Value>("make_stage").unwrap();
+        let root = make.call(&mut vm, ()).unwrap();
+        let act = vm.activate(root).expect("the graph is clean");
+        assert!(act.stats().nodes >= 5, "{:?}", act.stats());
+        vm.deactivate(act);
+        assert_eq!(drops(&mut vm), 1);
+        // A struct and an int are not objects, and an argument is never taken as a `Value`.
+        assert!(vm.get_fn::<(), colibri::Value>("make_pair").is_err());
+        assert!(vm.get_fn::<(), colibri::Value>("answer").is_err());
+        assert!(
+            vm.get_fn::<(colibri::Value,), i64>("through_stage")
+                .is_err()
         );
     }
 

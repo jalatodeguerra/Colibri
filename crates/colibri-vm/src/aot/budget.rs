@@ -711,9 +711,7 @@ impl Ctx<'_, '_> {
         let mut q = pc;
         while q > head {
             q -= 1;
-            if self.an.states[q].is_none() {
-                return None;
-            }
+            self.an.states[q].as_ref()?;
             let (a, b, incl) = match self.an.code[q] {
                 Op::LtI { d, a, b } if d == r => (a, b, false),
                 Op::LeI { d, a, b } if d == r => (a, b, true),
