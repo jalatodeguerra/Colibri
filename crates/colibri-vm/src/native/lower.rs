@@ -1817,7 +1817,14 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             Op::NegF { d, a } => {
                 let x = self.use_f(a);
-                let r = self.b.ins().fneg(x);
+                // A flip of the sign bit, NaNs included, as the interpreter's `-x`: a `bxor` with
+                // `-0.0`, not `fneg`, for the reason of `aot/lower.rs::float_neg`. Cranelift's
+                // optimiser rewrites `fmul(fneg x, fneg y)` to `fmul(x, y)`, the same number but
+                // not the same sign of a NaN product, and that sign reaches the host (a host
+                // function's `float`, the `f64` a call returns) and C (`copysign` through an
+                // `extern` block). It is the same `xorpd` (x86-64) or `eor` (aarch64) as `fneg`.
+                let sign = self.b.ins().f64const(-0.0);
+                let r = self.b.ins().bxor(x, sign);
                 self.def_f(d, r);
             }
             Op::LtF { d, a, b }
@@ -2178,10 +2185,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     Mem,
                 }
                 let plan = match self.an.chunk.sites.get(usize::from(site)) {
-                    Some(Site::Range { lo, hi, inclusive })
-                        if (lo.is_some() || hi.is_some())
-                            && lo.as_ref().is_none_or(|l| matches!(l, Lit::Int(_)))
-                            && hi.as_ref().is_none_or(|l| matches!(l, Lit::Int(_))) =>
+                    Some(Site::Range {
+                        lo, hi, inclusive, ..
+                    }) if (lo.is_some() || hi.is_some())
+                        && lo.as_ref().is_none_or(|l| matches!(l, Lit::Int(_)))
+                        && hi.as_ref().is_none_or(|l| matches!(l, Lit::Int(_))) =>
                     {
                         let lo_v = match lo {
                             Some(Lit::Int(x)) => Some(*x),

@@ -33,7 +33,9 @@ impl Machine {
                 Ok(lit_matches(lit, &fiber.regs[base + usize::from(r)]))
             }
             Op::TestRange { r, site } => {
-                let Some(Site::Range { lo, hi, inclusive }) = chunk.sites.get(usize::from(site))
+                let Some(Site::Range {
+                    lo, hi, inclusive, ..
+                }) = chunk.sites.get(usize::from(site))
                 else {
                     return Err(self.internal(fiber, span, "a range pattern without its site"));
                 };

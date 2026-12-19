@@ -3216,3 +3216,59 @@ fn math_instructions_leave_native_code_cleanly() {
     let (a, _) = compare_auto(MATH_LOOP, None, 10_000);
     assert_eq!(a.stdout, off.stdout);
 }
+
+/// Range patterns on every integer type, native against the interpreter: a `u64` above `i64::MAX`
+/// is above a small bound, a negative `int` is below one, and the open and exclusive forms.
+#[test]
+fn range_patterns_match_the_interpreters_on_every_integer_type() {
+    let src = "fn big(x: u64) -> int {
+    match x {
+        0..=9 => { return 1 }
+        10..9223372036854775808 => { return 2 }
+        9223372036854775808..=18446744073709551614 => { return 3 }
+        _ => { return 4 }
+    }
+}
+fn open_u(x: u64) -> int {
+    match x {
+        ..5 => { return 1 }
+        5..=7 => { return 2 }
+        8.. => { return 3 }
+        _ => { return 0 }
+    }
+}
+fn small(x: i8) -> int {
+    match x {
+        ..-100 => { return 1 }
+        -100..=-1 => { return 2 }
+        0..50 => { return 3 }
+        50..=127 => { return 4 }
+        _ => { return 0 }
+    }
+}
+fn wide(x: int) -> int {
+    match x {
+        ..=-1 => { return 1 }
+        0..10 => { return 2 }
+        10.. => { return 3 }
+        _ => { return 0 }
+    }
+}
+fn main() {
+    let mut a = 0
+    for i in 0..400 {
+        let u = u64(i)
+        a += big(u) + big(u64(18446744073709551615) - u) + big(u64(9223372036854775808) + u)
+        a += open_u(u % u64(12)) + open_u(u64(18446744073709551615) - u)
+        a += small(i8(i % 256 - 128)) + wide(i - 200) + wide(i * 20000000000000000 - 4000000000000000000)
+    }
+    print(a)
+}
+";
+    // A `u64` match gives the frame back to the interpreter now and then (as a literal `u64`
+    // pattern does), so what is asserted is that native code ran and that the output is the same.
+    let (o, stats) = compare(src, None, 10_000);
+    assert_eq!(o.panic, None);
+    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
+    compare_auto(src, None, 10_000);
+}

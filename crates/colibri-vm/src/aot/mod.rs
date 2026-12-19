@@ -200,8 +200,8 @@
 //! the width and the sign are in each operation (`lower::int`), which checks the range of its
 //! result as the interpreter does. An `f32` is a single-precision machine value, at
 //! `value.narrow` in a field or an element. A root's parameter of a narrow type is an `i64` from
-//! the host and is checked at the entry (`CONVERT`). Host shims take and return only `int`,
-//! `float` and `bool`.
+//! the host and is checked at the entry (`CONVERT`), and so is a `bool` parameter that is not 0 or
+//! 1. Host shims take and return only `int`, `float` and `bool`.
 //!
 //! Not yet (M2 and later): string values (the messages of a `panic` and an `assert` are the only
 //! strings), and `==`/`is`/`hash` of handles.
@@ -584,7 +584,7 @@ pub struct Options {
     /// [`promote`]). On by default; the tests switch it off to have the unpromoted code to
     /// compare with, and `colibri build-rt --no-promote` does. A build option: the bytes of the
     /// object differ with it, so it is in the program hash ([`Options::build_options`]). Hook
-    /// mode ([`Options::tsan`]) never promotes, whatever this says.
+    /// mode ([`Options::tsan`]) never promotes, whatever this says, and records it as off.
     pub promote: bool,
     /// Hook mode for ThreadSanitizer (design 7.6, row 14): every compiled function calls
     /// `__tsan_func_entry` (with its return address) first and `__tsan_func_exit` before every
@@ -632,13 +632,19 @@ impl Options {
     /// The options that go into the program hash and the object record (design 7.2): every one
     /// that changes the bytes of the object or what its code means. Hook mode is one of them, so
     /// a hook-mode object records a different hash from a production one with no masking; the
-    /// stack and limit options that only decide whether the build is refused are not.
+    /// stack and limit options that only decide whether the build is refused are not. The record
+    /// says what ran, not what was asked: `promote` is recorded as `promote && !tsan`, because
+    /// hook mode skips the pass. (A hook-mode object made before this has `promote` set and a
+    /// hash that covers it; it still decodes and checks against its own record, and is a test
+    /// object that is rebuilt with the tests, so its hash changing is no compatibility concern.)
     pub fn build_options(&self) -> BuildOptions {
         BuildOptions {
             budget: self.budget,
             vectorize: self.vectorize,
             inline: self.inline,
-            promote: self.promote,
+            // What ran: hook mode never promotes, so two hook-mode builds that differ only in
+            // `promote` are the same code and record the same options and hash.
+            promote: self.promote && !self.tsan,
             tsan: self.tsan,
             rt_audit: self.rt_audit,
             runtime_stack: self.runtime_stack,
@@ -1080,16 +1086,18 @@ pub fn compile_with<M: Module>(
                 &sites,
             );
             let mut pi = 1;
-            // The parameters of a type narrower than 64 bits, which the host passes as an `i64`.
+            // The parameters whose type has fewer values than its machine word: the integer types
+            // narrower than 64 bits (an `i64` the host passes), and `bool` (`None`, a byte).
             let mut narrow = Vec::new();
             for (i, p) in an.params.iter().enumerate() {
                 let n = lower::cl_types(p).len();
                 em.bind_param(i as u16, p, &params[pi..pi + n]);
-                if let Some(colibri_check::types::Ty::Int(t)) =
-                    prog.fns[f.0 as usize].sig.params.get(i)
-                    && t.bits() < 64
-                {
-                    narrow.push((*t, params[pi]));
+                match prog.fns[f.0 as usize].sig.params.get(i) {
+                    Some(colibri_check::types::Ty::Int(t)) if t.bits() < 64 => {
+                        narrow.push((Some(*t), params[pi]));
+                    }
+                    Some(colibri_check::types::Ty::Bool) => narrow.push((None, params[pi])),
+                    _ => {}
                 }
                 pi += n;
             }
@@ -1102,7 +1110,10 @@ pub fn compile_with<M: Module>(
             em.tsan_entry();
             if roots.contains(&f) {
                 for (t, v) in narrow {
-                    em.check_root_param(t, v);
+                    match t {
+                        Some(t) => em.check_root_param(t, v),
+                        None => em.check_root_bool(v),
+                    }
                 }
             }
             #[cfg(test)]

@@ -687,10 +687,11 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 self.set(d, r);
             }
             Ins::NegF { d, a } => {
+                // A flip of the sign bit of the register's 64 bits, NaNs included, as the
+                // interpreter's `-x`; not `fneg`, which Cranelift's optimiser may drop from
+                // `fmul(fneg x, fneg y)` (see `aot/lower.rs::float_neg`).
                 let x = self.reg(a);
-                let x = self.f(x);
-                let r = self.b.ins().fneg(x);
-                let r = self.bits(r);
+                let r = self.b.ins().bxor_imm_s(x, i64::MIN);
                 self.set(d, r);
             }
             Ins::LtF { d, a, b }
@@ -1524,6 +1525,14 @@ mod tests {
             true,
         ),
         (Builtin::ListMap, "[1.5].map(fn(x) => -x)", L::Floats, true),
+        // `fneg x * fneg y` is `x * y` to Cranelift's optimiser, but not for the sign of a NaN.
+        // (The registers of a leaf are `i64`s, so the rewrite never matched here; this pins it.)
+        (
+            Builtin::ListMap,
+            "[1.5].map(fn(x) => (-x) * (-x))",
+            L::Floats,
+            true,
+        ),
         (
             Builtin::ListMap,
             "[1.5].map(fn(x) => x + x * x - 1.0)",

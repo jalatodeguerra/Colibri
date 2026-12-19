@@ -1,8 +1,9 @@
 //! A differential fuzzer for the native tier: generated programs (scalar code, and lists,
 //! strings, structs, classes, closures, maps and tuples; the generator is `native_gen/mod.rs`, which the
 //! coverage-guided `native_diff` target of `fuzz/` uses too) run in the interpreter and as native
-//! code, and must agree on everything a program can see: the output, the panic, its trace and the
-//! steps used. Each program also runs under a few exit stresses and with budgets that cut it.
+//! code, and must agree on everything a program can see: the output, the panic, its trace, the
+//! bits of the floats a host function gets (`observe`) and the steps used. Each program also runs
+//! under a few exit stresses and with budgets that cut it.
 //!
 //! The run is short by default (it is part of the test suite). For a longer one:
 //! `COLIBRI_NATIVE_FUZZ_ITERS=5000 COLIBRI_NATIVE_FUZZ_SEED=7 cargo test -p colibri-vm

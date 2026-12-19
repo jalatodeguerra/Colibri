@@ -340,7 +340,9 @@ impl Chunk {
             ),
             Some(Site::Name(n)) => format!("{n:?}"),
             Some(Site::Lit(l)) => format!("{l:?}"),
-            Some(Site::Range { lo, hi, inclusive }) => {
+            Some(Site::Range {
+                lo, hi, inclusive, ..
+            }) => {
                 format!("{lo:?}{}{hi:?}", if *inclusive { "..=" } else { ".." })
             }
             Some(Site::Unsupported(what)) => what.clone(),

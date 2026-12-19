@@ -659,3 +659,247 @@ fn inner(a: u8) -> int {
         h.check("outer", &[Arg::Int(x)]);
     }
 }
+
+/// A root's `bool` parameter is a byte from the host, and compiled code takes it to be 0 or 1:
+/// `!b` flips the low bit (`!2` would be 3, true), and `b == c` compares bytes (a byte stored
+/// into a field is a `bool` that the host reads). Any other byte is the `CONVERT`
+/// fault at the entry, on the function's first line, before any of that. A callee is not checked
+/// (its caller passes a valid `bool`).
+#[test]
+fn a_bool_root_parameter_other_than_0_and_1_is_a_fault_at_the_entry() {
+    let src = "\
+fn flip(a: bool, n: int) -> int {
+    if !a { return n }
+    return n + 1
+}
+fn same(a: bool, b: bool) -> bool {
+    return a == b
+}
+fn outer(x: int) -> bool {
+    return inner(x > 0)
+}
+fn inner(a: bool) -> bool {
+    return !a
+}
+";
+    let mut h = Harness::new(src, &["flip", "same", "outer"]);
+    let fault = |h: &Harness, name: &str, args: &[Arg]| match h.run_compiled(name, args).0 {
+        Outcome::Fault(o) => (o.code, o.function, o.line),
+        other => panic!("{name}({args:?}): {other:?}"),
+    };
+    // Valid bools: the interpreter's result.
+    for a in [false, true] {
+        h.check("flip", &[Arg::Bool(a), Arg::Int(5)]);
+        for b in [false, true] {
+            h.check("same", &[Arg::Bool(a), Arg::Bool(b)]);
+        }
+    }
+    for x in [-1, 0, 1] {
+        h.check("outer", &[Arg::Int(x)]);
+    }
+    // A byte that is no bool: a fault, wherever the parameter is and whatever it is used for.
+    for bad in [2, 3, 0x80, 0xff] {
+        let raw = Arg::Int(bad);
+        assert_eq!(
+            fault(&h, "flip", &[raw.clone(), Arg::Int(5)]),
+            (FAULT_CONVERT, "flip".to_string(), 1),
+            "flip({bad})"
+        );
+        assert_eq!(
+            fault(&h, "same", &[Arg::Bool(true), raw.clone()]),
+            (FAULT_CONVERT, "same".to_string(), 5),
+            "same(true, {bad})"
+        );
+        assert_eq!(
+            fault(&h, "same", &[raw, Arg::Bool(true)]),
+            (FAULT_CONVERT, "same".to_string(), 5),
+            "same({bad}, true)"
+        );
+    }
+}
+
+/// The range patterns of a `match` (`a..b`, `a..=b`, `..b`, `..=b`, `a..`) on every integer type,
+/// compiled against the interpreter, on the values around each bound and at the ends of the type.
+/// A `u64` register holds its 64 bits, so the compare is unsigned: a value above `i64::MAX` is
+/// above a small bound (a signed compare would call it negative and below it).
+#[test]
+fn range_patterns_match_what_the_interpreter_matches_on_every_integer_type() {
+    let mut types = vec![("int", IntTy::I64)];
+    types.extend(NARROW);
+    let mut checked = 0;
+    for (t, ty) in types {
+        let (min, max) = (ty.min(), ty.max());
+        let third = (max - min) / 3;
+        let (a, b) = (min + third, min + 2 * third);
+        // Every form, with bounds in the middle and at the ends of the type.
+        let mut ranges: Vec<String> = Vec::new();
+        for (lo, hi) in [
+            (a, b),
+            (min, max),
+            (min, min + 1),
+            (max - 1, max),
+            (a, a + 1),
+        ] {
+            ranges.push(format!("{lo}..{hi}"));
+            ranges.push(format!("{lo}..={hi}"));
+        }
+        for x in [a, min, min + 1, max - 1, max, 0, 1, 5] {
+            let x = x.clamp(min, max);
+            ranges.push(format!("..{x}"));
+            ranges.push(format!("..={x}"));
+            ranges.push(format!("{x}.."));
+        }
+        // `..` of a bound that makes the exclusive range empty (`..min`) is an error of the
+        // checker, so it is left out; the ones that are not empty stay.
+        ranges.retain(|r| {
+            !(r.starts_with("..") && !r.starts_with("..=") && r[2..] == min.to_string())
+        });
+        let mut src = String::new();
+        for (i, r) in ranges.iter().enumerate() {
+            src.push_str(&format!(
+                "fn r{i}(x: {t}) -> int {{\n    match x {{\n        {r} => {{ return 1 }}\n        _ => {{ return 0 }}\n    }}\n}}\n"
+            ));
+        }
+        let names: Vec<String> = (0..ranges.len()).map(|i| format!("r{i}")).collect();
+        let roots: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut h = Harness::new(&src, &roots);
+        let mut values: Vec<i128> = vec![
+            min,
+            min + 1,
+            max - 1,
+            max,
+            0,
+            1,
+            2,
+            4,
+            5,
+            6,
+            7,
+            99,
+            100,
+            101,
+        ];
+        for k in [a, b] {
+            values.extend([k - 1, k, k + 1]);
+        }
+        values.extend([max / 2, max / 2 + 1, min / 2]);
+        values.retain(|v| (min..=max).contains(v));
+        values.sort_unstable();
+        values.dedup();
+        for name in &names {
+            for &v in &values {
+                let arg = if ty == IntTy::U64 {
+                    Arg::U64(v as u64)
+                } else {
+                    Arg::Int(v as i64)
+                };
+                h.check(name, &[arg]);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 5000, "{checked}");
+}
+
+/// Ranges among other arms: the first arm that matches wins, a binding with a range (`1..=9 as n`)
+/// and a guard see the value, an or-pattern of ranges, and an arm after a range that did not match.
+#[test]
+fn range_arms_mix_with_literals_bindings_guards_and_or_patterns() {
+    let src = "\
+fn grade(x: int) -> int {
+    match x {
+        ..0 => { return -1 }
+        0 => { return 0 }
+        1..=9 => { return 1 }
+        10..100 => { return 2 }
+        100..=199 as n => { return n }
+        200..=300 | 400.. => { return 3 }
+        301..400 => { return 4 }
+        _ => { return 5 }
+    }
+}
+fn guarded(x: u8, odd: bool) -> int {
+    match x {
+        0..=127 if odd => { return 1 }
+        0..=127 => { return 2 }
+        _ => { return 3 }
+    }
+}
+fn big(x: u64) -> int {
+    match x {
+        0..=9 => { return 1 }
+        10..=9223372036854775807 => { return 2 }
+        9223372036854775808..=18446744073709551614 => { return 3 }
+        _ => { return 4 }
+    }
+}
+fn looped(n: int) -> int {
+    let mut a = 0
+    for i in 0..n {
+        match i % 7 {
+            0..=1 => { a += 1 }
+            2..5 => { a += 10 }
+            _ => { a += 100 }
+        }
+    }
+    return a
+}
+";
+    let mut h = Harness::new(src, &["grade", "guarded", "big", "looped"]);
+    for x in [
+        i64::MIN,
+        -5,
+        -1,
+        0,
+        1,
+        9,
+        10,
+        99,
+        100,
+        150,
+        199,
+        200,
+        201,
+        300,
+        301,
+        350,
+        399,
+        400,
+        401,
+        i64::MAX,
+    ] {
+        h.check("grade", &[Arg::Int(x)]);
+    }
+    for x in 0..=255 {
+        for odd in [false, true] {
+            h.check("guarded", &[Arg::Int(x), Arg::Bool(odd)]);
+        }
+    }
+    for x in [
+        0,
+        9,
+        10,
+        i64::MAX as u64,
+        i64::MAX as u64 + 1,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        h.check("big", &[Arg::U64(x)]);
+    }
+    for n in [0, 1, 7, 50] {
+        h.check("looped", &[Arg::Int(n)]);
+    }
+}
+
+/// A range of `char`s is still refused (`char` has no compiled form), at the parameter that holds
+/// it and with that reason, not as a range pattern.
+#[test]
+fn a_char_range_pattern_is_refused_for_its_type() {
+    let src = "fn f(c: char) -> int {\n    match c {\n        'a'..='z' => { return 1 }\n        _ => { return 0 }\n    }\n}\n";
+    let r = super::tests::refusal(src, "f");
+    assert_eq!((r.function.as_str(), r.line), ("f", 1), "{r}");
+    assert!(
+        r.reason.contains("no compiled form for the type char"),
+        "{r}"
+    );
+}

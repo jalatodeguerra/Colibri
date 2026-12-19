@@ -9,6 +9,7 @@ use colibri_check::hir::Program;
 use colibri_check::package::{Entry, LoadOptions, MemoryFs};
 use colibri_check::{CheckOptions, DEFAULT_STACK_BUDGET, HostEnv};
 use colibri_core::prelude::*;
+use colibri_core::value::Value;
 use colibri_syntax::SourceMap;
 
 use crate::compile::{CompileEnv, compile_body};
@@ -28,6 +29,11 @@ pub struct Outcome {
     pub trace: Vec<(String, u32)>,
     /// The labels of the class objects destroyed, in order (when `Options::trace_drops`).
     pub drops: Vec<String>,
+    /// The bits (`f64::to_bits`: sign and NaN payload included) of every float the program gave
+    /// to `observe(x: float)`, in order (when `Options::observe_floats`). What `print` shows of a
+    /// NaN is the same for every NaN; a host function reads the bits.
+    #[doc(hidden)] // testing only, no stability promise
+    pub floats: Vec<u64>,
     /// The program did not compile: `panic` holds the diagnostics.
     pub compile_error: bool,
     /// The budget steps the last entry (`main`, else the module) used, grace included.
@@ -55,6 +61,11 @@ pub struct Options {
     /// The instruction budget of the run (`None`: unlimited).
     pub instruction_budget: Option<u64>,
     pub trace_drops: bool,
+    /// Give the program a host function `observe(x: float)` that logs the bits of `x` in
+    /// `Outcome::floats`: the way a test of the native tier sees a float as a host (or a C
+    /// function) would, which `print` hides (a NaN prints the same whatever its sign).
+    #[doc(hidden)] // testing only, no stability promise
+    pub observe_floats: bool,
     /// Never run a closure built-in in a native loop: the prelude's code does every call, as it
     /// did before leaf closures got their own loops (for tests that compare the two).
     #[doc(hidden)] // testing only, no stability promise
@@ -89,6 +100,7 @@ impl Default for Options {
             max_call_depth: 10_000,
             instruction_budget: None,
             trace_drops: false,
+            observe_floats: false,
             no_leaf: false,
             safepoint_slice: None,
             debug: false,
@@ -235,7 +247,19 @@ pub fn run_source_native(
     options: &Options,
     mode: Option<crate::machine::NativeMode>,
 ) -> Outcome {
-    let (program, sources) = match check_source(src) {
+    let floats: Rc<RefCell<Vec<u64>>> = Rc::default();
+    let checked = if options.observe_floats {
+        let body = "fn observe(x: float)\n";
+        let text = format!(
+            "{}\n{body}",
+            colibri_check::host::header_line("host", &colibri_check::host::body_hash(body), &[])
+        );
+        let env = HostEnv::from_text(&text).expect("the interface of `observe` parses");
+        check_source_against(src, DEFAULT_STACK_BUDGET, &env)
+    } else {
+        check_source(src)
+    };
+    let (program, sources) = match checked {
         Ok(ok) => ok,
         Err(errors) => {
             let o = Outcome {
@@ -276,6 +300,24 @@ pub fn run_source_native(
             .want_safepoints(colibri_core::safepoint::SafepointKind::Profiler, every);
     }
     machine.load(&program);
+    if options.observe_floats {
+        let id = program
+            .host_fns
+            .iter()
+            .position(|h| h.name == "observe" || h.name.ends_with(".observe"))
+            .expect("the program has `observe`");
+        let log = Rc::clone(&floats);
+        machine.set_host_fn(
+            colibri_check::hir::HostFnId(id as u32),
+            Rc::new(move |_m, _f, args| {
+                let Value::Float(x) = &args[0] else {
+                    unreachable!("`observe` takes a float")
+                };
+                log.borrow_mut().push(x.to_bits());
+                Ok(Value::Unit)
+            }),
+        );
+    }
     if options.profile {
         machine.start_profile(crate::profile::ProfileWeight::Steps);
     }
@@ -327,6 +369,7 @@ pub fn run_source_native(
         panic,
         trace,
         drops,
+        floats: floats.take(),
         compile_error: false,
         steps,
         leaf_runs,

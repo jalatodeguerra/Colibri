@@ -2496,6 +2496,10 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         ("scalar_control_flow", "row_scalar_control_flow"),
         ("match_bool", "row_match_on_bools_and_ints"),
         (
+            "match_int_ranges",
+            "range_patterns_match_what_the_interpreter_matches_on_every_integer_type",
+        ),
+        (
             "return_early",
             "row_return_early_and_calls_between_compiled_functions",
         ),

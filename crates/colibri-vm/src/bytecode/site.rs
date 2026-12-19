@@ -88,11 +88,14 @@ pub enum Site {
     Operator(Box<OperatorSite>),
     /// A literal pattern.
     Lit(Lit),
-    /// A range pattern; a missing bound is open.
+    /// A range pattern; a missing bound is open. `unsigned`: the scrutinee is a `u64` (its
+    /// register holds the 64 bits, so compiled code must compare them unsigned; the bounds are
+    /// the literals as the checker left them, a non-negative `Lit::Int` or a `Lit::U64`).
     Range {
         lo: Option<Lit>,
         hi: Option<Lit>,
         inclusive: bool,
+        unsigned: bool,
     },
     Unsupported(String),
     /// `go`: the callee and how many values the window holds (a group first, when there is one).

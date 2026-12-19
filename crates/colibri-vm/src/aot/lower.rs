@@ -48,7 +48,9 @@ use super::ConstSite;
 use super::contract::Contract;
 use super::fold::Folded;
 use super::host::{self, Conv, IntrinsicCall, Lowering, MathHost};
-use super::kinds::{Eff, FnInfo, Handle, Kind, Refusal, Reg, RingElem, Slot, ring_fields};
+use super::kinds::{
+    Eff, FnInfo, Handle, Kind, RangeTest, Refusal, Reg, RingElem, Slot, ring_fields,
+};
 use crate::bytecode::{BufKind, Op, SyncKind};
 
 /// The Cranelift types of the machine values of a value of `k`: none for `()`, three for a
@@ -2437,6 +2439,61 @@ impl<'a, 'b> Em<'a, 'b> {
                 };
                 let (pass, fail) = (self.block(eff.succs[0]), self.block(eff.succs[1]));
                 self.b.ins().brif(c, pass, &[], fail, &[]);
+                return Ok(true);
+            }
+            Op::TestRange { r, site } => {
+                // `lo <= x` and `x < hi` (`x <= hi` for `..=`), each end that is there, as the
+                // interpreter's `range_matches`: signed for the types whose register holds the
+                // value (`i64` and every narrower type, in the register form), unsigned for a
+                // `u64`, whose register holds its 64 bits. Both are exact: the bounds the checker
+                // lets through are in the scrutinee's type.
+                let x = self.get(st, r);
+                let RangeTest {
+                    lo,
+                    hi,
+                    inclusive,
+                    unsigned,
+                } = self.an.test_range(site)?;
+                let bound = |l: &Lit| match l {
+                    Lit::Int(i) => Ok(*i),
+                    Lit::U64(u) => Ok(*u as i64),
+                    other => Err(format!("a range pattern on the literal {other:?}")),
+                };
+                let (above, below) = if unsigned {
+                    (
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        if inclusive {
+                            IntCC::UnsignedLessThanOrEqual
+                        } else {
+                            IntCC::UnsignedLessThan
+                        },
+                    )
+                } else {
+                    (
+                        IntCC::SignedGreaterThanOrEqual,
+                        if inclusive {
+                            IntCC::SignedLessThanOrEqual
+                        } else {
+                            IntCC::SignedLessThan
+                        },
+                    )
+                };
+                let mut hit = None;
+                for (end, cc) in [(lo, above), (hi, below)] {
+                    let Some(end) = end else { continue };
+                    let k = self.b.ins().iconst(I64, bound(end)?);
+                    let c = self.b.ins().icmp(cc, x, k);
+                    hit = Some(match hit {
+                        Some(h) => self.b.ins().band(h, c),
+                        None => c,
+                    });
+                }
+                // `..` alone is a wildcard, which the checker does not make a range.
+                let Some(hit) = hit else {
+                    return Err("a range pattern with no bound".into());
+                };
+                let (pass, fail) = (self.block(eff.succs[0]), self.block(eff.succs[1]));
+                self.b.ins().brif(hit, pass, &[], fail, &[]);
                 return Ok(true);
             }
             Op::Call { d, base, site } => {

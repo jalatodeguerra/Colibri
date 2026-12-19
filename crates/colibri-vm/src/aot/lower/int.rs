@@ -49,6 +49,19 @@ impl Em<'_, '_> {
         self.fault_branch(bad, blk, &[]);
     }
 
+    /// At the entry of a root, next to [`Em::check_root_param`]: a `bool` parameter is a byte
+    /// that the host passes, and a byte other than 0 and 1 (which a Rust or C `bool` cannot be,
+    /// so a host that builds one has broken its own contract) is the `CONVERT` fault on the line
+    /// of the function's declaration. Compiled code takes the byte to be 0 or 1: `!b` flips the
+    /// low bit (so `!2` is `3`, true), `b == true` compares the byte, and a store puts the byte
+    /// in a field, where the host reads a `bool` that is invalid Rust. One compare and branch per
+    /// `bool` parameter of a root; a call from compiled code passes a valid one.
+    pub fn check_root_bool(&mut self, x: Value) {
+        let bad = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, x, 1);
+        let blk = self.fault_block(FAULT_CONVERT, self.an.decl_line);
+        self.fault_branch(bad, blk, &[]);
+    }
+
     /// `x` reduced to `ty` by wrapping around (two's complement), in the register form of `ty`.
     pub(super) fn wrap_to(&mut self, ty: IntTy, x: Value) -> Value {
         let small = match ty.bits() {
