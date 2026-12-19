@@ -526,11 +526,18 @@ fn a_held_audio_side_refuses_every_checked_audio_call_and_not_the_main_side() {
     );
     // The main side is the host's and stays open; the hold's own latch works.
     assert_eq!(s.collect(), Ok(0));
-    assert_eq!(hold.latch(), Ok(true));
+    // SAFETY: no compiled code in this test.
+    assert_eq!(unsafe { hold.latch() }, Ok(true));
     let (p, _) = ints(3, 2);
     s.publish(p).unwrap();
-    assert_eq!(hold.latch(), Ok(true));
+    // SAFETY: no compiled code in this test.
+    assert_eq!(unsafe { hold.latch() }, Ok(true));
     assert_eq!(s.collect(), Ok(1));
+    // SAFETY: as above.
+    unsafe {
+        assert_eq!(hold.swapped(), Ok(true));
+        assert!(hold.current_shared().unwrap().is_some());
+    }
     drop(hold);
     assert_eq!(s.swapped(), Ok(true));
     assert!(s.current_shared().unwrap().is_some());

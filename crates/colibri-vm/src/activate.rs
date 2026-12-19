@@ -247,6 +247,12 @@ pub enum Reason {
     /// slot in its graph, or by a call inside it at this moment. Activation holds the audio side
     /// of every slot of the graph until `deactivate` (design 8.3), so that a copy of the handle
     /// outside the graph cannot latch, read or collect under compiled code.
+    ///
+    /// The flag cannot tell the two causes apart. A refusal because **a checked call is inside
+    /// the side** (another thread in the middle of `latch`, `current` or `swapped` on a copy of
+    /// the handle) is transient: a retry a moment later may succeed. One because **another
+    /// activation holds it** lasts until that activation is deactivated (two live activations
+    /// never share a slot).
     SlotInUse,
     /// A `BufferSlot` of another element type than the declared one.
     WrongSlotElem { expected: String, found: String },
@@ -1602,7 +1608,8 @@ impl Activation {
     /// `current` and `swapped` on any copy of the handle that is not in the graph, a stashed
     /// module global, the host's own [`SlotBuf::latch`]) fail busy, so that nothing but the audio
     /// thread's compiled code reads the current buffer and nothing can latch it away and
-    /// collect it under that code. The latch of the audio side is [`SlotHold::latch`]. A slot
+    /// collect it under that code. The audio side's calls are those of [`SlotHold`] (`unsafe`: only
+    /// between entries, never while compiled code runs on the graph). A slot
     /// that is in two graphs is held by the first activation, and the second is refused
     /// ([`Reason::SlotInUse`]). A token that is dropped without `deactivate` (it leaks the
     /// graph) leaves the sides held.

@@ -64,6 +64,13 @@ const COUNT = -seven()
 let ON = true
 "#;
 
+/// The audio side's latch of the graph's slots: these tests call it between entries, with no
+/// compiled code running.
+fn latch_all(act: &colibri::Activation) -> colibri::SlotLatch {
+    // SAFETY: nothing runs on the graph (no compiled code in these tests).
+    unsafe { act.latch_slots() }
+}
+
 type Slot = Rc<RefCell<Option<colibri::Value>>>;
 
 /// A `Vm` with the program loaded and the slot that `grab` fills: how the host gets a class
@@ -182,13 +189,13 @@ mod activation {
         let act = vm.activate(root).expect("a slot in a field is accepted");
         assert_eq!(act.slot_count(), 1);
         // Nothing published: nothing swaps.
-        assert_eq!(act.latch_slots(), colibri::SlotLatch::default());
+        assert_eq!(latch_all(&act), colibri::SlotLatch::default());
         s.publish(&[1.0, 2.0, 3.0]).unwrap();
-        let report = act.latch_slots();
+        let report = latch_all(&act);
         assert_eq!(report.swapped, 1);
         assert_eq!(report.busy, 0);
         // A second latch with nothing new leaves the buffer.
-        assert_eq!(act.latch_slots().swapped, 0);
+        assert_eq!(latch_all(&act).swapped, 0);
         // The audio side is the activation's: the host's own reads of it are busy until it ends.
         assert!(s.current().is_err());
         vm.deactivate(act);
@@ -591,9 +598,9 @@ mod activation {
         assert!(s.latch().is_err());
         assert!(s.current().is_err());
         assert_eq!(s.collect(), Ok(0));
-        assert_eq!(act.latch_slots().swapped, 1);
+        assert_eq!(latch_all(&act).swapped, 1);
         s.publish(&[3.0]).unwrap();
-        assert_eq!(act.latch_slots().swapped, 1);
+        assert_eq!(latch_all(&act).swapped, 1);
         assert_eq!(s.collect(), Ok(1), "the first buffer came back");
         vm.deactivate(act);
         // Deactivated: the sides are free again and the buffer is the one last latched.

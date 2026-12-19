@@ -552,7 +552,7 @@ impl SlotBuf {
 /// wants: the buffer compiled code may still read stays unreachable to the interpreter.
 pub struct SlotHold {
     slot: Arc<SlotBuf>,
-    /// Taken by [`SlotHold::latch`] for its duration, so two threads that call it at once get
+    /// Taken by each audio-side call of the hold for its duration, so two threads that call it at once get
     /// [`SlotBusy`] and not a race.
     latching: AtomicBool,
 }
@@ -570,17 +570,65 @@ impl SlotHold {
     }
 
     /// The audio side's latch, through the hold ([`SlotBuf::latch_raw`] with no per-call flag
-    /// on the slot's own, which this holds). `Err` when another call of this method is inside it.
-    pub fn latch(&self) -> Result<bool, SlotBusy> {
+    /// on the slot's own, which this holds). `Err` when another call through this hold is inside
+    /// it.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the slot's audio side: no compiled code runs on the graph that holds the
+    /// slot while this call does (a latch gives the previous buffer back, and code that holds a
+    /// view of it would read freed memory once the main side collects it). That is, call it
+    /// only between entries, from the embedder's audio thread (or a thread ordered with it).
+    pub unsafe fn latch(&self) -> Result<bool, SlotBusy> {
+        self.with_audio(|slot| {
+            // SAFETY: the slot's audio flag is held by this value, so no checked call uses the
+            // side, and `latching` makes this the only call through the hold; the caller's
+            // contract keeps compiled code off the buffer.
+            unsafe { slot.latch_raw() }
+        })
+    }
+
+    /// [`SlotBuf::swapped`] through the hold. `Err` when another call through this hold is
+    /// inside it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`SlotHold::latch`]: only the audio side, between entries.
+    pub unsafe fn swapped(&self) -> Result<bool, SlotBusy> {
+        // SAFETY: as in `latch`; the caller's contract.
+        self.with_audio(|slot| unsafe { slot.swapped_raw() })
+    }
+
+    /// [`SlotBuf::current_shared`] through the hold. `Err` when another call through this hold
+    /// is inside it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`SlotHold::latch`]: only the audio side, between entries (the buffer's owner
+    /// moves only in a latch, which this call excludes through the hold's own flag).
+    pub unsafe fn current_shared(&self) -> Result<Option<Arc<Published>>, SlotBusy> {
+        self.with_audio(|slot| {
+            let p = slot.cur.load(Ordering::Relaxed);
+            if p.is_null() {
+                None
+            } else {
+                // SAFETY: `p` is the pointer of an `Arc<Published>` that `cur` owns; a buffer
+                // leaves `cur` only in a latch, which cannot run now (`latching` is ours).
+                unsafe {
+                    Arc::increment_strong_count(p);
+                    Some(Arc::from_raw(p))
+                }
+            }
+        })
+    }
+
+    /// Runs `f` with `latching` taken, so that two threads in the hold's calls get
+    /// [`SlotBusy`] and not a race; its release and the next acquire order the calls.
+    fn with_audio<R>(&self, f: impl FnOnce(&SlotBuf) -> R) -> Result<R, SlotBusy> {
         if self.latching.swap(true, Ordering::Acquire) {
             return Err(SlotBusy { main: false });
         }
-        // SAFETY: the slot's audio flag is held by this value, so no checked call uses the side,
-        // and `latching` makes this the only latch through the hold; its release below and
-        // acquire above order this call with the next one on any thread. Compiled code is the
-        // audio side by contract and is not running now (the caller's contract: between
-        // entries).
-        let r = unsafe { self.slot.latch_raw() };
+        let r = f(&self.slot);
         self.latching.store(false, Ordering::Release);
         Ok(r)
     }

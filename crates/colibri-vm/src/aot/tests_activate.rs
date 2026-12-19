@@ -1681,7 +1681,8 @@ fn held_ends_are_busy_for_the_interpreter_and_compiled_code_still_runs() {
     let s = slot_h.slot_arc().unwrap();
     s.publish(Published::from_bytes(ElemKind::I64, &7i64.to_ne_bytes()).unwrap())
         .unwrap();
-    assert_eq!(act.slots()[0].latch(), Ok(true));
+    // SAFETY: no compiled code runs between entries.
+    assert_eq!(unsafe { act.slots()[0].latch() }, Ok(true));
     assert_eq!(act.rings()[0].try_push(&[5]), Ok(true));
     let root = act.root().expect("live").clone();
     let (out, io) = h.run_compiled("tap", &[Arg::Ref(root.clone())]);
@@ -1703,13 +1704,24 @@ fn a_slot_held_elsewhere_refuses_the_activation_and_leaves_no_hold() {
     let CoValue::Sync(second) = field(&root, 1) else {
         panic!("a handle")
     };
+    let CoValue::Sync(first) = field(&root, 0) else {
+        panic!("a handle")
+    };
+    // The very slot the refused activation held before it met the second one.
+    let first = first.slot_arc().unwrap();
     let theirs = second.slot_arc().unwrap();
     let held = theirs.hold_audio().expect("free");
     let e = go(&mut h, root).expect_err("a slot whose audio side is held");
     assert_eq!(e.path, "root.i");
     assert_eq!(e.reason, Reason::SlotInUse);
     drop(held);
-    // The first slot (`w`) was held before the refusal and is free again.
+    // The first slot (`w`) was held before the refusal: the refusal released it (a leaked hold
+    // would refuse this one, and the next activation too).
+    assert!(
+        first.latch().is_ok(),
+        "the refusal left its hold on the first slot"
+    );
+    assert!(first.hold_audio().is_ok());
     let root = build(&mut h, "make_slots");
     let act = go(&mut h, root).expect("nothing is held now");
     assert_eq!(act.slots().len(), 2);

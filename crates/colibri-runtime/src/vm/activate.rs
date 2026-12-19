@@ -95,7 +95,9 @@ impl Activation {
     /// global that kept one, say) fail "busy" instead of racing compiled code, and so does
     /// [`BufferSlot::latch`](crate::BufferSlot::latch) of the host's own copy; the host
     /// latches through [`Activation::latch_slots`]. `publish` and `collect` are not affected. A
-    /// slot that another live activation holds refuses this one ([`ActivateReason::SlotInUse`]).
+    /// slot that another live activation holds refuses this one ([`ActivateReason::SlotInUse`]):
+    /// two live activations never share a slot (the same reason is given, and may be transient,
+    /// when a call on the slot is in progress on another thread at that moment).
     /// A token dropped without `deactivate` leaves the sides held (the graph is leaked).
     pub fn slot_count(&self) -> usize {
         self.0.slots().len()
@@ -115,10 +117,19 @@ impl Activation {
     /// skipped and counted in [`SlotLatch::busy`] (only another call of this method can be on
     /// it: the activation holds the side against everything else). Not valid after
     /// [`Vm::deactivate`].
-    pub fn latch_slots(&self) -> SlotLatch {
+    ///
+    /// # Safety
+    ///
+    /// The caller is the audio side of the graph: no compiled code runs on the graph while this
+    /// call does (call it between entries, on the thread that calls them, or on one ordered
+    /// with it). A latch gives the previous buffer back, which the main side may then free, so
+    /// code that still reads it in place would read freed memory.
+    #[allow(unsafe_code)]
+    pub unsafe fn latch_slots(&self) -> SlotLatch {
         let mut out = SlotLatch::default();
         for s in self.0.slots() {
-            match s.latch() {
+            // SAFETY: the caller's contract.
+            match unsafe { s.latch() } {
                 Ok(true) => out.swapped += 1,
                 Ok(false) => {}
                 Err(_) => out.busy += 1,

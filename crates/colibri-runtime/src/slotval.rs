@@ -90,7 +90,10 @@ impl<T: Sample> BufferSlot<T> {
     }
 
     /// The shared slot (what an audio thread latches: `SlotBuf::latch`, or `latch_raw` when it
-    /// is the only audio side).
+    /// is the only audio side). For a slot in an *activated* graph that is not the way: the
+    /// activation holds the audio side, so `SlotBuf::latch` fails busy; latch through
+    /// `Activation::latch_slots` instead. A slot is in one live activation at a time (a second
+    /// one is refused).
     pub fn slot(&self) -> &Arc<SlotBuf> {
         &self.slot
     }
