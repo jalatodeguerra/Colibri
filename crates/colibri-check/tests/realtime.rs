@@ -844,10 +844,10 @@ fn a_const_holds_only_what_the_const_table_can_copy() {
         let m = message(src);
         assert!(m.contains(what), "{m}");
     }
-    // Classes, lists and `Option`s of classes, and strings, can be copied.
-    let ok = "class P { x: float = 1.0, xs: List[float] = [], q: P? = none }\nconst K: P? = some(P {})\n\
+    // Classes (with `Option` fields), lists of classes, and strings, can be copied.
+    let ok = "class P { x: float = 1.0, xs: List[float] = [], q: P? = none }\nconst K = P {}\n\
               const NAMES = [\"a\", \"b\"]\n\
-              @realtime\nfn f() -> float {\n    if let some(p) = K { return p.x + float(NAMES.len()) }\n    return 0.0\n}\nfn main() {}\n";
+              @realtime\nfn f() -> float {\n    if let some(p) = K.q { return p.x + float(NAMES.len()) }\n    return 0.0\n}\nfn main() {}\n";
     assert_eq!(kinds_at(ok, Since::M3), vec![]);
 }
 
@@ -891,6 +891,34 @@ fn a_const_of_a_kind_the_table_cannot_copy_is_refused_where_realtime_code_reads_
             format!("{decl}\nfn f() -> int {{\n    let k = K\n    return 1\n}}\nfn main() {{}}\n");
         assert_eq!(kinds_at(&quiet, Since::M3), vec![], "{quiet}");
     }
+}
+
+#[test]
+fn a_const_option_is_refused_where_realtime_code_reads_it() {
+    // The compiler has no form for a module value of type `Option[C]` or a list of them, so the
+    // checker must not accept the read (it would be a build error, not a check error).
+    for (decl, what) in [
+        ("const K: G? = none", "the `Option` type `G?`"),
+        ("const K: G? = some(G {})", "the `Option` type `G?`"),
+        ("const K: List[G?] = [none]", "the `Option` type `List[G?]`"),
+        (
+            "const K: List[List[G?]] = [[none]]",
+            "the `Option` type `List[List[G?]]`",
+        ),
+    ] {
+        let src = format!(
+            "class G {{ g: float = 1.0 }}\n{decl}\n@realtime\nfn f() -> float {{\n    let k = K\n    return 0.0\n}}\nfn main() {{}}\n"
+        );
+        let m = message(&src);
+        assert!(
+            m.contains("a read of the `const` `K` is refused"),
+            "{src}\n{m}"
+        );
+        assert!(m.contains(what), "{what}: {m}");
+        refused(&src, &[Kind::ModuleState]);
+    }
+    let src = "class G { g: float = 1.0 }\nconst C: G? = none\n@realtime\nfn r() -> float {\n    if let some(x) = C { return x.g }\n    return 0.0\n}\nfn main() {}\n";
+    refused(src, &[Kind::ModuleState]);
 }
 
 // ---- host functions ----

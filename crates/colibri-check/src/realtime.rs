@@ -1655,7 +1655,7 @@ impl<'a> Walker<'a> {
                 format!(
                     "a read of the `const` `{name}` is refused: it holds {what}, which `@realtime` code cannot read through the const table"
                 ),
-                "a `const` that `@realtime` code reads is copied when the processor starts: it may hold numbers, bools, strings, and lists, `Option`s and classes of those, but not a `Buffer`; keep anything else in a field of the processor".to_string(),
+                "a `const` that `@realtime` code reads is copied when the processor starts: it may hold numbers, bools, strings, classes and lists of those (a class may have an `Option` field), but not an `Option` itself, a list of `Option`s, or a `Buffer`; keep anything else in a field of the processor".to_string(),
             );
             return;
         }
@@ -1669,6 +1669,19 @@ impl<'a> Walker<'a> {
     /// the processor's graph, which copies only what the graph may hold, and never a `Buffer`
     /// (design 7.3, 7.6).
     fn const_problem(&self, ty: &Ty) -> Option<String> {
+        // The compiler reads a module value as a number, a `bool`, a class object, or a list of
+        // those; an `Option` (or a list of them) has no compiled form there, though a field of a
+        // const's class may be one.
+        let mut elem = ty;
+        while let Ty::List(t) = elem {
+            elem = t;
+        }
+        if matches!(elem, Ty::Option(_)) {
+            return Some(format!(
+                "the `Option` type `{}`, which the const table cannot hold as a whole",
+                ty.render(&self.prog.types)
+            ));
+        }
         let roots = match held(self.prog, ty, Held::Const) {
             Ok(roots) => roots,
             Err(why) => return Some(why.what),
