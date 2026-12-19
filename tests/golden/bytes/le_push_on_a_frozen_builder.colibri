@@ -1,0 +1,9 @@
+fn main() {
+    let shared = Shared(BytesBuilder())
+    let b = shared.get()
+    print(b.len())
+    b.push_u32_le(1)
+}
+
+// expect: 0
+// panic: cannot modify a frozen value

@@ -172,6 +172,13 @@ const BYTES_METHODS: &[&str] = &[
     "rfind",
     "find_from",
     "contains",
+    "u16_le",
+    "u32_le",
+    "u64_le",
+    "i32_le",
+    "i64_le",
+    "f32_le",
+    "f64_le",
     "clone",
 ];
 const BYTES_BUILDER_METHODS: &[&str] = &[
@@ -182,6 +189,13 @@ const BYTES_BUILDER_METHODS: &[&str] = &[
     "is_empty",
     "clear",
     "to_bytes",
+    "push_u16_le",
+    "push_u32_le",
+    "push_u64_le",
+    "push_i32_le",
+    "push_i64_le",
+    "push_f32_le",
+    "push_f64_le",
     "clone",
 ];
 const LIST_METHODS: &[&str] = &[
@@ -604,6 +618,33 @@ fn bytes_sig(name: &str) -> Option<Sig> {
             optional(Ty::INT),
         ),
         "contains" => sig(Builtin::BytesContains, vec![("sub", bytes)], Ty::Bool),
+        "u16_le" => sig(
+            Builtin::BytesU16Le,
+            vec![("at", Ty::INT)],
+            Ty::Int(IntTy::U16),
+        ),
+        "u32_le" => sig(
+            Builtin::BytesU32Le,
+            vec![("at", Ty::INT)],
+            Ty::Int(IntTy::U32),
+        ),
+        "u64_le" => sig(
+            Builtin::BytesU64Le,
+            vec![("at", Ty::INT)],
+            Ty::Int(IntTy::U64),
+        ),
+        "i32_le" => sig(
+            Builtin::BytesI32Le,
+            vec![("at", Ty::INT)],
+            Ty::Int(IntTy::I32),
+        ),
+        "i64_le" => sig(
+            Builtin::BytesI64Le,
+            vec![("at", Ty::INT)],
+            Ty::Int(IntTy::I64),
+        ),
+        "f32_le" => sig(Builtin::BytesF32Le, vec![("at", Ty::INT)], Ty::F32),
+        "f64_le" => sig(Builtin::BytesF64Le, vec![("at", Ty::INT)], Ty::Float),
         _ => return None,
     })
 }
@@ -621,6 +662,41 @@ fn bytes_builder_sig(name: &str) -> Option<Sig> {
         "is_empty" => sig(Builtin::BytesBuilderIsEmpty, vec![], Ty::Bool),
         "clear" => sig(Builtin::BytesBuilderClear, vec![], Ty::Unit),
         "to_bytes" => sig(Builtin::BytesBuilderToBytes, vec![], Ty::Bytes),
+        "push_u16_le" => sig(
+            Builtin::BytesBuilderPushU16Le,
+            vec![("v", Ty::Int(IntTy::U16))],
+            Ty::Unit,
+        ),
+        "push_u32_le" => sig(
+            Builtin::BytesBuilderPushU32Le,
+            vec![("v", Ty::Int(IntTy::U32))],
+            Ty::Unit,
+        ),
+        "push_u64_le" => sig(
+            Builtin::BytesBuilderPushU64Le,
+            vec![("v", Ty::Int(IntTy::U64))],
+            Ty::Unit,
+        ),
+        "push_i32_le" => sig(
+            Builtin::BytesBuilderPushI32Le,
+            vec![("v", Ty::Int(IntTy::I32))],
+            Ty::Unit,
+        ),
+        "push_i64_le" => sig(
+            Builtin::BytesBuilderPushI64Le,
+            vec![("v", Ty::Int(IntTy::I64))],
+            Ty::Unit,
+        ),
+        "push_f32_le" => sig(
+            Builtin::BytesBuilderPushF32Le,
+            vec![("v", Ty::F32)],
+            Ty::Unit,
+        ),
+        "push_f64_le" => sig(
+            Builtin::BytesBuilderPushF64Le,
+            vec![("v", Ty::Float)],
+            Ty::Unit,
+        ),
         _ => return None,
     })
 }
@@ -1839,6 +1915,13 @@ fn changes_receiver(op: Builtin) -> bool {
             | Builtin::BytesBuilderPush
             | Builtin::BytesBuilderPushBytes
             | Builtin::BytesBuilderPushStr
+            | Builtin::BytesBuilderPushU16Le
+            | Builtin::BytesBuilderPushU32Le
+            | Builtin::BytesBuilderPushU64Le
+            | Builtin::BytesBuilderPushI32Le
+            | Builtin::BytesBuilderPushI64Le
+            | Builtin::BytesBuilderPushF32Le
+            | Builtin::BytesBuilderPushF64Le
             | Builtin::BytesBuilderClear
             | Builtin::BufFill
             | Builtin::BufCopyFrom

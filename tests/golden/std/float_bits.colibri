@@ -1,0 +1,41 @@
+import math
+
+fn main() {
+    print(math.to_bits(1.0))
+    print(math.to_bits(-0.0))
+    print(math.to_bits(0.0))
+    print(math.to_bits(-2.5))
+    print(math.to_bits(math.from_bits(0x7FF8000000000123)))
+    print(math.to_bits(math.from_bits(0xFFF0000000000001)))
+    print(math.from_bits(0x3FF8000000000000))
+    print(math.from_bits(0x8000000000000000) == 0.0)
+    print(1.0 / math.from_bits(0x8000000000000000))
+    print(math.from_bits(0x7FF0000000000000))
+    print(math.to_bits(5e-324))
+    print(math.f32_to_bits(1.0))
+    print(math.f32_to_bits(-0.0))
+    print(math.f32_to_bits(math.f32_from_bits(0x7FC00123)))
+    print(math.f32_to_bits(math.f32_from_bits(0xFF800001)))
+    print(math.f32_from_bits(0x40490FDB))
+    print(math.f32_from_bits(0xFFFFFFFF).is_nan())
+    print(math.f32_to_bits(1e-45))
+}
+
+// expect: 4607182418800017408
+// expect: 9223372036854775808
+// expect: 0
+// expect: 13836183955189006336
+// expect: 9221120237041090851
+// expect: 18442240474082181121
+// expect: 1.5
+// expect: true
+// expect: -inf
+// expect: inf
+// expect: 1
+// expect: 1065353216
+// expect: 2147483648
+// expect: 2143289635
+// expect: 4286578689
+// expect: 3.1415927
+// expect: true
+// expect: 1

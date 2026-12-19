@@ -232,7 +232,9 @@ impl VmBuilder {
     /// Makes the bytecode VM compile every function when a program is loaded, patched or
     /// extended, instead of at its first call, and panic on a function that does not compile
     /// (a bug: the checker accepted the program). For test suites, so that such a bug surfaces
-    /// at once and not in the one run that reaches the function.
+    /// at once and not in the one run that reaches the function. A body over the VM's own
+    /// limits (registers, call sites) is the program's size, not a bug: it is left to its first
+    /// call, which panics plainly.
     #[doc(hidden)]
     pub fn compile_all_at_load(mut self, on: bool) -> Self {
         self.compile_all = on;

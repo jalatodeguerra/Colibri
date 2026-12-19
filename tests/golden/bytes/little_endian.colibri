@@ -1,0 +1,74 @@
+import math
+
+fn main() {
+    let b = BytesBuilder()
+    b.push_u16_le(0xBEEF)
+    b.push_u32_le(0xDEADBEEF)
+    b.push_u64_le(0xFEDCBA9876543210)
+    b.push_i32_le(-2)
+    b.push_i64_le(-3)
+    b.push_f32_le(1.5)
+    b.push_f64_le(-0.0)
+    let bytes = b.to_bytes()
+    print(bytes.len())
+    print(bytes.slice(0, 6))
+    print(bytes.slice(6, 14))
+    print(bytes.u16_le(0))
+    print(bytes.u32_le(2))
+    print(bytes.u64_le(6))
+    print(bytes.i32_le(14))
+    print(bytes.i64_le(18))
+    print(bytes.f32_le(26))
+    print(math.to_bits(bytes.f64_le(30)))
+    // Reads at an offset that is not aligned, and the largest values.
+    let m = BytesBuilder()
+    m.push(7)
+    m.push_u16_le(65535)
+    m.push_u32_le(4294967295)
+    m.push_u64_le(18446744073709551615)
+    m.push_i32_le(-2147483648)
+    m.push_i64_le(-9223372036854775808)
+    let mb = m.to_bytes()
+    print(mb.u16_le(1))
+    print(mb.u32_le(3))
+    print(mb.u64_le(7))
+    print(mb.i32_le(15))
+    print(mb.i64_le(19))
+    // The bytes of a float survive the trip, a `nan` payload included.
+    let nan = math.from_bits(0x7FF8000000000123)
+    let n = BytesBuilder()
+    n.push_f64_le(nan)
+    print(math.to_bits(n.to_bytes().f64_le(0)))
+    let n32 = BytesBuilder()
+    n32.push_f32_le(math.f32_from_bits(0x7FC00123))
+    print(math.f32_to_bits(n32.to_bytes().f32_le(0)))
+    // The end of the bytes is a valid place to finish a read.
+    print(Bytes([1, 0]).u16_le(0))
+    // Only the high byte set: the sign bit of a signed read, the top bit of an unsigned one.
+    let high = Bytes([0, 0, 0, 0, 0, 0, 0, 128])
+    print(high.i64_le(0))
+    print(high.u64_le(0))
+    print(Bytes([0, 0, 0, 128]).i32_le(0))
+}
+
+// expect: 38
+// expect: b"\xef\xbe\xef\xbe\xad\xde"
+// expect: b"\x102Tv\x98\xba\xdc\xfe"
+// expect: 48879
+// expect: 3735928559
+// expect: 18364758544493064720
+// expect: -2
+// expect: -3
+// expect: 1.5
+// expect: 9223372036854775808
+// expect: 65535
+// expect: 4294967295
+// expect: 18446744073709551615
+// expect: -2147483648
+// expect: -9223372036854775808
+// expect: 9221120237041090851
+// expect: 2143289635
+// expect: 1
+// expect: -9223372036854775808
+// expect: 9223372036854775808
+// expect: -2147483648

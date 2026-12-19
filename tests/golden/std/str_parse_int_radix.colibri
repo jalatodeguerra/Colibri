@@ -1,0 +1,76 @@
+import str
+
+fn kind(r: Result[int]) -> str {
+    match r {
+        ok(n) => return "ok {n}"
+        err(e) => match e.as[str.Error]() {
+            some(k) => return "{k}"
+            none => return "not a str.Error"
+        }
+    }
+}
+
+fn main() {
+    print(kind(str.parse_int_radix("1F", 16)))
+    print(kind(str.parse_int_radix("1f", 16)))
+    print(kind(str.parse_int_radix("-ff", 16)))
+    print(kind(str.parse_int_radix("+101", 2)))
+    print(kind(str.parse_int_radix("zz", 36)))
+    print(kind(str.parse_int_radix("777", 8)))
+    print(kind(str.parse_int_radix("12", 10)))
+    // Plain `parse_int` still reads decimal only.
+    print(kind(str.parse_int("0x1F")))
+    // The prefix is not part of the digits, nor are spaces.
+    print(kind(str.parse_int_radix("0x1F", 16)))
+    print(kind(str.parse_int_radix(" 1", 16)))
+    print(kind(str.parse_int_radix("2", 2)))
+    print(kind(str.parse_int_radix("g", 16)))
+    print(kind(str.parse_int_radix("", 16)))
+    print(kind(str.parse_int_radix("-", 16)))
+    // The limits of an `int`.
+    print(kind(str.parse_int_radix("7fffffffffffffff", 16)))
+    print(kind(str.parse_int_radix("8000000000000000", 16)))
+    print(kind(str.parse_int_radix("-8000000000000000", 16)))
+    print(kind(str.parse_int_radix("-8000000000000001", 16)))
+    print(kind(str.parse_int_radix("ffffffffffffffff", 16)))
+    // A lone sign, `_` and a digit that is not ASCII are not digits.
+    print(kind(str.parse_int_radix("+", 16)))
+    print(kind(str.parse_int_radix("1_0", 10)))
+    print(kind(str.parse_int_radix("_", 10)))
+    print(kind(str.parse_int_radix("٣", 10)))
+    print(kind(str.parse_int_radix("１", 10)))
+    // `int`'s lowest value in the smallest and the largest radix, and the one below.
+    print(kind(str.parse_int_radix("-1000000000000000000000000000000000000000000000000000000000000000", 2)))
+    print(kind(str.parse_int_radix("1000000000000000000000000000000000000000000000000000000000000000", 2)))
+    print(kind(str.parse_int_radix("-1y2p0ij32e8e8", 36)))
+    print(kind(str.parse_int_radix("1y2p0ij32e8e8", 36)))
+}
+
+// expect: ok 31
+// expect: ok 31
+// expect: ok -255
+// expect: ok 5
+// expect: ok 1295
+// expect: ok 511
+// expect: ok 12
+// expect: Invalid
+// expect: Invalid
+// expect: Invalid
+// expect: Invalid
+// expect: Invalid
+// expect: Empty
+// expect: Invalid
+// expect: ok 9223372036854775807
+// expect: OutOfRange
+// expect: ok -9223372036854775808
+// expect: OutOfRange
+// expect: OutOfRange
+// expect: Invalid
+// expect: Invalid
+// expect: Invalid
+// expect: Invalid
+// expect: Invalid
+// expect: ok -9223372036854775808
+// expect: OutOfRange
+// expect: ok -9223372036854775808
+// expect: OutOfRange

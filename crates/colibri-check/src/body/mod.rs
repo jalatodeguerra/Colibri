@@ -2,6 +2,7 @@
 //! statements. Expressions are in [`crate::expr`], calls in [`crate::call`].
 
 mod entry;
+pub(crate) use entry::too_many_locals;
 mod scope;
 mod stmt;
 
@@ -186,6 +187,8 @@ pub(crate) struct FnCtx<'c, 'a> {
     /// The span of the `=> expression` body being checked: an `if` without `else` there keeps
     /// the type of the body, which is `()` when the return type is not declared.
     pub arrow_body: Option<Span>,
+    /// The name of the `fn` being checked: where a bound on the whole function points.
+    pub name_span: Option<Span>,
     /// The body of the `fn(..) => value` closure being checked, for the hint of a value where
     /// none is expected.
     pub closure_arrow: Option<Span>,
@@ -312,6 +315,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         FnCtx {
             errors_at_start: ck.error_count(),
             arrow_body: None,
+            name_span: None,
             closure_arrow: None,
             too_many_hint: None,
             ck,

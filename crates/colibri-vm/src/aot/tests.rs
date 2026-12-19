@@ -2434,7 +2434,7 @@ fn compiled_math_and_shims_name_no_symbol_but_the_functions_of_the_module() {
 /// The functions of `math` the compiler lowers (design 7.4.5): the list `colibri-std` pins as the
 /// realtime ones of the module, and the names `host::MathHost` knows.
 #[test]
-fn the_math_host_functions_the_compiler_lowers_are_the_pinned_twenty_one() {
+fn the_math_host_functions_the_compiler_lowers_are_the_pinned_twenty_five() {
     let want = [
         "sqrt",
         "floor",
@@ -2457,6 +2457,10 @@ fn the_math_host_functions_the_compiler_lowers_are_the_pinned_twenty_one() {
         "floor_div",
         "floor_mod",
         "gcd",
+        "to_bits",
+        "from_bits",
+        "f32_to_bits",
+        "f32_from_bits",
     ];
     assert_eq!(super::MATH_HOST_FNS, want);
     for name in want {

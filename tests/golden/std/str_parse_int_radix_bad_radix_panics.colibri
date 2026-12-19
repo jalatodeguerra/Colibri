@@ -1,0 +1,9 @@
+import str
+
+fn main() {
+    print(str.parse_int_radix("1", 36).is_ok())
+    print(str.parse_int_radix("1", 37).is_ok())
+}
+
+// expect: true
+// panic: `parse_int_radix` needs a radix from 2 to 36, found 37

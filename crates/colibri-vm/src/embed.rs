@@ -58,7 +58,7 @@ impl Machine {
                     Ok(chunk) => chunk,
                     Err(m) => {
                         self.release_all(args);
-                        return Err(bare_panic(&crate::calls::closure_message(&m)));
+                        return Err(bare_panic(&m.message()));
                     }
                 };
                 let c = Rc::clone(c);
@@ -250,7 +250,7 @@ impl Machine {
         {
             match slot
                 .chunk(None, &self.env)
-                .map_err(|m| bare_panic(&format!("internal error: {m}")))
+                .map_err(|m| bare_panic(&m.panic_message()))
             {
                 Ok(chunk) => {
                     match self.enter_from_host(fiber, false, |this, fiber| {

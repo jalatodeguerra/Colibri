@@ -63,7 +63,7 @@ mod tasks;
 mod unchecked;
 mod unwind;
 
-pub use compile::{CompileEnv, compile_body};
+pub use compile::{CompileEnv, CompileError, compile_body};
 pub use coro::FiberSlab;
 pub use embed::SessionUndo;
 pub use fiber::VmFiber;

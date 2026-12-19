@@ -510,6 +510,22 @@ const MATH: Table = &[
         "gcd",
         "The greatest common divisor of two `int`s; never negative.",
     ),
+    (
+        "to_bits",
+        "The 64 bits of `x` as an IEEE 754 binary64 number, as a `u64`: exact, so `-0.0` and the payload of a `nan` are kept.",
+    ),
+    (
+        "from_bits",
+        "The `float` whose IEEE 754 binary64 bits are `bits`; the inverse of `to_bits`.",
+    ),
+    (
+        "f32_to_bits",
+        "The 32 bits of `x` as an IEEE 754 binary32 number, as a `u32`: exact, so `-0.0` and the payload of a `nan` are kept.",
+    ),
+    (
+        "f32_from_bits",
+        "The `f32` whose IEEE 754 binary32 bits are `bits`; the inverse of `f32_to_bits`.",
+    ),
 ];
 
 const RAND: Table = &[
@@ -597,6 +613,10 @@ const STR: Table = &[
     (
         "parse_int",
         "Reads a whole number in decimal. A leading `-` or `+` is allowed; spaces and anything else around the digits are not.",
+    ),
+    (
+        "parse_int_radix",
+        "Reads a whole number written in base `radix`, from 2 to 36 (digits `0-9` then `a-z`, either case). A leading `-` or `+` is allowed; a prefix like `0x` is not, and nor are spaces. A number that does not fit an `int` is `OutOfRange`. Another radix is a panic.",
     ),
     (
         "parse_float",

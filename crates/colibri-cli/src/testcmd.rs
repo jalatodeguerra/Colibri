@@ -57,7 +57,8 @@ pub fn build_test_vm(options: &Options, captured: &colibri::SyncBuffer) -> colib
 }
 
 /// [`build_test_vm`] with the calls into `@realtime` functions audited by `audit` (the VM then
-/// runs the interpreter, compiling everything at load so that no compile happens inside a call).
+/// runs the interpreter, compiling everything at load so that no compile happens inside a call,
+/// except of a body over the VM's limits, whose call then panics).
 #[doc(hidden)]
 pub fn build_test_vm_with(
     options: &Options,

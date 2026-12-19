@@ -496,6 +496,7 @@ impl FnCtx<'_, '_> {
                 d.param_count as usize,
             );
             let ret = self.infer.finalize(&d.ret).0;
+            diags.extend(crate::body::too_many_locals(d.frame.locals.len(), d.span));
             let params: Vec<ParamInfo<'_>> = d
                 .frame
                 .locals

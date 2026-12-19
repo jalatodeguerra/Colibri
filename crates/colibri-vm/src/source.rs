@@ -237,10 +237,10 @@ pub fn compile_source(src: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for (i, f) in program.fns.iter().enumerate() {
         let id = colibri_check::hir::FnId(i as u32);
-        let chunk = compile_body(&f.body, Some(id), &env)?;
+        let chunk = compile_body(&f.body, Some(id), &env).map_err(|e| e.to_string())?;
         out.push((f.name.clone(), chunk.disassemble()));
     }
-    let chunk = compile_body(&program.script, None, &env)?;
+    let chunk = compile_body(&program.script, None, &env).map_err(|e| e.to_string())?;
     out.push(("<script>".to_string(), chunk.disassemble()));
     Ok(out)
 }

@@ -12,7 +12,7 @@ use colibri_core::value::Value;
 
 use crate::bytecode::Chunk;
 use crate::cffi::CffiState;
-use crate::compile::{CompileEnv, compile_body};
+use crate::compile::{CompileEnv, CompileError, compile_body};
 use crate::coro::FiberSlab;
 use crate::host::HostImpls;
 use crate::stacks::HostStacks;
@@ -91,7 +91,7 @@ impl Slot {
 
     /// The compiled chunk, compiling it on first use: what a call of the function runs (the stub
     /// of a guarded function, see [`Slot::runnable`] for the one to enter from Rust).
-    pub fn chunk(&self, id: Option<FnId>, env: &CompileEnv) -> Result<Rc<Chunk>, String> {
+    pub fn chunk(&self, id: Option<FnId>, env: &CompileEnv) -> Result<Rc<Chunk>, CompileError> {
         if let Some(c) = self.chunk.get() {
             return Ok(Rc::clone(c));
         }
@@ -119,7 +119,7 @@ impl Slot {
 
     /// The chunk that may be entered from Rust or run as a frame: the body of a guarded function,
     /// else the chunk.
-    pub fn runnable(&self, id: Option<FnId>, env: &CompileEnv) -> Result<Rc<Chunk>, String> {
+    pub fn runnable(&self, id: Option<FnId>, env: &CompileEnv) -> Result<Rc<Chunk>, CompileError> {
         let chunk = self.chunk(id, env)?;
         Ok(self.real.get().map_or(chunk, Rc::clone))
     }
@@ -313,9 +313,11 @@ impl Machine {
     }
 
     /// Whether installing a program (load, patch, session) compiles every function, global
-    /// initialiser and the script at once, and panics on one that does not compile. Chunks
-    /// are compiled lazily otherwise, so a function that cannot be compiled (an internal error:
-    /// the checker accepted it) shows only in a run that calls it. For test suites.
+    /// initialiser and the script at once, and panics on one that the compiler cannot compile
+    /// (an internal error: the checker accepted it). Chunks are compiled lazily otherwise, so
+    /// such a function shows only in a run that calls it. A body that is too big for the
+    /// bytecode (registers, call sites) is the program's doing, not an internal error: it stays
+    /// to be reported when a run needs it. For test suites.
     pub fn set_compile_all(&mut self, on: bool) {
         self.compile_all = on;
     }
@@ -333,11 +335,12 @@ impl Machine {
             .chain(self.global_inits.iter().map(|s| (None, s)))
             .chain(self.script.iter().map(|s| (None, s)));
         for (id, slot) in bodies {
-            if let Err(why) = slot.chunk(id, &self.env) {
-                panic!(
-                    "internal error: the bytecode VM cannot compile `{}`: {why}",
-                    slot.body.name
-                );
+            match slot.chunk(id, &self.env) {
+                Ok(_) => {}
+                // The program's own size: the run that needs the body reports it as a panic of
+                // the program, as it does without `compile_all`.
+                Err(why) if why.is_program_limit() => {}
+                Err(why) => panic!("{}", why.panic_message()),
             }
         }
     }
@@ -441,7 +444,7 @@ impl Machine {
     }
 
     /// The chunk of function `f`, compiled on first use.
-    pub(crate) fn chunk_of(&self, f: FnId) -> Option<Result<Rc<Chunk>, String>> {
+    pub(crate) fn chunk_of(&self, f: FnId) -> Option<Result<Rc<Chunk>, CompileError>> {
         let slot = self.fns.get(f.0 as usize)?;
         Some(slot.runnable(Some(f), &self.env))
     }

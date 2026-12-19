@@ -529,6 +529,9 @@ mod tests {
             "floor_div",
             "floor_mod",
             "fract",
+            "f32_from_bits",
+            "f32_to_bits",
+            "from_bits",
             "gcd",
             "is_finite",
             "is_nan",
@@ -541,6 +544,7 @@ mod tests {
             "sign",
             "signf",
             "sqrt",
+            "to_bits",
         ]
         .iter()
         .map(|f| format!("math.{f}"))

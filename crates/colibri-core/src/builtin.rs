@@ -421,14 +421,30 @@ pub trait Builtins: Engine {
             | Builtin::BytesFind
             | Builtin::BytesRFind
             | Builtin::BytesFindFrom
-            | Builtin::BytesContains => return self.bytes_op(fiber, op, args, span),
+            | Builtin::BytesContains
+            | Builtin::BytesU16Le
+            | Builtin::BytesU32Le
+            | Builtin::BytesU64Le
+            | Builtin::BytesI32Le
+            | Builtin::BytesI64Le
+            | Builtin::BytesF32Le
+            | Builtin::BytesF64Le => return self.bytes_op(fiber, op, args, span),
             Builtin::BytesBuilderPush
             | Builtin::BytesBuilderPushBytes
             | Builtin::BytesBuilderPushStr
             | Builtin::BytesBuilderLen
             | Builtin::BytesBuilderIsEmpty
             | Builtin::BytesBuilderClear
-            | Builtin::BytesBuilderToBytes => return self.bytes_builder_op(fiber, op, args, span),
+            | Builtin::BytesBuilderToBytes
+            | Builtin::BytesBuilderPushU16Le
+            | Builtin::BytesBuilderPushU32Le
+            | Builtin::BytesBuilderPushU64Le
+            | Builtin::BytesBuilderPushI32Le
+            | Builtin::BytesBuilderPushI64Le
+            | Builtin::BytesBuilderPushF32Le
+            | Builtin::BytesBuilderPushF64Le => {
+                return self.bytes_builder_op(fiber, op, args, span);
+            }
             Builtin::BufNew
             | Builtin::BufShow
             | Builtin::BufLen

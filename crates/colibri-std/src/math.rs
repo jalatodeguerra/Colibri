@@ -147,5 +147,10 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             i64::try_from(x).unwrap_or_else(|_| cx.raise("integer overflow"))
         }),
     )?;
+    // The bits of an IEEE 754 number, exactly (`nan` payloads and `-0.0` included).
+    realtime(m.register_fn_named("to_bits", ["x"], |x: f64| x.to_bits()))?;
+    realtime(m.register_fn_named("from_bits", ["bits"], f64::from_bits))?;
+    realtime(m.register_fn_named("f32_to_bits", ["x"], |x: f32| x.to_bits()))?;
+    realtime(m.register_fn_named("f32_from_bits", ["bits"], f32::from_bits))?;
     Ok(())
 }
