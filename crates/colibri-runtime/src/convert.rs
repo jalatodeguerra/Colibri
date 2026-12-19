@@ -250,6 +250,10 @@ impl Value {
 /// Any value, for a function that works whatever the type is: its signature has a type
 /// parameter `T` (`fn encode[T](a: T) -> Result[str]`), which scripts fill in. Use it with
 /// [`Ctx::type_args`] to read the type arguments of the call.
+///
+/// As the result of [`crate::Vm::get_fn`] it also takes a class or an interface value out of a
+/// call (`fn make() -> Proc`, `fn make() -> Stage`), for a host that keeps it or hands it to
+/// `Vm::activate`; it is never accepted for a parameter of a class or interface type.
 impl IntoColibri for Value {
     fn ty(_: &mut TypeRegistry) -> TypeDesc {
         TypeDesc::Param("T".to_string())

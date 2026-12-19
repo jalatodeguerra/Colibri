@@ -881,3 +881,91 @@ fn io_other(io: Io) -> int {
     let unknown = BudgetPolicy::default().unknown_trip;
     assert_eq!(hint(&x, "io_other"), h(unknown, 0, 0));
 }
+
+/// A local that is bound once, straight from an accessor, is the scale too: `let n = io.frames()`
+/// then `for i in 0..n`, and `let count = io.count()` then `while e < count`; and a `while` over
+/// the accessor itself. A `let mut` that is assigned again is not: it is as unknown as any value.
+#[test]
+fn a_local_bound_to_an_accessor_and_a_while_over_one_are_the_scales_too() {
+    const IO_BODY: &str = "@io @host class Io {}\nimpl Io {\n    @io(frames) fn frames(self) -> int\n    @io(event_count) fn count(self) -> int\n}\n";
+    const IO_SRC: &str = r#"
+@realtime
+fn let_frames(io: Io) -> int {
+    let n = io.frames()
+    let mut s = 0
+    for i in 0..n {
+        s += 1
+    }
+    return s
+}
+@realtime
+fn let_count_while(io: Io) -> int {
+    let count = io.count()
+    let mut e = 0
+    let mut s = 0
+    while e < count {
+        e += 1
+        s += 1
+    }
+    return s
+}
+@realtime
+fn while_over_accessor(io: Io) -> int {
+    let mut e = 0
+    let mut s = 0
+    while e < io.count() {
+        e += 1
+        s += 1
+    }
+    return s
+}
+@realtime
+fn let_mut_reassigned(io: Io, k: int) -> int {
+    let mut n = io.frames()
+    if k > 0 {
+        n = k
+    }
+    let mut s = 0
+    for i in 0..n {
+        s += 1
+    }
+    return s
+}
+@realtime
+fn let_mut_never_written(io: Io) -> int {
+    let mut n = io.frames()
+    let mut s = 0
+    for i in 0..n {
+        s += 1
+    }
+    return s
+}
+"#;
+    let roots = [
+        "let_frames",
+        "let_count_while",
+        "while_over_accessor",
+        "let_mut_reassigned",
+        "let_mut_never_written",
+    ];
+    let setup = Setup {
+        host: Some(host_env(IO_BODY)),
+        options: Options {
+            budget: true,
+            budget_policy: BudgetPolicy {
+                safety: 1,
+                ..BudgetPolicy::default()
+            },
+            ..Options::default()
+        },
+        ..Setup::default()
+    };
+    let x = Harness::build(&setup, IO_SRC, &roots).expect("compiles");
+    let unknown = BudgetPolicy::default().unknown_trip;
+    assert_eq!(hint(&x, "let_frames"), h(0, 1, 0));
+    assert_eq!(hint(&x, "let_count_while"), h(0, 0, 1));
+    assert_eq!(hint(&x, "while_over_accessor"), h(0, 0, 1));
+    // A reassigned `let mut` is unknown; one nobody writes again is as good as a `let`.
+    assert_eq!(hint(&x, "let_mut_reassigned"), h(unknown, 0, 0));
+    assert_eq!(hint(&x, "let_mut_never_written"), h(0, 1, 0));
+}

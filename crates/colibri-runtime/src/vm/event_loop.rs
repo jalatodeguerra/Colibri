@@ -455,7 +455,13 @@ impl Vm {
                 .iter()
                 .zip(&wanted)
                 .all(|(a, b)| a.as_ref() == Some(b))
-            && ret.as_ref() == Some(&want_ret);
+            && (ret.as_ref() == Some(&want_ret)
+                // A class or an interface value comes out as a `Value`: the host only keeps it
+                // (and hands it to what takes one, such as `activate`). Not an argument: a `Value`
+                // of another type would break what the script's code relies on.
+                || (ret.is_none()
+                    && want_ret == TypeDesc::Param("T".to_string())
+                    && is_object(&sig.ret, program)));
         if !matches {
             let list: Vec<String> = wanted.iter().map(TypeDesc::to_string).collect();
             let mut rust = format!("fn({})", list.join(", "));
@@ -632,5 +638,17 @@ impl colibri_vm::debug::Locator for SourceLines {
         (0..self.0.next_file_id().0)
             .map(crate::debug::FileId)
             .find(|f| self.0.name(*f) == name)
+    }
+}
+
+/// Whether `ty` is a class or an interface of the program (a type the host has no description of:
+/// [`TypeDesc::of`] gives `None`), whose value a [`crate::Value`] result can hold.
+fn is_object(ty: &colibri_check::types::Ty, program: &colibri_check::hir::Program) -> bool {
+    use colibri_check::hir::TypeDefKind;
+    use colibri_check::types::Ty;
+    match ty {
+        Ty::Dyn(..) => true,
+        Ty::Adt(id, _) => matches!(program.types[id.0 as usize].kind, TypeDefKind::Class { .. }),
+        _ => false,
     }
 }

@@ -76,6 +76,11 @@ pub struct Program {
     /// `std.fs` for a module of the standard library), parallel to the host types: two
     /// modules may each declare an `Error`.
     pub host_type_modules: Vec<String>,
+    /// For every type of [`Program::types`], the import name (`clap`, `dsp.filters`) of the source
+    /// module that declares it; `None` for a type of the entry file, of the prelude or of a host
+    /// module (those have [`TypeDef::module`] or no module at all). It is how a program spells the
+    /// type at an import site: `clap.Processor` is the last name of the module and the type.
+    pub type_modules: Vec<Option<String>>,
     /// Every `test "name" { .. }` block of the program's own modules (not of the host or the
     /// standard library), in source order: the entry module first, then the other modules in
     /// load order (ARCHITECTURE §15). Their bodies are ordinary entries of [`Program::fns`].

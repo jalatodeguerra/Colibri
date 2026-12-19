@@ -163,13 +163,29 @@ fn check_source_against(
     stack_budget: usize,
     host: &HostEnv,
 ) -> Result<(Program, SourceMap), String> {
+    check_files_against(&[("main.colibri", src)], stack_budget, host)
+}
+
+/// Checks a program of several files held in memory; the first is the entry file.
+#[cfg(test)]
+pub(crate) fn check_files(files: &[(&str, &str)]) -> Result<(Program, SourceMap), String> {
+    check_files_against(files, DEFAULT_STACK_BUDGET, &HostEnv::new())
+}
+
+fn check_files_against(
+    files: &[(&str, &str)],
+    stack_budget: usize,
+    host: &HostEnv,
+) -> Result<(Program, SourceMap), String> {
     let mut fs = MemoryFs::new();
-    fs.insert("main.colibri", src);
+    for (name, text) in files {
+        fs.insert(name, *text);
+    }
     let mut sources = SourceMap::new();
     let loaded = colibri_check::package::load_with(
         &fs,
         &mut sources,
-        Entry::File(Path::new("main.colibri")),
+        Entry::File(Path::new(files[0].0)),
         &host.named_modules(),
         LoadOptions::default(),
     )
