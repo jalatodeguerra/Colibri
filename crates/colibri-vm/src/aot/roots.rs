@@ -103,6 +103,44 @@ fn push(out: &mut Vec<EntrySpec>, entry: EntrySpec) -> Result<(), String> {
     Ok(())
 }
 
+/// The name a program writes for a type at an import site: `clap.Processor` for a type of the
+/// module `clap` (or `dsp.filters.Block` for the module `dsp.filters`), the bare name for a type
+/// of the entry file.
+fn qualified_name(prog: &Program, id: TypeId) -> String {
+    let t = &prog.types[id.0 as usize];
+    match prog.type_modules.get(id.0 as usize) {
+        Some(Some(m)) => format!("{m}.{}", t.name),
+        _ => t.display_name().into_owned(),
+    }
+}
+
+/// The interfaces `spelled` can mean: the bare name (of any module), or the name with its module
+/// before it, as the program writes it at an import site, either by the last name of the module
+/// (`clap.Processor`) or by all of it (`dsp.clap.Processor`).
+fn interfaces_named(prog: &Program, spelled: &str) -> Vec<TypeId> {
+    prog.types
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| {
+            if !matches!(t.kind, TypeDefKind::Interface { .. }) {
+                return false;
+            }
+            if t.name == spelled || t.display_name() == spelled {
+                return true;
+            }
+            let Some(Some(m)) = prog.type_modules.get(*i) else {
+                return false;
+            };
+            let last = m.rsplit('.').next().unwrap_or(m);
+            spelled
+                .strip_suffix(t.name.as_str())
+                .and_then(|p| p.strip_suffix('.'))
+                .is_some_and(|p| p == m || p == last)
+        })
+        .map(|(i, _)| TypeId(i as u32))
+        .collect()
+}
+
 fn implementors(
     prog: &Program,
     interface: &str,
@@ -114,22 +152,20 @@ fn implementors(
             "the roots of the implementors of `{interface}` name no method"
         ));
     }
-    let named: Vec<TypeId> = prog
-        .types
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            matches!(t.kind, TypeDefKind::Interface { .. })
-                && (t.name == interface || t.display_name() == interface)
-        })
-        .map(|(i, _)| TypeId(i as u32))
-        .collect();
+    let named = interfaces_named(prog, interface);
     let iface = match named.as_slice() {
         [one] => *one,
         [] => return Err(format!("no interface `{interface}` in the program")),
-        _ => {
+        many => {
+            let mut spelled: Vec<String> = many
+                .iter()
+                .map(|id| format!("`{}`", qualified_name(prog, *id)))
+                .collect();
+            spelled.sort();
             return Err(format!(
-                "`{interface}` names more than one interface: write the module's name before it"
+                "`{interface}` names more than one interface: write the module's name before it \
+                 ({})",
+                spelled.join(", ")
             ));
         }
     };
