@@ -319,7 +319,11 @@ impl SlotBuf {
     /// succeeded, so a refusal loses nothing. Dropping the guard without [`Publishing::send`]
     /// publishes nothing.
     pub fn begin_publish(&self) -> Result<Publishing<'_>, SlotError> {
-        if self.main.swap(true, Ordering::Acquire) {
+        if self
+            .main
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotError::Busy(SlotBusy { main: true }));
         }
         let guard = Publishing { slot: self };
@@ -361,7 +365,11 @@ impl SlotBuf {
         if new.elem != self.elem {
             return Err(SlotError::Elem);
         }
-        if self.main.swap(true, Ordering::Acquire) {
+        if self
+            .main
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotError::Busy(SlotBusy { main: true }));
         }
         Ok(Publishing { slot: self }.send(new))
@@ -369,7 +377,11 @@ impl SlotBuf {
 
     /// Frees the buffers the audio side gave back; how many. Main side.
     pub fn collect(&self) -> Result<usize, SlotBusy> {
-        if self.main.swap(true, Ordering::Acquire) {
+        if self
+            .main
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: true });
         }
         let n = self.collect_held();
@@ -445,7 +457,11 @@ impl SlotBuf {
     /// [`SlotBuf::latch_raw`] for a caller that may share the audio side with another thread:
     /// the side is taken for the call, and `Err` says another call holds it.
     pub fn latch(&self) -> Result<bool, SlotBusy> {
-        if self.audio.swap(true, Ordering::Acquire) {
+        if self
+            .audio
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: false });
         }
         // SAFETY: the flag makes this the only user of the audio side, and its release below and
@@ -479,7 +495,11 @@ impl SlotBuf {
 
     /// [`SlotBuf::swapped_raw`] with the audio side taken for the call.
     pub fn swapped(&self) -> Result<bool, SlotBusy> {
-        if self.audio.swap(true, Ordering::Acquire) {
+        if self
+            .audio
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: false });
         }
         // SAFETY: the flag makes this the only user of the audio side.
@@ -502,7 +522,11 @@ impl SlotBuf {
     /// [`SlotBusy`] if the audio side is held already (by another hold) or a checked call is
     /// inside it at this moment.
     pub fn hold_audio(self: &Arc<Self>) -> Result<SlotHold, SlotBusy> {
-        if self.audio.swap(true, Ordering::Acquire) {
+        if self
+            .audio
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: false });
         }
         Ok(SlotHold {
@@ -516,7 +540,11 @@ impl SlotBuf {
     /// interpreter's view does). `None` before the first latch. The audio side taken for the
     /// call. Dropping the returned `Arc` may free the buffer, on the dropping thread.
     pub fn current_shared(&self) -> Result<Option<Arc<Published>>, SlotBusy> {
-        if self.audio.swap(true, Ordering::Acquire) {
+        if self
+            .audio
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: false });
         }
         let p = self.cur.load(Ordering::Relaxed);
@@ -625,7 +653,13 @@ impl SlotHold {
     /// Runs `f` with `latching` taken, so that two threads in the hold's calls get
     /// [`SlotBusy`] and not a race; its release and the next acquire order the calls.
     fn with_audio<R>(&self, f: impl FnOnce(&SlotBuf) -> R) -> Result<R, SlotBusy> {
-        if self.latching.swap(true, Ordering::Acquire) {
+        // A compare-exchange, not a swap: a call that loses writes nothing, so the flag's last
+        // write is always the winner's release.
+        if self
+            .latching
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(SlotBusy { main: false });
         }
         let r = f(&self.slot);

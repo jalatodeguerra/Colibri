@@ -182,10 +182,12 @@ fn the_calls_of_a_hold_race_each_other_and_the_main_side() {
         other.join().unwrap();
         main.join().unwrap();
         // SAFETY: as above; every other thread has finished.
-        // A latch here may still find the flag taken: loom lets an exchange that lost the race
-        // read the flag's old value after the winner released it, so only the absence of a
-        // race is asserted, and the buffer is freed by the slot's drop whoever latched it.
-        let _ = unsafe { hold.latch() };
+        // Every call through the hold has ended, so its flag is free again: a call that lost the
+        // race wrote nothing (a compare-exchange, not a swap).
+        assert!(
+            unsafe { hold.latch() }.is_ok(),
+            "the hold's flag stayed taken"
+        );
         s.collect().unwrap();
         drop(hold);
         drop(s);

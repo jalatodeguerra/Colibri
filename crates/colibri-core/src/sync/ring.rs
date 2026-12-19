@@ -433,7 +433,11 @@ impl RingBuf {
             self.nfields,
             "a slot of the wrong width"
         );
-        if self.producing.swap(true, Ordering::Acquire) {
+        if self
+            .producing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(RingBusy { producer: true });
         }
         // SAFETY: the flag makes this the only user of the producer end, and its release below
@@ -446,7 +450,11 @@ impl RingBuf {
     /// [`RingBuf::pop_raw`] with the end taken for the call.
     pub fn try_pop(&self, out: &mut [u64]) -> Result<bool, RingBusy> {
         assert_eq!(out.len() as u64, self.nfields, "a slot of the wrong width");
-        if self.consuming.swap(true, Ordering::Acquire) {
+        if self
+            .consuming
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(RingBusy { producer: false });
         }
         // SAFETY: as in `try_push`, for the consumer end.
@@ -471,7 +479,10 @@ impl RingBuf {
             RingEnd::Producer => &self.producing,
             RingEnd::Consumer => &self.consuming,
         };
-        if flag.swap(true, Ordering::Acquire) {
+        if flag
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(RingBusy {
                 producer: end == RingEnd::Producer,
             });
@@ -488,7 +499,11 @@ impl RingBuf {
     /// [`RingBusy`] while a pop runs; a push may run meanwhile, as it never writes the slots
     /// between `head` and `tail`. It allocates.
     pub fn snapshot(&self) -> Result<(u64, u64, Vec<u64>), RingBusy> {
-        if self.consuming.swap(true, Ordering::Acquire) {
+        if self
+            .consuming
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             return Err(RingBusy { producer: false });
         }
         let h = self.head.0.load(Ordering::Relaxed);
