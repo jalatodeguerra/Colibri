@@ -320,14 +320,16 @@ unsafe fn call(ptr: *const u8, shape: &str, io: &mut IoBlock, args: &[V]) -> u64
                 *const u8,
                 extern "C" fn(Io, u64) -> f64,
             >(ptr)(io, i(args[0]) as u64)),
-            "S>W" => u64::from(std::mem::transmute::<
-                *const u8,
-                extern "C" fn(Io, f32) -> u32,
-            >(ptr)(io, sg(args[0]))),
+            // The compiled ABI: the `int` result and parameter are 64 bits wide, so all of them
+            // are read and compared (the interpreter's `u32` is zero-extended).
+            "S>W" => std::mem::transmute::<*const u8, extern "C" fn(Io, f32) -> u64>(ptr)(
+                io,
+                sg(args[0]),
+            ),
             "W>S" => u64::from(f32::to_bits(std::mem::transmute::<
                 *const u8,
-                extern "C" fn(Io, u32) -> f32,
-            >(ptr)(io, i(args[0]) as u32))),
+                extern "C" fn(Io, u64) -> f32,
+            >(ptr)(io, i(args[0]) as u64))),
             other => panic!("shape {other}"),
         }
     }

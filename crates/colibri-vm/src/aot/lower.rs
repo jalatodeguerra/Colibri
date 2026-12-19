@@ -1082,6 +1082,7 @@ impl<'a, 'b> Em<'a, 'b> {
             MathHost::FloorMod => self.floor_mod(a, args[1], pc),
             // The bits of the number, exactly (`nan` payloads included): a move between
             // register files, no arithmetic.
+            // Exact only while Cranelift's `enable_nan_canonicalization` stays off (it is by default).
             MathHost::ToBits => self.b.ins().bitcast(I64, MemFlagsData::new(), a),
             MathHost::FromBits => self.b.ins().bitcast(F64, MemFlagsData::new(), a),
             MathHost::F32ToBits => {
