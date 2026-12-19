@@ -54,18 +54,18 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("str");
     plain(m.register_fn_named("parse_int", ["text"], |text: String| parse_int(&text)))?;
-    plain(
-        m.register_fn_named(
-            "parse_int_radix",
-            ["text", "radix"],
-            |cx: &mut Ctx, text: String, radix: i64| {
-                let Some(radix) = u32::try_from(radix).ok().filter(|r| (2..=36).contains(r)) else {
-                    cx.raise(format!("`parse_int_radix` needs a radix from 2 to 36, found {radix}"));
-                };
-                parse_radix(&text, radix)
-            },
-        ),
-    )?;
+    plain(m.register_fn_named(
+        "parse_int_radix",
+        ["text", "radix"],
+        |cx: &mut Ctx, text: String, radix: i64| {
+            let Some(radix) = u32::try_from(radix).ok().filter(|r| (2..=36).contains(r)) else {
+                cx.raise(format!(
+                    "`parse_int_radix` needs a radix from 2 to 36, found {radix}"
+                ));
+            };
+            parse_radix(&text, radix)
+        },
+    ))?;
     plain(m.register_fn_named("parse_float", ["text"], |text: String| parse_float(&text)))?;
     plain(
         m.register_fn_named("parse_bool", ["text"], |text: String| match text.as_str() {

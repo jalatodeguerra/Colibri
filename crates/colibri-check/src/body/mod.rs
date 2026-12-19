@@ -2,6 +2,7 @@
 //! statements. Expressions are in [`crate::expr`], calls in [`crate::call`].
 
 mod entry;
+pub(crate) use entry::too_many_locals;
 mod scope;
 mod stmt;
 

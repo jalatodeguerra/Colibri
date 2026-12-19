@@ -21,6 +21,20 @@ enum BodySrc<'x> {
     Expr(&'x ast::Expr),
 }
 
+/// The error for a body whose variables could not be numbered by the bytecode VM.
+pub(crate) fn too_many_locals(count: usize, span: Span) -> Option<Diagnostic> {
+    (count > crate::types::MAX_REGISTERS).then(|| {
+        Diagnostic::error(
+            format!(
+                "this function has too many local variables ({count}; at most {})",
+                crate::types::MAX_REGISTERS
+            ),
+            span,
+        )
+        .with_hint("split it into smaller functions")
+    })
+}
+
 impl<'c, 'a> FnCtx<'c, 'a> {
     // ---- entry points ----
 
@@ -62,6 +76,9 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                 )
                 .with_hint("give the pieces a name with a `struct`"),
             );
+        }
+        if let Some(d) = too_many_locals(self.locals.len(), span) {
+            diags.push(d);
         }
         for d in diags {
             self.ck.report(d);

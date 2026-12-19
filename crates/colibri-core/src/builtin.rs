@@ -442,7 +442,9 @@ pub trait Builtins: Engine {
             | Builtin::BytesBuilderPushI32Le
             | Builtin::BytesBuilderPushI64Le
             | Builtin::BytesBuilderPushF32Le
-            | Builtin::BytesBuilderPushF64Le => return self.bytes_builder_op(fiber, op, args, span),
+            | Builtin::BytesBuilderPushF64Le => {
+                return self.bytes_builder_op(fiber, op, args, span);
+            }
             Builtin::BufNew
             | Builtin::BufShow
             | Builtin::BufLen

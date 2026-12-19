@@ -347,6 +347,12 @@ pub enum Ty {
 /// this.
 pub(crate) const MAX_TYPE_PARTS: usize = 4096;
 
+/// How many local variables a function (or closure) may have, and how many elements a list
+/// literal: the bytecode VM numbers the registers of a frame with 16 bits, and a variable or an
+/// element each takes one. The bound is a little under that number so that the temporaries
+/// of the expressions around them fit too.
+pub(crate) const MAX_REGISTERS: usize = 60_000;
+
 impl Ty {
     /// `int`, the default integer type.
     pub const INT: Ty = Ty::Int(IntTy::I64);

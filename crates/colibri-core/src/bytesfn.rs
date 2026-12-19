@@ -294,9 +294,17 @@ fn le_width(op: Builtin) -> usize {
     use Builtin::*;
     match op {
         BytesU16Le | BytesBuilderPushU16Le => 2,
-        BytesU32Le | BytesI32Le | BytesF32Le | BytesBuilderPushU32Le | BytesBuilderPushI32Le
+        BytesU32Le
+        | BytesI32Le
+        | BytesF32Le
+        | BytesBuilderPushU32Le
+        | BytesBuilderPushI32Le
         | BytesBuilderPushF32Le => 4,
-        BytesU64Le | BytesI64Le | BytesF64Le | BytesBuilderPushU64Le | BytesBuilderPushI64Le
+        BytesU64Le
+        | BytesI64Le
+        | BytesF64Le
+        | BytesBuilderPushU64Le
+        | BytesBuilderPushI64Le
         | BytesBuilderPushF64Le => 8,
         _ => 0,
     }

@@ -30,6 +30,20 @@ impl FnCtx<'_, '_> {
             Some(Ty::Error) => Ty::Error,
             _ => self.fresh_var(VarKind::General),
         };
+        if items.len() > crate::types::MAX_REGISTERS {
+            self.ck.report(
+                Diagnostic::error(
+                    format!(
+                        "this list has too many elements ({}; at most {})",
+                        items.len(),
+                        crate::types::MAX_REGISTERS
+                    ),
+                    span,
+                )
+                .with_hint("build it in pieces, or read the data from a file"),
+            );
+            return self.error_expr(span);
+        }
         let mut values = Vec::new();
         let mut first: Option<Span> = None;
         let annotated = matches!(expected.map(|t| self.infer.shallow(t)), Some(Ty::List(_)));

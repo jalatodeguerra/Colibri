@@ -1479,3 +1479,19 @@ fn a_chunk_kept_across_a_patch_does_not_take_a_global_for_a_new_callee() {
     let again = m.enter(&mut fiber, Rc::clone(&old), vec![]).0;
     assert!(matches!(again, Ok(Value::Int(22))), "{again:?}");
 }
+
+/// The largest function the checker lets through still fits the bytecode VM's registers: the
+/// bound in the checker (`MAX_REGISTERS`) is below what the compiler can number.
+#[test]
+fn the_largest_function_the_checker_accepts_compiles() {
+    let many_locals = (0..60_000).fold(String::from("fn main() {\n"), |s, i| {
+        s + &format!("    let a{i} = {i}\n")
+    }) + "    print(a0 + a59999)\n}\n";
+    crate::source::compile_source(&many_locals).expect("60000 variables compile");
+    let items = (0..60_000)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let long_list = format!("fn main() {{\n    let x = [{items}]\n    print(x.len())\n}}\n");
+    crate::source::compile_source(&long_list).expect("a list of 60000 elements compiles");
+}
