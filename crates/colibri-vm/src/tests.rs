@@ -1484,14 +1484,63 @@ fn a_chunk_kept_across_a_patch_does_not_take_a_global_for_a_new_callee() {
 /// bound in the checker (`MAX_REGISTERS`) is below what the compiler can number.
 #[test]
 fn the_largest_function_the_checker_accepts_compiles() {
-    let many_locals = (0..60_000).fold(String::from("fn main() {\n"), |s, i| {
+    use colibri_check::types::MAX_REGISTERS;
+    let many_locals = (0..MAX_REGISTERS).fold(String::from("fn main() {\n"), |s, i| {
         s + &format!("    let a{i} = {i}\n")
-    }) + "    print(a0 + a59999)\n}\n";
-    crate::source::compile_source(&many_locals).expect("60000 variables compile");
-    let items = (0..60_000)
+    }) + &format!("    print(a0 + a{})\n}}\n", MAX_REGISTERS - 1);
+    crate::source::compile_source(&many_locals).expect("the most variables compile");
+    let items = (0..MAX_REGISTERS)
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join(",");
     let long_list = format!("fn main() {{\n    let x = [{items}]\n    print(x.len())\n}}\n");
-    crate::source::compile_source(&long_list).expect("a list of 60000 elements compiles");
+    crate::source::compile_source(&long_list).expect("a list of the most elements compiles");
+    let holes = (0..MAX_REGISTERS).map(|i| format!("{{{i}}}")).collect::<String>();
+    let long_string = format!("fn main() {{\n    print(\"{holes}\".len())\n}}\n");
+    crate::source::compile_source(&long_string).expect("a string of the most parts compiles");
+}
+
+/// Each bound of the checker is met alone by the programs below, and together they need more
+/// registers than a frame has: the checker cannot see that (the temporaries of the expressions
+/// count too), so the VM reports it, when the function is called, as a plain panic that names the
+/// function and not as an internal error.
+#[test]
+fn a_function_that_needs_too_many_registers_panics_plainly() {
+    let locals = |n: usize| (0..n).map(|i| format!("    let a{i} = {i}\n")).collect::<String>();
+    let cases = [
+        // Variables and a list literal that each fit.
+        {
+            let items = (0..10_000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            format!(
+                "fn big() -> int {{\n{}    let x = [{items}]\n    return a0 + x.len()\n}}\nfn main() {{\n    print(big())\n}}\n",
+                locals(59_000)
+            )
+        },
+        // A list whose every element needs a temporary of its own.
+        {
+            let items = (0..59_000)
+                .map(|i| format!("[{i}][0]"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "fn big() -> int {{\n    let x = [{items}]\n    return x.len()\n}}\nfn main() {{\n    print(big())\n}}\n"
+            )
+        },
+        // Variables and the parts of a string.
+        {
+            let holes = (0..6_000).map(|i| format!("{{a{}}}", i % 100)).collect::<String>();
+            format!(
+                "fn big() -> int {{\n{}    let s = \"{holes}\"\n    return s.len()\n}}\nfn main() {{\n    print(big())\n}}\n",
+                locals(59_999)
+            )
+        },
+    ];
+    for (n, src) in cases.iter().enumerate() {
+        let out = crate::source::run_source(src);
+        let panic = out.panic.unwrap_or_else(|| panic!("case {n} ran: {}", out.stdout));
+        assert_eq!(
+            panic, "`big` needs more than 65,535 registers; split it into smaller functions",
+            "case {n}"
+        );
+    }
 }

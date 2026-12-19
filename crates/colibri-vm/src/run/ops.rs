@@ -114,7 +114,8 @@ impl Machine {
             // A guarded function is called through its stub, which the compile just made.
             Some(Ok(c)) => Ok(self.fns[f.0 as usize].chunk.get().map_or(c, Rc::clone)),
             Some(Err(msg)) => {
-                Err(self.internal(fiber, span, &format!("cannot compile a function: {msg}")))
+                let text = crate::compile::compile_failure_message(&msg);
+                Err(self.panic(fiber, span, text))
             }
             None => Err(self.internal(fiber, span, "unknown function")),
         }

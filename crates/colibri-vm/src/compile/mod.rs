@@ -363,6 +363,22 @@ fn free_types(program: &Program) -> Vec<bool> {
     }
 }
 
+/// What a body that needs more registers than a frame can number is told: the one compile
+/// failure that is the program's doing (the checker's bounds on locals, list elements and
+/// interpolation parts keep most bodies away from it, but the temporaries of the expressions
+/// around them count too), so it reaches the user as a plain panic and not an internal error.
+const TOO_MANY_REGISTERS: &str = "needs more than 65,535 registers; split it into smaller functions";
+
+/// The text of the panic for a body that did not compile: the program's own doing is said
+/// plainly, anything else is an internal error.
+pub(crate) fn compile_failure_message(why: &str) -> String {
+    if why.ends_with(TOO_MANY_REGISTERS) {
+        why.to_string()
+    } else {
+        format!("internal error: {why}")
+    }
+}
+
 /// Why a body did not compile.
 #[derive(Debug)]
 pub(crate) enum Fail {
@@ -907,14 +923,16 @@ impl<'a> FnCompiler<'a> {
         c.function();
         c.emit_pads();
         if let Some(f) = c.failure.take() {
-            return Err(f);
+            return Err(match f {
+                Fail::Message(m) if m == TOO_MANY_REGISTERS => {
+                    Fail::Message(format!("`{}` {TOO_MANY_REGISTERS}", body.name))
+                }
+                f => f,
+            });
         }
         let nregs = c.nlocals + c.max_temps;
         if nregs >= usize::from(u16::MAX) {
-            return Err(Fail::Message(format!(
-                "`{}` needs more registers than the bytecode VM supports",
-                body.name
-            )));
+            return Err(Fail::Message(format!("`{}` {TOO_MANY_REGISTERS}", body.name)));
         }
         // Never in a chunk compiled for a debugger: it may exchange the `Step` a back edge
         // would skip for a `Breakpoint`.
@@ -1474,7 +1492,7 @@ impl<'a> FnCompiler<'a> {
     pub(crate) fn alloc(&mut self, kind: Kind) -> Reg {
         let r = self.next_reg();
         if r >= usize::from(u16::MAX) {
-            self.fail("a body needs more registers than the bytecode VM supports");
+            self.fail(TOO_MANY_REGISTERS);
             return 0;
         }
         let inline = if kind == Kind::Scalar {

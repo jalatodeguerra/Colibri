@@ -1,5 +1,5 @@
-//! A function with more variables than the bytecode VM can number, or a list literal with more
-//! elements, is an error at the function or the literal, not a failure when it first runs.
+//! A function with more variables than the bytecode VM can number, a list literal with more
+//! elements, or a string with more parts, is an error at the function or the literal, not a failure when it first runs.
 
 use colibri_syntax::{FileId, Severity, parse_file};
 
@@ -35,7 +35,8 @@ fn a_function_with_too_many_variables_is_an_error_at_the_function() {
             .starts_with("this function has too many local variables (60001;"),
         "{found:?}"
     );
-    assert_eq!(found[0].1, 0..src.trim_end().len());
+    // At the name of the function, not the whole of it.
+    assert_eq!(found[0].1, 3..7);
 }
 
 #[test]
@@ -79,6 +80,28 @@ fn a_list_literal_with_too_many_elements_is_an_error_at_the_literal() {
     let ok = format!(
         "fn main() {{\n    let x = [{}]\n    print(x.len())\n}}\n",
         items(60_000)
+    );
+    assert_eq!(errors(&ok), []);
+}
+
+#[test]
+fn a_string_with_too_many_parts_is_an_error_at_the_string() {
+    let string = |n: usize| (0..n).map(|_| "{1}").collect::<String>();
+    let src = format!(
+        "fn main() {{\n    let x = \"{}\"\n    print(x.len())\n}}\n",
+        string(60_001)
+    );
+    let found = errors(&src);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0]
+            .0
+            .starts_with("this string has too many parts (60001;"),
+        "{found:?}"
+    );
+    let ok = format!(
+        "fn main() {{\n    let x = \"{}\"\n    print(x.len())\n}}\n",
+        string(60_000)
     );
     assert_eq!(errors(&ok), []);
 }

@@ -77,7 +77,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                 .with_hint("give the pieces a name with a `struct`"),
             );
         }
-        if let Some(d) = too_many_locals(self.locals.len(), span) {
+        if let Some(d) = too_many_locals(self.locals.len(), self.name_span.unwrap_or(span)) {
             diags.push(d);
         }
         for d in diags {
@@ -233,7 +233,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     }
 
     pub fn check_fn_body(
-        self,
+        mut self,
         decl: &ast::FnDecl,
         params: &[ParamInfo<'a>],
         ret: &Ty,
@@ -245,6 +245,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             Some(ast::FnBody::Expr(e)) => Some(BodySrc::Expr(e)),
             None => None,
         };
+        self.name_span = Some(decl.name.span);
         self.check_body_src(src, params, ret, ret_span, span)
     }
 

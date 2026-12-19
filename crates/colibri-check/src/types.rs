@@ -347,11 +347,14 @@ pub enum Ty {
 /// this.
 pub(crate) const MAX_TYPE_PARTS: usize = 4096;
 
-/// How many local variables a function (or closure) may have, and how many elements a list
-/// literal: the bytecode VM numbers the registers of a frame with 16 bits, and a variable or an
-/// element each takes one. The bound is a little under that number so that the temporaries
-/// of the expressions around them fit too.
-pub(crate) const MAX_REGISTERS: usize = 60_000;
+/// How many local variables a function (or closure) may have, how many elements a list
+/// literal, and how many parts a string with `{..}` holes: the bytecode VM numbers the
+/// registers of a frame with 16 bits, and a variable, an element or a part each takes one. This
+/// bound is an early, readable error for the plain cases; it does not promise that a function
+/// fits (the temporaries of the expressions around the counted things need registers too, and
+/// the bounds add up), so the VM still reports a function that needs more than it can number,
+/// as a panic that names the function.
+pub const MAX_REGISTERS: usize = 60_000;
 
 impl Ty {
     /// `int`, the default integer type.

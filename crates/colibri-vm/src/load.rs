@@ -102,7 +102,7 @@ impl Machine {
                     .ok_or_else(|| bare_panic("internal error: the program has no script"))?;
                 let chunk = slot
                     .chunk(None, &self.env)
-                    .map_err(|m| bare_panic(&format!("internal error: {m}")))?;
+                    .map_err(|m| bare_panic(&crate::compile::compile_failure_message(&m)))?;
                 (Callee::Value, "<script>".to_string(), Some(chunk))
             }
             EntryPart::Main(f) => {
@@ -131,7 +131,7 @@ impl Machine {
     fn run_module_parts(&mut self, fiber: &mut VmFiber) -> Result<(), Box<PanicInfo>> {
         self.run_inits_only(fiber)?;
         if let Some(chunk) = self.script.as_ref().map(|s| s.chunk(None, &self.env)) {
-            let chunk = chunk.map_err(|m| bare_panic(&format!("internal error: {m}")))?;
+            let chunk = chunk.map_err(|m| bare_panic(&crate::compile::compile_failure_message(&m)))?;
             let value = self.enter_from_host(fiber, false, |this, fiber| {
                 this.enter(fiber, chunk, Vec::new()).0
             })?;
@@ -148,7 +148,7 @@ impl Machine {
         let slot: &Slot = &self.global_inits[g];
         let chunk = slot
             .chunk(None, &self.env)
-            .map_err(|m| bare_panic(&format!("internal error: {m}")))?;
+            .map_err(|m| bare_panic(&crate::compile::compile_failure_message(&m)))?;
         self.enter_from_host(fiber, false, |this, fiber| {
             this.enter(fiber, chunk, Vec::new()).0
         })
@@ -165,7 +165,7 @@ impl Machine {
             Some(Ok(c)) => c,
             Some(Err(m)) => {
                 self.release_all(args);
-                return Err(bare_panic(&format!("internal error: {m}")));
+                return Err(bare_panic(&crate::compile::compile_failure_message(&m)));
             }
             None => {
                 self.release_all(args);

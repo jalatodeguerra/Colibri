@@ -250,7 +250,7 @@ impl Machine {
         {
             match slot
                 .chunk(None, &self.env)
-                .map_err(|m| bare_panic(&format!("internal error: {m}")))
+                .map_err(|m| bare_panic(&crate::compile::compile_failure_message(&m)))
             {
                 Ok(chunk) => {
                     match self.enter_from_host(fiber, false, |this, fiber| {

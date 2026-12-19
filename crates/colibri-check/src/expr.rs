@@ -252,6 +252,20 @@ impl FnCtx<'_, '_> {
             }
         }
         flush(&mut text, &mut parts, self);
+        if parts.len() > crate::types::MAX_REGISTERS {
+            self.ck.report(
+                Diagnostic::error(
+                    format!(
+                        "this string has too many parts ({}; at most {})",
+                        parts.len(),
+                        crate::types::MAX_REGISTERS
+                    ),
+                    span,
+                )
+                .with_hint("build it in pieces, or read the data from a file"),
+            );
+            return self.error_expr(span);
+        }
         match parts.len() {
             0 => self.mk(hir::ExprKind::Lit(Lit::Str(Rc::from(""))), Ty::Str, span),
             1 if matches!(parts[0].kind, hir::ExprKind::Lit(_)) => {
