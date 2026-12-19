@@ -854,7 +854,7 @@ impl Gen {
     }
 
     fn stmt(&mut self, d: u32) {
-        match self.rng.below(36) {
+        match self.rng.below(39) {
             0..=3 => {
                 let ty = *self
                     .rng
@@ -993,6 +993,8 @@ impl Gen {
             27..=29 => self.str_stmt(d),
             30..=32 => self.field_loop(d),
             33..=35 => self.option_stmt(d),
+            // The writes (17..=20, 25..=26 and 36..=38 of the 39 draws): their share is the nine
+            // of 36 they had before the statements of strings, options and field loops.
             _ => self.write_stmt(),
         }
     }
