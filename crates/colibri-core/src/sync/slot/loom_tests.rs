@@ -182,8 +182,10 @@ fn the_calls_of_a_hold_race_each_other_and_the_main_side() {
         other.join().unwrap();
         main.join().unwrap();
         // SAFETY: as above; every other thread has finished.
-        // Every call through the hold has ended, so its flag is free again: a call that lost the
-        // race wrote nothing (a compare-exchange, not a swap).
+        // Every call through the hold has ended, so its flag is free again. The flags are taken
+        // with a compare-exchange: a swap is just as correct in C11 (a losing swap writes right
+        // after the winner's take, before its release), but loom 0.7 does not order a
+        // read-modify-write against later stores and reports the flag still taken.
         assert!(
             unsafe { hold.latch() }.is_ok(),
             "the hold's flag stayed taken"

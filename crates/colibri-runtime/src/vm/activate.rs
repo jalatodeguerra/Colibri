@@ -115,8 +115,7 @@ impl Activation {
     /// ([`BufferSlot::publish`](crate::BufferSlot::publish) and `collect`) may run on any
     /// other thread at the same time. A slot another thread is latching at that moment is
     /// skipped and counted in [`SlotLatch::busy`] (only another call of this method can be on
-    /// it: the activation holds the side against everything else). Not valid after
-    /// [`Vm::deactivate`].
+    /// it: the activation holds the side against everything else).
     ///
     /// # Safety
     ///
