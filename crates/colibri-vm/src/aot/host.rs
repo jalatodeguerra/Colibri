@@ -38,15 +38,14 @@
 //!   -> ret` of `int`, `float` and `bool` ([`Lowering::Shim`]).
 
 use colibri_check::hir::{
-    Builtin, HostFnId, Intrinsic, IoAccessor, MathFn, Num, NumMethod, Program,
+    Builtin, HostFnDef, HostFnId, Intrinsic, IoAccessor, MathFn, Num, NumMethod, Program,
 };
 use colibri_check::host::STD_PREFIX;
-use colibri_check::types::{IntTy, Ty};
+use colibri_check::types::{IntTy, SLICE_MUT_TYPE, SLICE_TYPE, Ty};
 
 use colibri_rt_abi::ShimTy;
 
 use colibri_check::hir::IoTy;
-use colibri_core::buf::ElemKind;
 
 use super::kinds::{IO_NOT_STORED, Kind, kind_of};
 use crate::bytecode::{Chunk, Site};
@@ -188,6 +187,11 @@ pub(super) struct HostCall {
     pub ret: Kind,
 }
 
+/// Whether parameter `i`, of kind `k`, is the `self` of a method of the io class that `k` names.
+fn io_receiver(hf: &HostFnDef, i: usize, k: &Kind) -> bool {
+    matches!(k, Kind::Io(t) if i == 0 && hf.receiver == Some(*t))
+}
+
 /// The host call of site `site` of `chunk`, or why compiled code cannot make it.
 pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<HostCall, String> {
     let Some(Site::Host(id, _, type_args)) = chunk.sites.get(usize::from(site)) else {
@@ -213,7 +217,8 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
     let def = &prog.fns[hf.f.0 as usize];
     let mut params = Vec::new();
     for (i, p) in def.sig.params.iter().enumerate() {
-        let what = if i == 0 && def.name.contains('.') {
+        let is_receiver = i == 0 && hf.receiver.is_some();
+        let what = if is_receiver {
             "the receiver".to_string()
         } else {
             format!("parameter {i}")
@@ -221,10 +226,10 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
         let k = kind_of(prog, p).map_err(|e| format!("{what} of `{name}`: {e}"))?;
         // An io value is passed to the methods of its own class (the receiver) and nowhere else:
         // a function that takes one as an argument could keep it.
-        if matches!(k, Kind::Io(_)) && !(i == 0 && def.name.contains('.')) {
+        if matches!(k, Kind::Io(_)) && !io_receiver(hf, i, &k) {
             return Err(format!(
                 "{what} of `{name}` is an `@io` value: only the methods of an `@io` class take \
-                 one, as their receiver"
+                 one, as their `self`"
             ));
         }
         params.push(k);
@@ -241,15 +246,18 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
             // The checker validated the signature against the accessor; the compiler lowers
             // loads of fixed types and so checks it again, whoever built the program.
             let index = acc.index().map(|_| Kind::Int);
-            let want_ret = match acc.result() {
-                IoTy::Int => Kind::Int,
-                IoTy::Float => Kind::Float,
-                IoTy::Bool => Kind::Bool,
-                IoTy::Slice | IoTy::SliceMut => Kind::Buf(ElemKind::F32),
+            // The exact type, not its kind: a `Buffer[f32]` has the kind of a `Slice[f32]` but is
+            // not the lent view the accessor gives.
+            let want_ty = match acc.result() {
+                IoTy::Int => Ty::Int(IntTy::I64),
+                IoTy::Float => Ty::Float,
+                IoTy::Bool => Ty::Bool,
+                IoTy::Slice => Ty::Adt(SLICE_TYPE, vec![Ty::F32]),
+                IoTy::SliceMut => Ty::Adt(SLICE_MUT_TYPE, vec![Ty::F32]),
             };
             let ok = matches!(params.first(), Some(Kind::Io(_)))
                 && params[1..].iter().cloned().eq(index)
-                && ret == want_ret;
+                && def.sig.ret == want_ty;
             if !ok {
                 return Err(format!(
                     "`{name}` is `@io({})` and does not have its signature `{}`",
@@ -526,10 +534,12 @@ pub(super) fn shim_use(prog: &Program, id: HostFnId, slot: u32) -> super::ShimUs
         _ => ShimTy::Unit,
     };
     // The receiver of a method of an io class is the block, which every shim is given first.
-    let io_receiver = matches!(
-        def.sig.params.first().map(|t| kind_of(prog, t)),
-        Some(Ok(Kind::Io(_)))
-    );
+    let io_receiver = def
+        .sig
+        .params
+        .first()
+        .and_then(|t| kind_of(prog, t).ok())
+        .is_some_and(|k| io_receiver(hf, 0, &k));
     super::ShimUse {
         host_fn: id,
         name: format!("{}.{}", hf.module, hf.name),

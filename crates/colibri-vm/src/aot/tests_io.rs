@@ -58,6 +58,10 @@ impl Plain {
     @realtime fn n(self) -> int
 }
 @realtime fn take(io: Io, x: int) -> int
+@host class Other {}
+impl Other {
+    @realtime fn peek(io: Io, k: int) -> int
+}
 fn make_io() -> Io
 fn make_ev() -> Ev
 ";
@@ -368,6 +372,7 @@ fn setup(d: &Rc<Data>) -> Setup {
             ),
             ("Plain.n", imp(d, |_, _| Ok(CoValue::Int(2)))),
             ("take", imp(d, |_, _| Ok(CoValue::Int(3)))),
+            ("Other.peek", imp(d, |_, _| Ok(CoValue::Int(4)))),
             (
                 "make_io",
                 imp(d, |_, _| {
@@ -1070,6 +1075,44 @@ fn an_io_value_goes_to_the_methods_of_its_class_and_to_no_other_function() {
         m.contains("`host.take`") && m.contains("only the methods of an `@io` class take one"),
         "{m}"
     );
+}
+
+#[test]
+fn a_static_method_of_another_host_class_is_not_a_receiver_of_an_io_value() {
+    // `Other.peek(io, 3)`: the name has a `.`, but there is no `self`: the shim would drop `io`
+    // and record `fn(io, int)` for `fn(int)`.
+    let m = refused(
+        "@realtime\nfn f(io: Io) -> int => Other.peek(io, 3)\n",
+        &["f"],
+    );
+    assert!(
+        m.contains("`host.Other.peek`")
+            && m.contains("only the methods of an `@io` class take one"),
+        "{m}"
+    );
+}
+
+#[test]
+fn only_the_first_64_channels_can_be_constant() {
+    let mut r = rig(ALL);
+    let d = Rc::clone(&r.d);
+    // 65 input channels (all the same data), only channel 0 marked constant.
+    let ptrs: Rc<Vec<*const f32>> = Rc::new((0..65).map(|_| d.in_ptrs[0]).collect());
+    r.h.io_fill = Some(Rc::new(move |io: &mut IoBlock| {
+        d.fill()(io);
+        io.in_channels = 65;
+        io.constant_in = 1;
+        io.inputs = ptrs.as_ptr();
+    }));
+    let io = r.io.clone();
+    let run = |c: i64| {
+        r.h.run_compiled("t_const", &[Arg::Io(io.clone()), Arg::Int(c)])
+            .0
+    };
+    assert_eq!(run(0), Outcome::Bool(true));
+    assert_eq!(run(1), Outcome::Bool(false));
+    // Bit `64 % 64` is set, but there is no bit 64.
+    assert_eq!(run(64), Outcome::Bool(false));
 }
 
 #[test]

@@ -96,6 +96,10 @@ impl<'a> Checker<'a> {
                             ext: self.host_ext.get(&h.id.0).cloned(),
                             realtime: f.realtime,
                             io: h.io,
+                            receiver: match (&f.receiver, &f.self_ty) {
+                                (Some(_), Some(Ty::Adt(t, _))) => Some(*t),
+                                _ => None,
+                            },
                         },
                     ));
                     Rc::new(host_stub_body(f))

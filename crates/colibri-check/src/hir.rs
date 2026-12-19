@@ -169,6 +169,9 @@ pub struct HostFnDef {
     /// `@io(accessor)` on a method of an io class: the field of the `IoBlock` it reads. Such a
     /// method is also `realtime`.
     pub io: Option<IoAccessor>,
+    /// For a method with a `self` receiver: the type of the class (or struct) it belongs to. A
+    /// static function (`Type.make(...)`) has none, however its first parameter is typed.
+    pub receiver: Option<TypeId>,
 }
 
 /// What a runtime value's type looks like to interface dispatch: the head of a type, without

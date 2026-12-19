@@ -845,6 +845,11 @@ impl<'a, 'b> Em<'a, 'b> {
                 let mask = self.b.ins().load(I64, ro, self.io, f.constant_in);
                 let bit = self.b.ins().ushr(mask, c);
                 let bit = self.b.ins().band_imm_u(bit, 1);
+                // `ushr` takes the shift modulo 64: a channel past the 64th would read bit
+                // `c % 64`. Only the first 64 channels can be constant.
+                let c_lt_64 = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, c, 64);
+                let c_lt_64 = self.b.ins().uextend(I64, c_lt_64);
+                let bit = self.b.ins().band(bit, c_lt_64);
                 self.b.ins().ireduce(I8, bit)
             }
             IoAccessor::EventKind

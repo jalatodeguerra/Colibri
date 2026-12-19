@@ -80,7 +80,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use colibri_check::hir::{FnId, GlobalId, Program};
+use colibri_check::hir::{FnId, GlobalId, IoAccessor, Program};
 use colibri_rt_abi::BudgetHint;
 use colibri_rt_abi::hash::Sha256;
 
@@ -760,6 +760,14 @@ impl Ctx<'_, '_> {
         every_trip
     }
 
+    /// The `@io(accessor)` of the host function that `site` calls, if it is one.
+    fn io_accessor(&self, site: u16) -> Option<IoAccessor> {
+        let Some(Site::Host(id, ..)) = self.an.chunk.sites.get(usize::from(site)) else {
+            return None;
+        };
+        self.prog.host_fns.get(id.0 as usize)?.io
+    }
+
     fn host_name(&self, site: u16) -> Option<String> {
         let Some(Site::Host(id, ..)) = self.an.chunk.sites.get(usize::from(site)) else {
             return None;
@@ -868,6 +876,13 @@ impl Ctx<'_, '_> {
                 }
             }
             Op::CallHost { site, .. } => match self.host_name(site) {
+                // The accessors of an io class say it themselves: no name list needed.
+                _ if self.io_accessor(site) == Some(IoAccessor::Frames) => {
+                    Val::Scaled(Scale::Frames, 1, 0)
+                }
+                _ if self.io_accessor(site) == Some(IoAccessor::EventCount) => {
+                    Val::Scaled(Scale::Events, 1, 0)
+                }
                 Some(name) if self.policy.frames_fns.contains(&name) => {
                     Val::Scaled(Scale::Frames, 1, 0)
                 }

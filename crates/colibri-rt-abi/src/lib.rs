@@ -286,10 +286,13 @@ pub struct IoBlock {
     pub size: u32,
     /// Frames of this call (may be 0: an event-only part).
     pub frames: u32,
+    /// Input channels. Only the first 64 can be marked constant ([`IoBlock::constant_in`] has one
+    /// bit each): channel 64 and up are never constant, whatever the mask.
     pub in_channels: u32,
     pub out_channels: u32,
     pub side_channels: u32,
-    /// Bit `c` set: input channel `c` is constant.
+    /// Bit `c` set: input channel `c` is constant. Only channels 0 to 63 have a bit: a channel
+    /// from 64 up is not constant (`is_constant` is false for it), whatever the mask holds.
     pub constant_in: u64,
     pub inputs: *const *const f32,
     pub outputs: *const *mut f32,
