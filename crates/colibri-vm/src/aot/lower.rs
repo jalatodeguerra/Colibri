@@ -1080,6 +1080,18 @@ impl<'a, 'b> Em<'a, 'b> {
             }
             MathHost::FloorDiv => self.floor_div(a, args[1], pc),
             MathHost::FloorMod => self.floor_mod(a, args[1], pc),
+            // The bits of the number, exactly (`nan` payloads included): a move between
+            // register files, no arithmetic.
+            MathHost::ToBits => self.b.ins().bitcast(I64, MemFlagsData::new(), a),
+            MathHost::FromBits => self.b.ins().bitcast(F64, MemFlagsData::new(), a),
+            MathHost::F32ToBits => {
+                let bits = self.b.ins().bitcast(I32, MemFlagsData::new(), a);
+                self.b.ins().uextend(I64, bits)
+            }
+            MathHost::F32FromBits => {
+                let bits = self.b.ins().ireduce(I32, a);
+                self.b.ins().bitcast(F32, MemFlagsData::new(), bits)
+            }
             MathHost::Gcd => {
                 let r = self
                     .call_table(sl.gcd, &[I64, I64, I64], Some(I64), &[self.io, a, args[1]])

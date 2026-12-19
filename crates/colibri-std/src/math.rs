@@ -148,9 +148,9 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         }),
     )?;
     // The bits of an IEEE 754 number, exactly (`nan` payloads and `-0.0` included).
-    m.register_fn_named("to_bits", ["x"], |x: f64| x.to_bits())?;
-    m.register_fn_named("from_bits", ["bits"], f64::from_bits)?;
-    m.register_fn_named("f32_to_bits", ["x"], |x: f32| x.to_bits())?;
-    m.register_fn_named("f32_from_bits", ["bits"], f32::from_bits)?;
+    realtime(m.register_fn_named("to_bits", ["x"], |x: f64| x.to_bits()))?;
+    realtime(m.register_fn_named("from_bits", ["bits"], f64::from_bits))?;
+    realtime(m.register_fn_named("f32_to_bits", ["x"], |x: f32| x.to_bits()))?;
+    realtime(m.register_fn_named("f32_from_bits", ["bits"], f32::from_bits))?;
     Ok(())
 }

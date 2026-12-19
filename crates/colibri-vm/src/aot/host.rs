@@ -37,9 +37,9 @@ use super::kinds::{Kind, kind_of};
 use crate::bytecode::{Chunk, Site};
 
 /// The functions of the standard `math` module that are marked realtime and are not VM
-/// operations (`Op::Math`): the 21 the compiler lowers. A test of `colibri-std` pins that the
+/// operations (`Op::Math`): the 25 the compiler lowers. A test of `colibri-std` pins that the
 /// module registers exactly these as realtime.
-pub const MATH_HOST_FNS: [&str; 21] = [
+pub const MATH_HOST_FNS: [&str; 25] = [
     "sqrt",
     "floor",
     "ceil",
@@ -61,6 +61,10 @@ pub const MATH_HOST_FNS: [&str; 21] = [
     "floor_div",
     "floor_mod",
     "gcd",
+    "to_bits",
+    "from_bits",
+    "f32_to_bits",
+    "f32_from_bits",
 ];
 
 /// One of the [`MATH_HOST_FNS`].
@@ -87,10 +91,14 @@ pub(super) enum MathHost {
     FloorDiv,
     FloorMod,
     Gcd,
+    ToBits,
+    FromBits,
+    F32ToBits,
+    F32FromBits,
 }
 
 impl MathHost {
-    pub const ALL: [MathHost; 21] = [
+    pub const ALL: [MathHost; 25] = [
         MathHost::Sqrt,
         MathHost::Floor,
         MathHost::Ceil,
@@ -112,6 +120,10 @@ impl MathHost {
         MathHost::FloorDiv,
         MathHost::FloorMod,
         MathHost::Gcd,
+        MathHost::ToBits,
+        MathHost::FromBits,
+        MathHost::F32ToBits,
+        MathHost::F32FromBits,
     ];
 
     /// The name in the module: the entry of [`MATH_HOST_FNS`] at the same position of `ALL`.
@@ -128,7 +140,7 @@ impl MathHost {
 
     /// The parameter kinds and the result kind the standard library registers.
     pub fn signature(self) -> (Vec<Kind>, Kind) {
-        use Kind::{Bool, Float, Int};
+        use Kind::{Bool, F32, Float, Int};
         match self {
             MathHost::Sqrt
             | MathHost::Floor
@@ -148,6 +160,10 @@ impl MathHost {
             | MathHost::Gcd => (vec![Int, Int], Int),
             MathHost::IClamp => (vec![Int, Int, Int], Int),
             MathHost::IAbs | MathHost::ISign => (vec![Int], Int),
+            MathHost::ToBits => (vec![Float], Int),
+            MathHost::FromBits => (vec![Int], Float),
+            MathHost::F32ToBits => (vec![F32], Int),
+            MathHost::F32FromBits => (vec![Int], F32),
         }
     }
 }

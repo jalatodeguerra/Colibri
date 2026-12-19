@@ -1,5 +1,5 @@
 //! The `math` host functions in compiled `@realtime` code (real-time design 4, 7.4.5): each of
-//! the 21 that are marked realtime, called from a compiled function, gives the bits the registered
+//! the 25 that are marked realtime, called from a compiled function, gives the bits the registered
 //! function gives in the interpreter, and the ones that check their arguments fault with the code
 //! the interpreter's panic stands for, in the same function on the same line.
 //!
@@ -21,9 +21,10 @@ use colibri_vm::aot::{self, Options};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
 
-/// The 21 realtime functions of `math`, with the shape of each (`F` float, `I` int, `B` bool;
+/// The 25 realtime functions of `math`, with the shape of each (`F` float, `I` int, `B` bool, `S`
+/// f32, `U` u64, `W` u32;
 /// arguments then result).
-const FUNCTIONS: [(&str, &str); 21] = [
+const FUNCTIONS: [(&str, &str); 25] = [
     ("sqrt", "F>F"),
     ("floor", "F>F"),
     ("ceil", "F>F"),
@@ -45,6 +46,10 @@ const FUNCTIONS: [(&str, &str); 21] = [
     ("floor_div", "II>I"),
     ("floor_mod", "II>I"),
     ("gcd", "II>I"),
+    ("to_bits", "F>U"),
+    ("from_bits", "U>F"),
+    ("f32_to_bits", "S>W"),
+    ("f32_from_bits", "W>S"),
 ];
 
 const FLOATS: &[f64] = &[
@@ -108,10 +113,35 @@ const INTS: &[i64] = &[
     i64::MIN + 1,
 ];
 
+/// The bit patterns of numbers that the casts must keep: the payloads and signs of a `nan`,
+/// zeros, infinities, subnormals (as a `u64`; the low 32 bits of each are the `u32` ones).
+const BITS: &[u64] = &[
+    0,
+    1,
+    0x8000_0000_0000_0000,
+    0x7ff0_0000_0000_0000,
+    0xfff0_0000_0000_0000,
+    0x7ff8_0000_0000_0000,
+    0x7ff8_0000_0000_beef,
+    0xfff4_0000_0000_0002,
+    0x7ff0_0000_0000_0001,
+    0xffff_ffff_ffff_ffff,
+    0x0000_0000_7fc0_0000,
+    0x0000_0000_ffc0_0000,
+    0x0000_0000_7fc0_beef,
+    0x0000_0000_7f80_0001,
+    0x0000_0000_ff80_0000,
+    0x0000_0000_8000_0000,
+    0x0000_0000_ffff_ffff,
+    0x3ff0_0000_0000_0000,
+    0x0000_0000_3f80_0000,
+];
+
 #[derive(Clone, Copy, Debug)]
 enum V {
     F(f64),
     I(i64),
+    S(f32),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,6 +159,9 @@ fn source() -> String {
         let ty = |c: char| match c {
             'F' => "float",
             'I' => "int",
+            'S' => "f32",
+            'U' => "u64",
+            'W' => "u32",
             _ => "bool",
         };
         let params: Vec<String> = args
@@ -154,7 +187,18 @@ fn inputs(shape: &str) -> Vec<Vec<V>> {
         let mut next = Vec::new();
         for prefix in &all {
             let domain: Vec<V> = if c == 'F' {
-                FLOATS.iter().map(|f| V::F(*f)).collect()
+                FLOATS
+                    .iter()
+                    .copied()
+                    .chain(BITS.iter().map(|b| f64::from_bits(*b)))
+                    .map(V::F)
+                    .collect()
+            } else if c == 'S' {
+                BITS.iter().map(|b| V::S(f32::from_bits(*b as u32))).collect()
+            } else if c == 'U' {
+                BITS.iter().map(|b| V::I(*b as i64)).collect()
+            } else if c == 'W' {
+                BITS.iter().map(|b| V::I(i64::from(*b as u32))).collect()
             } else {
                 INTS.iter().map(|i| V::I(*i)).collect()
             };
@@ -225,11 +269,15 @@ type Io = *mut IoBlock;
 unsafe fn call(ptr: *const u8, shape: &str, io: &mut IoBlock, args: &[V]) -> u64 {
     let f = |v: V| match v {
         V::F(f) => f,
-        V::I(_) => panic!("a float was expected"),
+        _ => panic!("a float was expected"),
     };
     let i = |v: V| match v {
         V::I(i) => i,
-        V::F(_) => panic!("an int was expected"),
+        _ => panic!("an int was expected"),
+    };
+    let sg = |v: V| match v {
+        V::S(x) => x,
+        _ => panic!("an f32 was expected"),
     };
     let io: Io = io;
     // SAFETY: the shapes are the C signatures of the compiled functions (`io` first).
@@ -263,6 +311,22 @@ unsafe fn call(ptr: *const u8, shape: &str, io: &mut IoBlock, args: &[V]) -> u64
             "III>I" => std::mem::transmute::<*const u8, extern "C" fn(Io, i64, i64, i64) -> i64>(
                 ptr,
             )(io, i(args[0]), i(args[1]), i(args[2])) as u64,
+            "F>U" => std::mem::transmute::<*const u8, extern "C" fn(Io, f64) -> u64>(ptr)(
+                io,
+                f(args[0]),
+            ),
+            "U>F" => f64::to_bits(std::mem::transmute::<
+                *const u8,
+                extern "C" fn(Io, u64) -> f64,
+            >(ptr)(io, i(args[0]) as u64)),
+            "S>W" => u64::from(std::mem::transmute::<
+                *const u8,
+                extern "C" fn(Io, f32) -> u32,
+            >(ptr)(io, sg(args[0]))),
+            "W>S" => u64::from(f32::to_bits(std::mem::transmute::<
+                *const u8,
+                extern "C" fn(Io, u32) -> f32,
+            >(ptr)(io, i(args[0]) as u32))),
             other => panic!("shape {other}"),
         }
     }
@@ -340,11 +404,15 @@ fn the_math_host_functions_are_the_same_in_compiled_code_and_the_interpreter() {
 fn interpret(vm: &mut Vm, name: &str, shape: &str, a: &[V], src: &str) -> Out {
     let f = |v: V| match v {
         V::F(f) => f,
-        V::I(_) => unreachable!(),
+        _ => unreachable!(),
     };
     let i = |v: V| match v {
         V::I(i) => i,
-        V::F(_) => unreachable!(),
+        _ => unreachable!(),
+    };
+    let sg = |v: V| match v {
+        V::S(x) => x,
+        _ => unreachable!(),
     };
     let r = match shape {
         "F>F" => vm
@@ -382,6 +450,25 @@ fn interpret(vm: &mut Vm, name: &str, shape: &str, a: &[V], src: &str) -> Out {
             .unwrap()
             .call(vm, (i(a[0]), i(a[1]), i(a[2])))
             .map(|v| v as u64),
+        "F>U" => vm
+            .get_fn::<(f64,), u64>(name)
+            .unwrap()
+            .call(vm, (f(a[0]),)),
+        "U>F" => vm
+            .get_fn::<(u64,), f64>(name)
+            .unwrap()
+            .call(vm, (i(a[0]) as u64,))
+            .map(f64::to_bits),
+        "S>W" => vm
+            .get_fn::<(f32,), u32>(name)
+            .unwrap()
+            .call(vm, (sg(a[0]),))
+            .map(u64::from),
+        "W>S" => vm
+            .get_fn::<(u32,), f32>(name)
+            .unwrap()
+            .call(vm, (i(a[0]) as u32,))
+            .map(|x| u64::from(x.to_bits())),
         other => panic!("shape {other}"),
     };
     match r {

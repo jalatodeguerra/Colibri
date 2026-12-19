@@ -404,7 +404,7 @@ The `float` whose IEEE 754 binary64 bits are `bits`; the inverse of `to_bits`.
 fn f32_to_bits(x: f32) -> u32
 ```
 
-The 32 bits of an `f32` as an IEEE 754 binary32 number, as a `u32`: exact, so `-0.0` and the payload of a `nan` are kept.
+The 32 bits of `x` as an IEEE 754 binary32 number, as a `u32`: exact, so `-0.0` and the payload of a `nan` are kept.
 
 ### `f32_from_bits`
 

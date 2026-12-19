@@ -215,6 +215,10 @@ fn exactly_the_realtime_functions_the_compiler_lowers_are_marked() {
         "floor_div",
         "floor_mod",
         "gcd",
+        "to_bits",
+        "from_bits",
+        "f32_to_bits",
+        "f32_from_bits",
     ];
     want.sort();
     assert_eq!(marked, want, "{text}");
