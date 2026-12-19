@@ -73,7 +73,7 @@ pub(super) enum Kind {
     Slot(ElemKind),
     /// An object of an `@io` class (core row 21): the hidden `io` pointer every compiled function
     /// already takes first. It takes no slot of its own in any signature or register: a function
-    /// `process(self, io: AudioIO)` is `(io, self)`, and a method call on it is a load from the
+    /// `process(self, io: Io)` is `(io, self)`, and a method call on it is a load from the
     /// block or a shim that is given the block. It is never stored (a field, a list, a module
     /// value, a result): [`Kind::Io`] is refused there with [`IO_NOT_STORED`].
     Io(TypeId),

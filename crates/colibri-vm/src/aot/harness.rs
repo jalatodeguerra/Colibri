@@ -108,6 +108,9 @@ pub(super) struct Prepared {
     words: Vec<u64>,
 }
 
+/// Fills the `IoBlock` of a call (the tests of `@io` classes).
+pub(super) type IoFill = Rc<dyn Fn(&mut IoBlock)>;
+
 pub(super) struct Harness {
     pub program: Program,
     pub sources: SourceMap,
@@ -132,7 +135,7 @@ pub(super) struct Harness {
     pub(super) consts: *const colibri_rt_abi::ConstEntry,
     /// What fills the block of a compiled call after the table and the consts: the test's own
     /// channels, events and transport (an io class's accessors read them).
-    pub(super) io_fill: Option<Rc<dyn Fn(&mut IoBlock)>>,
+    pub(super) io_fill: Option<IoFill>,
 }
 
 /// The line of a span, 0 for a file the map does not have.
