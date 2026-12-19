@@ -100,7 +100,9 @@ use colibri_core::sync::{KIND_BOOL, KIND_FLOAT, KIND_INT, KIND_PARAMS, SlotHold}
 use colibri_core::value::Value;
 pub use colibri_rt_abi::ConstEntry;
 use colibri_rt_abi::object::ObjectView;
-use colibri_rt_abi::{CONST_BOOL, CONST_F32, CONST_FLOAT, CONST_INT, CONST_OBJ, CONST_U64};
+use colibri_rt_abi::{
+    CONST_BOOL, CONST_F32, CONST_FLOAT, CONST_INT, CONST_OBJ, CONST_STR, CONST_U64,
+};
 
 use crate::{Machine, QuiesceError, VmFiber};
 
@@ -2132,9 +2134,11 @@ fn abandon(walk: Walk<'_>) {
     copier.abandon();
 }
 
-/// The entry of a const table value, or `None` for one the table cannot carry (a string, a
-/// `none`): compiled code has no form for those, and the compiler never puts one in the table of
-/// an object, so such an entry is left unreadable (`kind` `u32::MAX`, no payload).
+/// The entry of a const table value. A `str` is the address of its `Value` in the table (the
+/// table's buffer does not move while the activation lives, and compiled code reads the string
+/// from it as it reads a field). A value the table cannot carry (a `none`, a buffer): compiled
+/// code has no form for it, and the compiler never puts one in the table of an object, so such an
+/// entry is left unreadable (`kind` `u32::MAX`, no payload).
 fn const_entry(v: &Value) -> ConstEntry {
     let (kind, payload) = match v {
         Value::Int(i) => (CONST_INT, *i as u64),
@@ -2144,6 +2148,7 @@ fn const_entry(v: &Value) -> ConstEntry {
         Value::Bool(b) => (CONST_BOOL, u64::from(*b)),
         Value::Obj(o) | Value::SomeObj(o) => (CONST_OBJ, addr(o) as u64),
         Value::List(l) => (CONST_OBJ, addr(l) as u64),
+        Value::Str(_) => (CONST_STR, std::ptr::from_ref(v) as usize as u64),
         _ => (u32::MAX, 0),
     };
     ConstEntry { kind, payload }

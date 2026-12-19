@@ -623,31 +623,42 @@ fn a_panic_in_a_callee_unwinds_through_the_callers_naming_the_callee() {
     );
 }
 
-/// A string literal has a compiled form only as the message of a `panic` or an `assert`: one that
-/// is a value is refused at its load, naming the function and the line (strings as values are
-/// M3); a message that is one of two literals is not one literal, and is refused at the `panic`.
+/// A message is a string literal: one the function loaded and copied (`"P: a"`, or `let m = "P: a"`
+/// and `panic(m)`), not a `str` that is passed in, and not one of two literals, which the object's
+/// table of literals cannot name. The refusal names the function and the line of the `panic`.
 #[test]
-fn a_string_literal_that_is_not_a_message_is_refused() {
-    for (src, line, why) in [
+fn a_message_that_is_not_one_literal_is_refused() {
+    for (src, function, line) in [
         (
-            "fn f(x: int) -> int {\n    let s = \"hello\"\n    return x\n}\n",
+            "fn g(m: str) -> int {\n    panic(m)\n}\nfn f(x: int) -> int {\n    return g(\"P: x\")\n}\n",
+            "g",
             2,
-            "string literal",
         ),
         (
             "fn f(x: int) -> int {\n    if x > 0 {\n        panic(if x > 5 { \"P: big\" } else { \"P: small\" })\n    }\n    return x\n}\n",
+            "f",
             3,
-            "one kind",
         ),
     ] {
         match Harness::try_new(src, &["f"]) {
             Err(Error::Refused(r)) => {
-                assert_eq!((r.function.as_str(), r.line), ("f", line), "{src}: {r}");
-                assert!(r.reason.contains(why), "{src}: {r}");
+                assert_eq!(
+                    (r.function.as_str(), r.line),
+                    (function, line),
+                    "{src}: {r}"
+                );
+                assert!(
+                    r.reason.contains("a string literal is needed"),
+                    "{src}: {r}"
+                );
             }
             other => panic!("{src}: {:?}", other.map(|_| ())),
         }
     }
+    // A literal that is copied first is still one literal.
+    let src = "fn f(x: int) -> int {\n    let m = \"P: copied\"\n    if x > 0 { panic(m) }\n    return x\n}\n";
+    let mut h = Harness::new(src, &["f"]);
+    assert!(matches!(h.check("f", &[Arg::Int(1)]), Outcome::Fault(_)));
 }
 
 /// `assert_eq` and `compare` show both values, which a fault record cannot carry: the compiler

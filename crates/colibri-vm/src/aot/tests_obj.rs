@@ -2355,7 +2355,7 @@ fn the_record_names_the_host_shims_and_the_hash_covers_them() {
         assert_eq!(v.shim_count(), 7, "{named:?}");
         // The table from the record holds what the compiler's own table holds, slot for slot.
         let mut b = RtTableBuilder::new();
-        b.with_math().with_buffers();
+        b.with_math().with_buffers().with_strings();
         b.with_object_shims(&v, &shim_of).unwrap();
         let from_record = b.finish();
         let own = super::build_table(&e.compiled, &shim_of).unwrap();

@@ -217,8 +217,14 @@
 //! the host and is checked at the entry (`CONVERT`), and so is a `bool` parameter that is not 0 or
 //! 1. Host shims take and return only `int`, `float` and `bool`.
 //!
-//! Not yet (M2 and later): string values (the messages of a `panic` and an `assert` are the only
-//! strings), and `==`/`is`/`hash` of handles.
+//! Strings (plan 3.1 b, design 6.2 and 7.4.6): a `str` is two machine values, the address of its
+//! first byte and its length. A literal is read-only data of the object itself, a `const` string
+//! (and a `const` list of them) is read through the const table (`CONST_STR`), a `str` field or
+//! list element is read from its `Value`. `==` and `!=` call the `str_eq` slot of the runtime
+//! table, which compares bytes and allocates nothing. A `str` is not a function result or a
+//! root's parameter or result, and has no order, concatenation or method.
+//!
+//! Not yet: `==`/`is`/`hash` of handles.
 
 pub use crate::activate;
 mod budget;
@@ -314,6 +320,9 @@ mod tests_round_bench;
 mod tests_slot;
 #[cfg(test)]
 #[allow(unsafe_code)]
+mod tests_str;
+#[cfg(test)]
+#[allow(unsafe_code)]
 mod tests_sync;
 #[cfg(test)]
 #[allow(unsafe_code)]
@@ -334,7 +343,7 @@ use cranelift_codegen::ir::types::I64;
 use cranelift_codegen::ir::{AbiParam, ExternalName, Signature, UserFuncName};
 use cranelift_codegen::settings::{Flags, ProbestackStrategy};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 
 use colibri_check::hir::{FnId, GlobalId, HostFnId, Program};
 use colibri_rt_abi::hash::BuildOptions;
@@ -736,7 +745,7 @@ pub fn build_table_with(
 ) -> Result<colibri_rt_abi::rt::RtTableBuf, colibri_rt_abi::rt::TableError> {
     use colibri_rt_abi::rt::{RtTableBuilder, TableError};
     let mut b = RtTableBuilder::new();
-    b.with_math().with_buffers();
+    b.with_math().with_buffers().with_strings();
     if let Some(h) = hooks {
         b.with_tsan(h);
     }
@@ -856,10 +865,23 @@ fn check_flags(flags: &Flags) -> Result<(), Error> {
 /// `memcpy`, ...), a function or data object the module imports, or any other symbol is one the
 /// object does not define, and so one the zero-undefined-symbol gate (7.4.5) rejects. The table is
 /// how compiled code reaches the runtime; nothing else may be named.
+#[cfg(test)]
 fn check_symbols(
     name: &str,
     cctx: &cranelift_codegen::Context,
     own: &dyn Fn(FuncId) -> bool,
+) -> Result<(), Error> {
+    check_symbols_and_data(name, cctx, own, &|_| false)
+}
+
+/// [`check_symbols`], where the machine code may also name the data objects `own_data` accepts: the
+/// read-only bytes of the string literals that the module defines itself (a data object that the
+/// module defines is a symbol of the object, not an undefined one).
+fn check_symbols_and_data(
+    name: &str,
+    cctx: &cranelift_codegen::Context,
+    own: &dyn Fn(FuncId) -> bool,
+    own_data: &dyn Fn(DataId) -> bool,
 ) -> Result<(), Error> {
     let Some(code) = cctx.compiled_code() else {
         return Err(Error::Backend(format!("{name}: no compiled code")));
@@ -872,6 +894,9 @@ fn check_symbols(
                 // object `(1, DataId)`.
                 let n = &cctx.func.params.user_named_funcs()[*user];
                 if n.namespace == 0 && own(FuncId::from_u32(n.index)) {
+                    continue;
+                }
+                if n.namespace == 1 && own_data(DataId::from_u32(n.index)) {
                     continue;
                 }
                 format!("{n:?}")
@@ -1052,6 +1077,28 @@ pub fn compile_with<M: Module>(
             }
         }
     }
+    // The string literals that functions load as `str`s: the bytes are data of the module (read
+    // only, local to the object, with a zero after them so that no data object is empty), and the
+    // code takes their address (design 7.4.6: a `str` passed along is a `(ptr, len)`).
+    let mut str_texts: BTreeSet<String> = BTreeSet::new();
+    for an in ans.values() {
+        str_texts.extend(an.str_texts().into_iter().map(str::to_string));
+    }
+    let mut str_data: BTreeMap<String, DataId> = BTreeMap::new();
+    for (i, text) in str_texts.iter().enumerate() {
+        let id = module
+            .declare_data(&format!("colibri_str_{i}"), Linkage::Local, false, false)
+            .map_err(|e| Error::Backend(e.to_string()))?;
+        let mut desc = DataDescription::new();
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        desc.define(bytes.into_boxed_slice());
+        module
+            .define_data(id, &desc)
+            .map_err(|e| Error::Backend(e.to_string()))?;
+        str_data.insert(text.clone(), id);
+    }
+    let own_data: BTreeSet<DataId> = str_data.values().copied().collect();
     // 3. Emit. First the body of every function, callees before callers, so that a caller can
     // take its callees' finished bodies ([`inline`]); then the functions are defined in `FnId`
     // order (the order of the object's tables).
@@ -1087,6 +1134,13 @@ pub fn compile_with<M: Module>(
         for c in &an.calls {
             funcs.insert(*c, module.declare_func_in_func(ids[c], &mut cctx.func));
         }
+        let mut strs = HashMap::new();
+        for text in an.str_texts() {
+            strs.insert(
+                text.to_string(),
+                module.declare_data_in_func(str_data[text], &mut cctx.func),
+            );
+        }
         // Whether the emitted code calls through the table: what the stack bound counts.
         let table_called;
         {
@@ -1107,6 +1161,7 @@ pub fn compile_with<M: Module>(
                 &shim_index,
                 &literal_index,
                 &sites,
+                &strs,
             );
             let mut pi = 1;
             // The parameters whose type has fewer values than its machine word: the integer types
@@ -1202,7 +1257,9 @@ pub fn compile_with<M: Module>(
         module
             .define_function(ids[f], &mut cctx)
             .map_err(|e| Error::Backend(format!("{}: {e:?}", an.name)))?;
-        check_symbols(&an.name, &cctx, &|id| own.contains(&id))?;
+        check_symbols_and_data(&an.name, &cctx, &|id| own.contains(&id), &|id| {
+            own_data.contains(&id)
+        })?;
         let layout = cctx
             .compiled_code()
             .and_then(|c| c.buffer.frame_layout())

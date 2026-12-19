@@ -18,7 +18,7 @@ use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
 use super::{
     tests, tests_activate, tests_buf, tests_const, tests_defer, tests_dyn, tests_forlist,
-    tests_narrow, tests_num, tests_option, tests_sync, tests_vec,
+    tests_narrow, tests_num, tests_option, tests_str, tests_sync, tests_vec,
 };
 
 /// A program of the corpus.
@@ -568,6 +568,14 @@ fn corpus() -> Vec<Prog> {
         .makers(&tests_option::MAKERS)
         .activated("mk_holder"),
         Prog::new(
+            "strings",
+            &["string_literal_and_const_compared"],
+            tests_str::SRC,
+            &tests_str::ROOTS,
+        )
+        .makers(&tests_str::MAKERS)
+        .activated("mk_hold"),
+        Prog::new(
             "for over a list",
             &["for_in_list_of_scalars"],
             tests_forlist::SRC,
@@ -795,12 +803,7 @@ fn table_rows() -> Vec<(String, String)> {
 /// source with the state passed in), the function to compile, and the text of the refusal. The
 /// test fails when one compiles, and says to move it to a program of [`corpus`]: a waiting row
 /// and a covered row are never the same row.
-const WAITING: [(&str, &str, &str, &str); 1] = [(
-    "string_literal_and_const_compared",
-    "const NAME = \"abc\"\nfn is_abc(s: str) -> bool => s == \"abc\"\nfn f(i: int) -> int {\n let mut a = 0\n if NAME == \"abc\" { a += 1 }\n if is_abc(NAME) { a += 1 }\n return a + i\n}",
-    "f",
-    "no compiled form for the type str",
-)];
+const WAITING: [(&str, &str, &str, &str); 0] = [];
 
 /// The rows that run through `colibri-std`'s program, because their functions are `math` module
 /// functions that the compiler lowers by name, which only the runtime's program has: their
@@ -1361,13 +1364,24 @@ fn the_generated_programs_cover_the_allow_list() {
         "first_of(",
         ".link",
         ".alt",
+        // Strings: a local, a call that takes two, the fields and the `const`s.
+        ": str = ",
+        "if same_str(",
+        ".names",
+        " == KEY",
+        "KEY ==",
+        "KEYS[",
+        "for w",
+        ".name ==",
     ];
     let mut missing: Vec<&str> = wanted.to_vec();
-    for seed in 0..300 {
+    // (The statements of strings took a share of the draws that wrote fields, so the rarest of the
+    // writes need more programs than the 300 that were enough before.)
+    for seed in 0..600 {
         let (g, _) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
         missing.retain(|w| !g.src.contains(w));
     }
-    assert!(missing.is_empty(), "no program of 300 has {missing:?}");
+    assert!(missing.is_empty(), "no program of 600 has {missing:?}");
 }
 
 /// The `Rack` that `mk_shape` and `mk_rack` make has `some` and `none` in each of `link` and
@@ -1451,6 +1465,11 @@ fn generated_programs_report_a_defect_of_the_lowering() {
         // `none`.
         (Mutation::OptionNeverSome, Miss::Result),
         (Mutation::OptionAlwaysNone, Miss::Result),
+        // String statements: a comparison that answers the other way, one that ignores the second
+        // length, and a field or element read one byte long.
+        (Mutation::StrEqInverted, Miss::Result),
+        (Mutation::StrIgnoresLength, Miss::Result),
+        (Mutation::StrReadShort, Miss::Result),
     ] {
         let mut seen = Vec::new();
         for seed in 0..n {

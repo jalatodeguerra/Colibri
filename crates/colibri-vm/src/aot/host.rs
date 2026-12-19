@@ -412,8 +412,8 @@ impl IntrinsicCall {
         match self {
             IntrinsicCall::Num(n) => (n.params.clone(), n.ret.clone()),
             IntrinsicCall::Convert(c) => (vec![c.param.clone()], c.ret.clone()),
-            IntrinsicCall::Panic => (vec![Kind::Lit(0)], Kind::Unit),
-            IntrinsicCall::Assert => (vec![Kind::Bool, Kind::Lit(0)], Kind::Unit),
+            IntrinsicCall::Panic => (vec![Kind::Str(Some(0))], Kind::Unit),
+            IntrinsicCall::Assert => (vec![Kind::Bool, Kind::Str(Some(0))], Kind::Unit),
         }
     }
 }

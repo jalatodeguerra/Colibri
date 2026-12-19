@@ -34,6 +34,13 @@ pub struct Contract {
     pub tag_some_obj: u8,
     /// `rc.data`: from the pointer a `Value` holds to the object.
     pub rc_data: i32,
+    /// `str.ptr`: the word of a `Value::Str` that holds the `Rc<str>` pointer (the data pointer is
+    /// that plus `str.data`).
+    pub str_ptr: i32,
+    /// `str.len`: the length in bytes of a `Value::Str`.
+    pub str_len: i32,
+    /// `str.data`: from the `Rc<str>` pointer to the first byte.
+    pub str_data: i32,
     /// `class.fields`: where the fields (inline) or the pointer to their block are.
     pub class_fields: i32,
     /// `class.inline`: the most fields an object keeps inline.
@@ -160,6 +167,8 @@ pub struct Slots {
     pub buf_scale: u32,
     pub buf_add_from: u32,
     pub buf_scale_from: u32,
+    /// `str_eq` (`rt.slot.str_eq`, row 3.1 b): `a == b` of two `str`s.
+    pub str_eq: u32,
     /// The TSan hooks (`rt.slot.tsan_*`, row 14): used only by an object made with
     /// `Options::tsan`.
     pub tsan_func_entry: u32,
@@ -297,6 +306,7 @@ impl Contract {
             buf_scale: slot_of("buf_scale")?,
             buf_add_from: slot_of("buf_add_from")?,
             buf_scale_from: slot_of("buf_scale_from")?,
+            str_eq: slot_of("str_eq")?,
             tsan_func_entry: slot_of("tsan_func_entry")?,
             tsan_func_exit: slot_of("tsan_func_exit")?,
             tsan_read: [
@@ -326,6 +336,9 @@ impl Contract {
             tag_some_obj: u8::try_from(get("tag.some_obj")?)
                 .map_err(|_| "`tag.some_obj` does not fit a tag".to_string())?,
             rc_data: off("rc.data")?,
+            str_ptr: off("str.ptr")?,
+            str_len: off("str.len")?,
+            str_data: off("str.data")?,
             class_fields: off("class.fields")?,
             class_inline: u32::try_from(get("class.inline")?)
                 .map_err(|_| "`class.inline` does not fit".to_string())?,
