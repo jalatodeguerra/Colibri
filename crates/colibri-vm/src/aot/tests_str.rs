@@ -433,6 +433,50 @@ fn what_a_string_may_not_be_stays_refused() {
     assert!(r.reason.contains("NAME"), "{r}");
 }
 
+/// How many times compiled code called the `str_eq` slot, in the test that counts.
+static STR_EQ_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The crate's `str_eq`, counting its calls.
+unsafe extern "C" fn counting_str_eq(a: *const u8, a_len: u64, b: *const u8, b_len: u64) -> u64 {
+    STR_EQ_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: the arguments are the compiled code's own, a `str`'s bytes and length.
+    unsafe { colibri_rt_abi::rt::rt_str_eq(a, a_len, b, b_len) }
+}
+
+/// Two strings of different lengths are told apart by an inline compare: the slot is called only
+/// for a pair of equal lengths (the comment of the lowering says so, and a call of the slot for
+/// every comparison gives the same answers, so only a count shows it).
+#[test]
+fn a_comparison_of_two_lengths_does_not_call_the_slot() {
+    use std::sync::atomic::Ordering;
+    let src = r#"
+fn lens(i: int) -> int {
+    let s = "abc"
+    let mut a = 0
+    if s == "abcd" { a += 1 }
+    if "ab" == s { a += 2 }
+    if s != "" { a += 4 }
+    if s == "abc" { a += 8 }
+    if s != "abd" { a += 16 }
+    return a + i
+}
+"#;
+    let setup = Setup {
+        slot_overrides: vec![(
+            colibri_rt_abi::slot::STR_EQ,
+            counting_str_eq as unsafe extern "C" fn(*const u8, u64, *const u8, u64) -> u64
+                as *const (),
+        )],
+        ..Setup::default()
+    };
+    let h = Harness::build(&setup, src, &["lens"]).expect("builds");
+    STR_EQ_CALLS.store(0, Ordering::SeqCst);
+    let (out, _) = h.run_compiled("lens", &[Arg::Int(0)]);
+    assert_eq!(out, Outcome::Int(4 + 8 + 16));
+    // `s == "abc"` and `s != "abd"` have equal lengths; the other three do not.
+    assert_eq!(STR_EQ_CALLS.load(Ordering::SeqCst), 2);
+}
+
 // ---- the controls of the lowering ----
 
 fn miss_of(m: Mutation) -> Report {

@@ -286,6 +286,7 @@ mod activation {
             literals: &[],
             plan: &Plan::from_program(program, &ids).encode(),
             shims,
+            slots: [0; colibri_rt_abi::object::SLOT_MASK_WORDS],
         })
         .expect("a record")
         .0
@@ -536,6 +537,7 @@ mod activation {
             literals: &[],
             plan: &plan.encode(),
             shims: &[0; 4],
+            slots: [0; colibri_rt_abi::object::SLOT_MASK_WORDS],
         })
         .unwrap()
         .0;

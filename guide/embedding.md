@@ -1115,8 +1115,13 @@ refused unless the host says it runs such code.
 The run-time table has fixed ranges that a host fills with the helpers of `RtTableBuilder`:
 `with_math` (the math wrappers), `with_buffers` (the buffer kernels) and `with_strings` (`str_eq`,
 slot 224, which compiled code calls to compare two strings: it reads the bytes of both and nothing
-else). A plugin that runs code that compares strings must call `with_strings`; a null slot that
-the code uses is a crash, and the table is not checked for it.
+else). A table built by hand from these helpers is not checked: a plugin that runs code that compares
+strings and calls only `with_math().with_buffers()` would leave `str_eq` null, a null call on the
+audio thread. A host that fills its table from the object record with `with_object_shims` (below)
+does not have the problem: it fills a null slot of these three ranges with the crate's own
+function, and then refuses (`TableError::NullSlot`) a slot the record says the code calls (the
+record's fixed-slot mask, object format 6) that is still null, such as a TSan hook of a hook-mode
+object when `with_tsan` was not called first.
 
 Code that calls realtime host functions reaches them through **host shims**, the slots of the
 run-time table from 256 on. The record names each (its number, `module.name` and the signature the

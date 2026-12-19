@@ -600,6 +600,11 @@ pub enum TableError {
     Missing(String),
     /// The host gave a shim whose function pointer is null.
     Null(String),
+    /// The object calls a fixed slot of the table (`0..slot::HOST`) that is still null after
+    /// the crate's own ranges were filled: a slot of another range, such as the TSan hooks of
+    /// an object made in hook mode (call [`RtTableBuilder::with_tsan`] first), or one this
+    /// crate has no function for.
+    NullSlot(u32),
 }
 
 impl fmt::Display for TableError {
@@ -624,6 +629,12 @@ impl fmt::Display for TableError {
             TableError::Null(name) => {
                 write!(f, "the shim of `{name}` is a null function pointer")
             }
+            TableError::NullSlot(slot) => write!(
+                f,
+                "the object calls slot {slot} of the run-time table and the table has no \
+                 function there (a TSan hook of a hook-mode object is filled by `with_tsan`, \
+                 before `with_object_shims`)"
+            ),
         }
     }
 }
@@ -685,8 +696,11 @@ impl RtTableBuf {
     }
 }
 
-/// Fills the slots of a table. Slots nobody sets stay null: the object records which slots it
-/// uses, and `activate` refuses a table that has a null one (row 12).
+/// Fills the slots of a table. Slots nobody sets stay null. A host that builds its table by hand
+/// (`set`, `with_math`, ...) is not checked: a null slot the code calls is a null call on the
+/// audio thread. The way that is checked is [`RtTableBuilder::with_object_shims`]: it fills the
+/// ranges of this crate that are still null and refuses a slot the object record says it calls
+/// that is null after that ([`TableError::NullSlot`]).
 #[derive(Debug)]
 pub struct RtTableBuilder {
     fns: Vec<*const ()>,
@@ -759,7 +773,8 @@ impl RtTableBuilder {
         self
     }
 
-    /// Sets every slot of the string range (`str_eq`, [`rt_str_eq`]).
+    /// Sets every slot of the string range (`str_eq`, [`rt_str_eq`]). A host that fills its table
+    /// from a record gets this from `with_object_shims` whether it calls it or not.
     pub fn with_strings(&mut self) -> &mut Self {
         type StrEq = unsafe extern "C" fn(*const u8, u64, *const u8, u64) -> u64;
         self.fns[slot::STR_EQ as usize] = rt_str_eq as StrEq as *const ();
@@ -841,15 +856,42 @@ impl RtTableBuilder {
     /// with the signature the code was compiled against. This is how a host that is not
     /// `colibri` fills the host slots, which it cannot number itself; `activate` checks the same
     /// table ([`ObjectView::check_shims`](crate::object::ObjectView::check_shims)).
+    ///
+    /// Every host that goes through a record also gets the fixed ranges this crate owns: a null
+    /// slot of the math, buffer and string ranges is filled with this crate's own function
+    /// (`with_math`, `with_buffers`, `with_strings`; one the host set is kept), so a host that
+    /// called only `with_math().with_buffers()` does not leave `str_eq` null for code that
+    /// compares strings. Then every fixed slot the record says the code calls (format 6,
+    /// [`ObjectView::uses_slot`](crate::object::ObjectView::uses_slot)) must hold a function:
+    /// one that is still null (the TSan hooks of a hook-mode object, when `with_tsan` was not
+    /// called before this) is [`TableError::NullSlot`].
     pub fn with_object_shims(
         &mut self,
         object: &crate::object::ObjectView<'_>,
         shim_of: &dyn Fn(&str) -> Option<RtShim>,
     ) -> Result<&mut Self, TableError> {
+        let mut own = RtTableBuilder::new();
+        own.with_math().with_buffers().with_strings();
+        for (lo, hi) in [
+            (0, slot::MATH_END),
+            (slot::BUFFER, slot::BUFFER_END),
+            (slot::STR, slot::STR_END),
+        ] {
+            for at in lo as usize..hi as usize {
+                if self.fns[at].is_null() {
+                    self.fns[at] = own.fns[at];
+                }
+            }
+        }
         for s in object.shims() {
             let shim = shim_of(s.name).ok_or_else(|| TableError::Missing(s.name.into()))?;
             let params: Vec<ShimTy> = s.params().collect();
             self.host(s.index, s.name, &shim, &params, s.ret)?;
+        }
+        for at in 0..slot::HOST {
+            if object.uses_slot(at) && self.fns[at as usize].is_null() {
+                return Err(TableError::NullSlot(at));
+            }
         }
         Ok(self)
     }

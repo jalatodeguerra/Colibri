@@ -193,6 +193,7 @@ fn record_with_shims(
         literals: &[],
         plan,
         shims,
+        slots: [0; colibri_rt_abi::object::SLOT_MASK_WORDS],
     })
     .expect("a record")
     .0
@@ -952,6 +953,7 @@ fn options_that_are_not_options_are_refused() {
         literals: &[],
         plan: &plan,
         shims: &NO_SHIMS,
+        slots: [0; colibri_rt_abi::object::SLOT_MASK_WORDS],
     })
     .expect("a record")
     .0;

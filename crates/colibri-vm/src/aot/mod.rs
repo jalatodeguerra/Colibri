@@ -450,6 +450,9 @@ pub struct Compiled {
     /// The realtime host functions the program calls through a shim, numbered from
     /// `slot::HOST` in the order of `HostFnId`: what [`build_table`] fills.
     pub shims: Vec<ShimUse>,
+    /// The fixed slots of the run-time table (`0..slot::HOST`) that any function calls, one bit
+    /// each ([`colibri_rt_abi::object`] has the layout): what the object record's slot mask holds.
+    pub used_slots: [u64; colibri_rt_abi::object::SLOT_MASK_WORDS],
     /// The static stack bound (7.4.8).
     pub stack: StackReport,
     /// The messages of the `panic("literal")` and `assert(cond, "literal")` of the call graph,
@@ -743,6 +746,15 @@ pub fn build_table_with(
     shim_of: &dyn Fn(&str) -> Option<colibri_rt_abi::RtShim>,
     hooks: Option<&colibri_rt_abi::rt::TsanHooks>,
 ) -> Result<colibri_rt_abi::rt::RtTableBuf, colibri_rt_abi::rt::TableError> {
+    Ok(table_builder(compiled, shim_of, hooks)?.finish())
+}
+
+/// [`build_table_with`] before it is finished, for a test that swaps a slot.
+pub(crate) fn table_builder(
+    compiled: &Compiled,
+    shim_of: &dyn Fn(&str) -> Option<colibri_rt_abi::RtShim>,
+    hooks: Option<&colibri_rt_abi::rt::TsanHooks>,
+) -> Result<colibri_rt_abi::rt::RtTableBuilder, colibri_rt_abi::rt::TableError> {
     use colibri_rt_abi::rt::{RtTableBuilder, TableError};
     let mut b = RtTableBuilder::new();
     b.with_math().with_buffers().with_strings();
@@ -753,7 +765,7 @@ pub fn build_table_with(
         let shim = shim_of(&s.name).ok_or_else(|| TableError::Missing(s.name.clone()))?;
         b.host(s.slot - slot::HOST, &s.name, &shim, &s.params, s.ret)?;
     }
-    Ok(b.finish())
+    Ok(b)
 }
 
 /// How compiled code reads a module value (see [`Compiled::consts`]).
@@ -1116,6 +1128,7 @@ pub fn compile_with<M: Module>(
     // whether it (or something inlined into it) calls through the table.
     let mut calls_left: BTreeMap<FnId, BTreeSet<FnId>> = BTreeMap::new();
     let mut table_use: BTreeMap<FnId, bool> = BTreeMap::new();
+    let mut used_slots = [0u64; colibri_rt_abi::object::SLOT_MASK_WORDS];
     let mut inlined: Vec<(FnId, FnId)> = Vec::new();
     let order = inline::callees_first(&graph).map_err(|(f, g)| {
         Error::Backend(format!(
@@ -1204,6 +1217,9 @@ pub fn compile_with<M: Module>(
             vectorized_by.insert(f, em.vectorized.clone());
             fault_lines.extend(em.finish_faults().into_iter().map(|l| (f.0, l)));
             table_called = em.table_used;
+            for (u, w) in used_slots.iter_mut().zip(em.slots_used) {
+                *u |= w;
+            }
             em.b.seal_all_blocks();
             em.b.finalize(frontend);
         }
@@ -1313,6 +1329,7 @@ pub fn compile_with<M: Module>(
         functions,
         fault_lines,
         shims,
+        used_slots,
         stack,
         literals,
         consts,

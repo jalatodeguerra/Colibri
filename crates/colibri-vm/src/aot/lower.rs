@@ -254,6 +254,9 @@ pub(super) struct Em<'a, 'b> {
     /// Whether any call through the table was emitted (the stack bound counts the run-time
     /// functions below a frame that made one).
     pub table_used: bool,
+    /// The fixed slots (`0..slot::HOST`) a call through the table named, one bit each (the
+    /// layout of the object record's slot mask).
+    pub slots_used: [u64; colibri_rt_abi::object::SLOT_MASK_WORDS],
     /// Whether the idiom vectorizer is on (see [`vector`]).
     pub vectorize: bool,
     /// The line of the guard of every loop that was vectorized.
@@ -310,7 +313,7 @@ pub enum Mutation {
     OptionAlwaysNone,
     /// `==` of two `str`s answers `!=`, and the other way round.
     StrEqInverted,
-    /// The second `str` of a comparison is read as long as the first: a prefix equals the whole.
+    /// Both `str`s of a comparison are read as long as the shorter: a prefix equals the whole.
     StrIgnoresLength,
     /// A `str` that a field or a list element holds is read one byte long.
     StrReadShort,
@@ -374,6 +377,7 @@ impl<'a, 'b> Em<'a, 'b> {
             round: round::RoundLowering::Table,
             select_flushes: false,
             table_used: false,
+            slots_used: [0; colibri_rt_abi::object::SLOT_MASK_WORDS],
             vectorize: true,
             vectorized: Vec::new(),
             #[cfg(test)]
@@ -967,6 +971,9 @@ impl<'a, 'b> Em<'a, 'b> {
         #[cfg(test)]
         let pure = pure && self.mutation != Mutation::MathNotPure;
         self.table_used = true;
+        if slot < colibri_rt_abi::slot::HOST {
+            self.slots_used[slot as usize / 64] |= 1 << (slot % 64);
+        }
         let ro = ro_flags();
         let ct = self.ct;
         let rt = self.b.ins().load(I64, ro, self.io, ct.io_rt);
@@ -1025,29 +1032,40 @@ impl<'a, 'b> Em<'a, 'b> {
         self.b.switch_to_block(cont);
     }
 
-    /// `a == b` (or `a != b`) of two `str`s, each `[address, length]`: the `str_eq` slot, which
-    /// compares the bytes. It reads memory the Vm does not write while the graph is live and
-    /// cannot fault, but it is not a pure wrapper: the promotion pass treats it as any other call
-    /// of the table.
+    /// `a == b` (or `a != b`) of two `str`s, each `[address, length]`: two strings of different
+    /// lengths are different, which is one inline compare; only a pair of equal lengths calls the
+    /// `str_eq` slot, which compares the bytes. The slot reads memory the Vm does not write
+    /// while the graph is live and cannot fault, but it is not a pure wrapper: the promotion pass
+    /// treats it as any other call of the table.
     fn str_eq(&mut self, eq: bool, a: &[Value], b: &[Value]) -> Value {
         let slot = self.ct.slots.str_eq;
+        let (a_len, b_len) = (a[1], b[1]);
         #[cfg(test)]
-        let b = if self.mutation == Mutation::StrIgnoresLength {
-            // The second string is read as long as the first: a prefix is "equal".
-            [b[0], a[1]]
+        let (a_len, b_len) = if self.mutation == Mutation::StrIgnoresLength {
+            // Both are read as long as the shorter: a prefix is "equal", and no byte past the
+            // shorter string is read.
+            let m = self.b.ins().umin(a_len, b_len);
+            (m, m)
         } else {
-            [b[0], b[1]]
+            (a_len, b_len)
         };
-        #[cfg(not(test))]
-        let b = [b[0], b[1]];
+        let same = self.b.ins().icmp(IntCC::Equal, a_len, b_len);
+        let (call, join) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(join, I64);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().brif(same, call, &[], join, &[zero.into()]);
+        self.b.switch_to_block(call);
         let r = self
             .call_table(
                 slot,
                 &[I64, I64, I64, I64],
                 Some(I64),
-                &[a[0], a[1], b[0], b[1]],
+                &[a[0], a_len, b[0], b_len],
             )
             .expect("a result");
+        self.b.ins().jump(join, &[r.into()]);
+        self.b.switch_to_block(join);
+        let r = self.b.block_params(join)[0];
         #[cfg(test)]
         let eq = eq != (self.mutation == Mutation::StrEqInverted);
         let cc = if eq { IntCC::NotEqual } else { IntCC::Equal };

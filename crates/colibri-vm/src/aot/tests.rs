@@ -1628,6 +1628,7 @@ fn unmarked(a: int) -> int
             ],
             options: Options::default(),
             tsan_hooks: None,
+            slot_overrides: Vec::new(),
         }
     }
 }
