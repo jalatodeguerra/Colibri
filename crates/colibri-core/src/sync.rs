@@ -74,9 +74,10 @@ use crate::value::Value;
 mod ring;
 mod slot;
 pub use ring::{
-    MAX_RING_CAPACITY, MAX_RING_FIELDS, MAX_RING_WORDS, RingBuf, RingBusy, RingError, RingShape,
+    MAX_RING_CAPACITY, MAX_RING_FIELDS, MAX_RING_WORDS, RingBuf, RingBusy, RingEnd, RingEndHold,
+    RingError, RingShape,
 };
-pub use slot::{Published, RETURN_CAP, SlotBuf, SlotBusy, SlotError};
+pub use slot::{Published, RETURN_CAP, SlotBuf, SlotBusy, SlotError, SlotHold};
 
 /// The kind of a handle whose cell holds a `bool` (`Atomic[bool]`): bits 0 and 1.
 pub const KIND_BOOL: u32 = 1;

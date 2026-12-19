@@ -34,7 +34,9 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use colibri_core::sync::{RingBuf, RingBusy, RingError, RingShape, SyncHandle};
+use colibri_core::sync::{
+    RingBuf, RingBusy, RingEnd, RingEndHold, RingError, RingShape, SyncHandle,
+};
 use colibri_core::value::Value as Inner;
 
 use crate::convert::{FromColibri, IntoColibri, Value};
@@ -131,6 +133,22 @@ impl<T: AtomicScalar> Ring<T> {
     pub fn try_pop(&self) -> Result<Option<T>, RingBusy> {
         let mut w = [0u64];
         Ok(self.ring.try_pop(&mut w)?.then(|| T::from_bits(w[0])))
+    }
+
+    /// Holds one end of the queue until the guard drops: for a host that knows which end its
+    /// compiled processor uses (a `@realtime` function reads the ring on the audio thread, with
+    /// no per-call check) and keeps the guard in its activation state. While it lives, the
+    /// checked use of that end (a script's `try_push_from` or `try_pop_or` on any copy of the
+    /// handle, [`Ring::try_push`] or [`Ring::try_pop`] of any clone, on any thread) fails
+    /// "busy"; the other end and compiled code are unaffected. The guard is `Send`.
+    /// [`Activation::hold_ring_end`](crate::Activation::hold_ring_end) is this for the rings of
+    /// an activated graph.
+    ///
+    /// # Errors
+    ///
+    /// [`RingBusy`] if the end is held already, or a call is inside it at this moment.
+    pub fn hold_end(&self, end: RingEnd) -> Result<RingEndHold, RingBusy> {
+        self.ring.hold_end(end)
     }
 
     fn handle(&self) -> Inner {

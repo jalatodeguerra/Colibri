@@ -379,6 +379,9 @@ pub use colibri_core::external::Completer;
 pub use colibri_core::leaks::Leak;
 pub use colibri_core::mem::CountingAlloc;
 pub use colibri_core::ordered::{prime_table_seed, set_table_seed};
+/// The ends of a [`Ring`], the guard that holds one ([`Ring::hold_end`]) and the refusal of a
+/// call on a held end.
+pub use colibri_core::sync::{RingBusy, RingEnd, RingEndHold};
 /// The refusals of [`BufferSlot`]'s calls.
 pub use colibri_core::sync::{SlotBusy, SlotError};
 pub use colibri_syntax::{Diagnostic, Severity, SourceMap, Span};

@@ -418,3 +418,29 @@ fn the_words_of_a_ring_are_known_before_it_is_made() {
         Err(RingError::TooBig)
     );
 }
+
+#[test]
+fn a_held_end_refuses_its_checked_calls_only() {
+    let q = scalar(KIND_INT, 4);
+    let hold = q.hold_end(RingEnd::Consumer).expect("free");
+    assert_eq!(hold.end(), RingEnd::Consumer);
+    assert_eq!(q.try_pop(&mut [0]), Err(RingBusy { producer: false }));
+    assert_eq!(
+        q.hold_end(RingEnd::Consumer).map(|_| ()),
+        Err(RingBusy { producer: false })
+    );
+    // The producer end is free, and the held end's raw protocol (compiled code's) works.
+    assert_eq!(q.try_push(&[9]), Ok(true));
+    let mut w = [0];
+    // SAFETY: this test is the only user of the consumer end (it holds it).
+    assert!(unsafe { q.pop_raw(&mut w) });
+    assert_eq!(w, [9]);
+    // The producer end can be held too, independently.
+    let prod = q.hold_end(RingEnd::Producer).expect("free");
+    assert_eq!(q.try_push(&[1]), Err(RingBusy { producer: true }));
+    drop(prod);
+    assert_eq!(q.try_push(&[1]), Ok(true));
+    drop(hold);
+    assert_eq!(q.try_pop(&mut w), Ok(true));
+    assert_eq!(w, [1]);
+}

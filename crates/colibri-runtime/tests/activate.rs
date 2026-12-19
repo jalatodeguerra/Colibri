@@ -38,6 +38,18 @@ fn make_pair() -> Pair => Pair { a: 1 }
 fn through_stage(s: Stage) -> int => s.step()
 class Tap { s: BufferSlot[float], k: int }
 fn make_tap(s: BufferSlot[float]) -> Tap => Tap { s: s, k: 1 }
+let mut KEPT: List[BufferSlot[float]] = []
+fn make_tap_keeping(s: BufferSlot[float]) -> Tap {
+    KEPT.push(s)
+    return Tap { s: s, k: 1 }
+}
+fn kept_latch() -> bool => KEPT[0].latch()
+fn kept_len() -> int => KEPT[0].current().len()
+fn kept_swapped() -> bool => KEPT[0].swapped()
+class RingTap { q: Ring[int], r: Ring[int] }
+fn make_ring_tap(q: Ring[int], r: Ring[int]) -> RingTap => RingTap { q: q, r: r }
+fn pop_or(q: Ring[int]) -> int => q.try_pop_or(-1)
+fn push(q: Ring[int], v: int) -> bool => q.try_push_from(v)
 fn grab_make() { grab(make()) }
 fn grab_make_bad() { grab(make_bad()) }
 fn drops_seen() -> int { return drops }
@@ -169,21 +181,19 @@ mod activation {
         vm.quiesce().expect("idle");
         let act = vm.activate(root).expect("a slot in a field is accepted");
         assert_eq!(act.slot_count(), 1);
-        assert!(s.current().unwrap().is_empty());
         // Nothing published: nothing swaps.
         assert_eq!(act.latch_slots(), colibri::SlotLatch::default());
         s.publish(&[1.0, 2.0, 3.0]).unwrap();
-        // Still the old buffer until the audio side latches.
-        assert!(s.current().unwrap().is_empty());
         let report = act.latch_slots();
         assert_eq!(report.swapped, 1);
         assert_eq!(report.busy, 0);
-        assert_eq!(s.current().unwrap(), vec![1.0, 2.0, 3.0]);
-        assert!(s.swapped().unwrap());
         // A second latch with nothing new leaves the buffer.
         assert_eq!(act.latch_slots().swapped, 0);
-        assert_eq!(s.current().unwrap(), vec![1.0, 2.0, 3.0]);
+        // The audio side is the activation's: the host's own reads of it are busy until it ends.
+        assert!(s.current().is_err());
         vm.deactivate(act);
+        assert_eq!(s.current().unwrap(), vec![1.0, 2.0, 3.0]);
+        assert!(!s.swapped().unwrap(), "the last latch installed nothing");
         drop(s);
     }
 
@@ -549,6 +559,123 @@ mod activation {
         assert!(act.is_faulted());
         assert_eq!(act.root_addr(), None);
         act.restore_guards();
+        vm.deactivate(act);
+    }
+
+    /// A copy of a slot's handle outside the graph (kept in a module global by the function that
+    /// built it) is the interpreter's way to latch, read and so free the buffer compiled code
+    /// reads: for as long as the graph is active the audio side is held, so those calls fail.
+    #[test]
+    fn a_copy_of_a_slot_outside_the_graph_is_busy_while_active() {
+        let (mut vm, _slot) = vm();
+        let s = colibri::BufferSlot::<f64>::new();
+        let make = vm
+            .get_fn::<(colibri::BufferSlot<f64>,), colibri::Value>("make_tap_keeping")
+            .unwrap();
+        let latch = vm.get_fn::<(), bool>("kept_latch").unwrap();
+        let len = vm.get_fn::<(), i64>("kept_len").unwrap();
+        let swapped = vm.get_fn::<(), bool>("kept_swapped").unwrap();
+        let root = make.call(&mut vm, (s.clone(),)).unwrap();
+        vm.quiesce().expect("idle");
+        let act = vm.activate(root).expect("a slot in a field is accepted");
+        s.publish(&[1.0, 2.0]).unwrap();
+        for e in [
+            latch.call(&mut vm, ()).unwrap_err().to_string(),
+            len.call(&mut vm, ()).unwrap_err().to_string(),
+            swapped.call(&mut vm, ()).unwrap_err().to_string(),
+        ] {
+            assert!(e.contains("audio side") && e.contains("in use"), "{e}");
+        }
+        // The host's own copy is the same slot, so it is refused as well; the host latches
+        // through the activation, and publishes and collects as before.
+        assert!(s.latch().is_err());
+        assert!(s.current().is_err());
+        assert_eq!(s.collect(), Ok(0));
+        assert_eq!(act.latch_slots().swapped, 1);
+        s.publish(&[3.0]).unwrap();
+        assert_eq!(act.latch_slots().swapped, 1);
+        assert_eq!(s.collect(), Ok(1), "the first buffer came back");
+        vm.deactivate(act);
+        // Deactivated: the sides are free again and the buffer is the one last latched.
+        assert_eq!(len.call(&mut vm, ()).unwrap(), 1);
+        assert_eq!(s.current().unwrap(), vec![3.0]);
+        assert!(!latch.call(&mut vm, ()).unwrap());
+        assert!(swapped.call(&mut vm, ()).is_ok());
+    }
+
+    /// A slot that is in the graph of a live activation cannot be activated again, and a refusal
+    /// leaves the first activation's hold alone and takes none of its own.
+    #[test]
+    fn a_slot_shared_by_two_activations_refuses_the_second() {
+        let (mut vm, _slot) = vm();
+        let s = colibri::BufferSlot::<f64>::new();
+        let make = vm
+            .get_fn::<(colibri::BufferSlot<f64>,), colibri::Value>("make_tap")
+            .unwrap();
+        let first = make.call(&mut vm, (s.clone(),)).unwrap();
+        let second = make.call(&mut vm, (s.clone(),)).unwrap();
+        vm.quiesce().expect("idle");
+        let act = vm.activate(first).expect("the first holds the slot");
+        // `second` is held by a local of the host only; the vm is idle.
+        let Err(err) = vm.activate(second) else {
+            panic!("the slot is held")
+        };
+        assert!(
+            matches!(err.reason, colibri::ActivateReason::SlotInUse),
+            "{err}"
+        );
+        assert!(err.to_string().contains("root.s"), "{err}");
+        assert!(s.latch().is_err(), "still held by the first");
+        vm.deactivate(act);
+        assert_eq!(s.latch(), Ok(false), "released by deactivate");
+    }
+
+    /// The walk lists the rings; a host holds the end its processor uses, and the interpreter's
+    /// use of that end (a copy outside the graph) is busy while the other end works.
+    #[test]
+    fn a_held_ring_end_is_busy_for_the_interpreter_only() {
+        let (mut vm, _slot) = vm();
+        let q = colibri::Ring::<i64>::new(4).unwrap();
+        let r = colibri::Ring::<i64>::new(4).unwrap();
+        let make = vm
+            .get_fn::<(colibri::Ring<i64>, colibri::Ring<i64>), colibri::Value>("make_ring_tap")
+            .unwrap();
+        let pop = vm.get_fn::<(colibri::Ring<i64>,), i64>("pop_or").unwrap();
+        let push = vm
+            .get_fn::<(colibri::Ring<i64>, i64), bool>("push")
+            .unwrap();
+        let root = make.call(&mut vm, (q.clone(), r.clone())).unwrap();
+        vm.quiesce().expect("idle");
+        let act = vm.activate(root).expect("rings in fields are accepted");
+        assert_eq!(act.ring_count(), 2);
+        let hold = act
+            .hold_ring_end(0, colibri::RingEnd::Consumer)
+            .expect("in range")
+            .expect("free");
+        assert!(act.hold_ring_end(2, colibri::RingEnd::Consumer).is_none());
+        assert_eq!(hold.end(), colibri::RingEnd::Consumer);
+        // Held twice: refused.
+        assert_eq!(
+            act.hold_ring_end(0, colibri::RingEnd::Consumer)
+                .unwrap()
+                .unwrap_err(),
+            colibri::RingBusy { producer: false }
+        );
+        // The producer end still works from a script, and the consumer end does not.
+        assert!(push.call(&mut vm, (q.clone(), 5)).unwrap());
+        let e = pop.call(&mut vm, (q.clone(),)).unwrap_err().to_string();
+        assert!(e.contains("consumer end") && e.contains("in use"), "{e}");
+        assert!(q.try_pop().is_err());
+        // The other ring is not held.
+        assert_eq!(pop.call(&mut vm, (r.clone(),)).unwrap(), -1);
+        drop(hold);
+        assert_eq!(pop.call(&mut vm, (q.clone(),)).unwrap(), 5);
+        // A producer hold from the ring type itself, with no activation.
+        let hold = q.hold_end(colibri::RingEnd::Producer).unwrap();
+        assert!(push.call(&mut vm, (q.clone(), 6)).is_err());
+        assert!(q.try_push(7).is_err());
+        drop(hold);
+        assert_eq!(q.try_push(7), Ok(true));
         vm.deactivate(act);
     }
 }

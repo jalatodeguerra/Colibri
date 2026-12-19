@@ -488,6 +488,29 @@ impl SlotBuf {
         Ok(r)
     }
 
+    /// Takes the audio side for as long as the returned [`SlotHold`] lives: what an embedder that
+    /// runs compiled code on the slot does for the life of its activation (design 8.3). Every
+    /// checked audio-side call ([`SlotBuf::latch`], [`SlotBuf::swapped`],
+    /// [`SlotBuf::current_shared`], so the interpreter's `latch`, `current` and `swapped` of any
+    /// copy of the handle, on any thread) then fails [`SlotBusy`] instead of racing the code
+    /// that reads the buffer in place, while compiled code (which takes no flag) and the
+    /// holder's own [`SlotHold::latch`] are unaffected. The main side (`publish`, `collect`) is
+    /// not touched.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotBusy`] if the audio side is held already (by another hold) or a checked call is
+    /// inside it at this moment.
+    pub fn hold_audio(self: &Arc<Self>) -> Result<SlotHold, SlotBusy> {
+        if self.audio.swap(true, Ordering::Acquire) {
+            return Err(SlotBusy { main: false });
+        }
+        Ok(SlotHold {
+            slot: Arc::clone(self),
+            latching: AtomicBool::new(false),
+        })
+    }
+
     /// The current buffer, shared: one more owner of it, so that it outlives a latch that gives
     /// it back and a `collect` that frees it, for as long as the caller keeps this (what the
     /// interpreter's view does). `None` before the first latch. The audio side taken for the
@@ -519,6 +542,53 @@ impl SlotBuf {
         let p = self.cur.load(Ordering::Relaxed);
         // SAFETY: `p` is the buffer `cur` owns; loom checks the read against the writes.
         (!p.is_null()).then(|| unsafe { (*p).read_witness() })
+    }
+}
+
+/// The audio side of a slot, held (see [`SlotBuf::hold_audio`]): released when this is dropped.
+///
+/// `Send + Sync`, so a host keeps it in its activation state and moves it to the audio thread.
+/// Leaking it (`mem::forget`) leaves the side held for ever, which is what a leaked activation
+/// wants: the buffer compiled code may still read stays unreachable to the interpreter.
+pub struct SlotHold {
+    slot: Arc<SlotBuf>,
+    /// Taken by [`SlotHold::latch`] for its duration, so two threads that call it at once get
+    /// [`SlotBusy`] and not a race.
+    latching: AtomicBool,
+}
+
+impl fmt::Debug for SlotHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SlotHold({})", self.slot.elem.name())
+    }
+}
+
+impl SlotHold {
+    /// The held slot. Its checked audio-side calls fail while this lives.
+    pub fn slot(&self) -> &Arc<SlotBuf> {
+        &self.slot
+    }
+
+    /// The audio side's latch, through the hold ([`SlotBuf::latch_raw`] with no per-call flag
+    /// on the slot's own, which this holds). `Err` when another call of this method is inside it.
+    pub fn latch(&self) -> Result<bool, SlotBusy> {
+        if self.latching.swap(true, Ordering::Acquire) {
+            return Err(SlotBusy { main: false });
+        }
+        // SAFETY: the slot's audio flag is held by this value, so no checked call uses the side,
+        // and `latching` makes this the only latch through the hold; its release below and
+        // acquire above order this call with the next one on any thread. Compiled code is the
+        // audio side by contract and is not running now (the caller's contract: between
+        // entries).
+        let r = unsafe { self.slot.latch_raw() };
+        self.latching.store(false, Ordering::Release);
+        Ok(r)
+    }
+}
+
+impl Drop for SlotHold {
+    fn drop(&mut self) {
+        self.slot.audio.store(false, Ordering::Release);
     }
 }
 
