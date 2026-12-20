@@ -102,6 +102,11 @@ impl<T: AtomicScalar> Ring<T> {
         &self.ring
     }
 
+    /// Raw payload pointer (`*const RingBuf` as `*const u8`) for realtime host shims.
+    pub fn payload_ptr(&self) -> *const u8 {
+        Arc::as_ptr(&self.ring).cast::<u8>()
+    }
+
     /// The capacity.
     pub fn capacity(&self) -> usize {
         self.ring.capacity()

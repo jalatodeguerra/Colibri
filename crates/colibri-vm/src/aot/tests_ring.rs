@@ -605,14 +605,14 @@ unsafe fn call(
     let v = unsafe {
         std::mem::transmute::<
             usize,
-            extern "C" fn(
-                *mut IoBlock,
-                *const SyncHandle,
-                *const u8,
-                i64,
-                *const SyncHandle,
-            ) -> i64,
-        >(code)(&mut io, Rc::as_ptr(r), m as *const u8, n, Rc::as_ptr(stop))
+            extern "C" fn(*mut IoBlock, *const u8, *const u8, i64, *const u8) -> i64,
+        >(code)(
+            &mut io,
+            r.payload_addr() as *const u8,
+            m as *const u8,
+            n,
+            stop.payload_addr() as *const u8,
+        )
     };
     (v, io)
 }

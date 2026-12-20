@@ -537,35 +537,27 @@ fn the_cells_of_atomics_are_not_hooked_and_the_immutable_words_of_the_handle_are
     let h = build();
     let c = ct();
     let a = SyncHandle::atomic(KIND_INT, AtomicCell::new(5)).unwrap();
-    let a_at = Rc::as_ptr(&a) as usize;
     let (out, log, _) = record(&h, "atomic_get", &[Arg::Ref(CoValue::Sync(Rc::clone(&a)))]);
     assert_eq!(out, Outcome::Int(5));
-    // The handle's `payload` word, nothing at the cell.
-    assert_eq!(
-        shape(&log),
-        [entry(), r(8, a_at + c.sync_payload as usize), Ev::Exit]
-    );
+    // A `Value::Sync` register carries the payload pointer directly (unwrapped once when loaded
+    // from a heap field); the cell itself is an atomic access and has no hook.
+    assert_eq!(shape(&log), [entry(), Ev::Exit]);
     let (_, log, _) = record(&h, "atomic_add", &[Arg::Ref(CoValue::Sync(Rc::clone(&a)))]);
-    assert_eq!(
-        shape(&log),
-        [entry(), r(8, a_at + c.sync_payload as usize), Ev::Exit]
-    );
+    assert_eq!(shape(&log), [entry(), Ev::Exit]);
     let p = SyncHandle::params(AtomicArray::from_values(&[1.0, 2.0, 3.0]));
-    let p_at = Rc::as_ptr(&p) as usize;
-    let payload = word(p_at + c.sync_payload as usize);
+    let payload = p.payload_addr();
     let (out, log, _) = record(
         &h,
         "param_get",
         &[Arg::Ref(CoValue::Sync(Rc::clone(&p))), Arg::Int(1)],
     );
     assert_eq!(out, Outcome::Float(2.0f64.to_bits()));
-    // The payload word, the array's length and its cells pointer; the cell itself is an atomic
-    // access and has no hook.
+    // The array's length and its cells pointer are hooked; the cell itself is an atomic access
+    // and has no hook.
     assert_eq!(
         shape(&log),
         [
             entry(),
-            r(8, p_at + c.sync_payload as usize),
             r(8, payload + c.sync_array_len as usize),
             r(8, payload + c.sync_array_cells as usize),
             Ev::Exit
@@ -574,12 +566,7 @@ fn the_cells_of_atomics_are_not_hooked_and_the_immutable_words_of_the_handle_are
     let (_, log, _) = record(&h, "param_len", &[Arg::Ref(CoValue::Sync(Rc::clone(&p)))]);
     assert_eq!(
         shape(&log),
-        [
-            entry(),
-            r(8, p_at + c.sync_payload as usize),
-            r(8, payload + c.sync_array_len as usize),
-            Ev::Exit
-        ]
+        [entry(), r(8, payload + c.sync_array_len as usize), Ev::Exit]
     );
 }
 

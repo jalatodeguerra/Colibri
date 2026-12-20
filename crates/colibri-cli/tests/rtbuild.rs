@@ -322,21 +322,23 @@ fn grab_make() {
         // The checker admits what the compiler lowers (a root is `@realtime`), with one gap this
         // test uses: a realtime host function may take a handle, and a shim has no C signature
         // for one yet (the bindings of a plug-in host package will give it).
+        struct HostBox;
+        impl colibri_runtime::HostType for HostBox {
+            const NAME: &'static str = "HostBox";
+            fn describe(d: &mut colibri_runtime::TypeBuilder<'_, Self>) {
+                d.method("read", [], |_: &HostBox| 1i64).realtime();
+            }
+        }
         let dir = Dir::new(
             "refused",
             &[(
                 "prog.colibri",
-                "@realtime\nfn fine(a: int) -> int { return a }\n\n@realtime\nfn bad(a: Atomic[float]) {\n    set_level(a, 1.0)\n}\n",
+                "@realtime\nfn fine(a: int) -> int { return a }\n\n@realtime\nfn bad() -> int {\n    return make_box().read()\n}\n",
             )],
         );
         let mut vm = colibri_runtime::Vm::builder().build();
-        vm.register_fn_named(
-            "set_level",
-            ["a", "v"],
-            |a: colibri_runtime::Atomic<f64>, v: f64| a.store(v),
-        )
-        .unwrap()
-        .realtime();
+        vm.register_type::<HostBox>().unwrap();
+        vm.register_fn("make_box", || HostBox).unwrap().realtime();
         vm.write_interface(dir.0.join("levels.cbi")).unwrap();
         let out = dir.colibri(&[
             "prog.colibri",
@@ -355,7 +357,7 @@ fn grab_make() {
         let said = text(&out.stderr);
         // The function, the line, the pc and the instruction between brackets.
         assert!(said.contains("not compilable: bad: line 6: pc "), "{said}");
-        assert!(said.contains("a shim cannot"), "{said}");
+        assert!(said.contains("a `Value::Host` is never"), "{said}");
         let at = said.find("bad: line ").unwrap_or_else(|| panic!("{said}"));
         let rest = &said[at..];
         assert!(rest.contains(": pc "), "{said}");

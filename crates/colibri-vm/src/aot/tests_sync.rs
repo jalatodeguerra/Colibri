@@ -822,11 +822,12 @@ unsafe fn call_hammer(code: usize, h: &Rc<SyncHandle>, a: i64, b: i64) -> (i64, 
     let mut io = thread_io();
     // SAFETY: the caller's contract; `io` is a live block, `h` a live handle (its address is
     // what a compiled function takes for an `Atomic`).
-    let r = unsafe {
-        std::mem::transmute::<usize, extern "C" fn(*mut IoBlock, *const SyncHandle, i64, i64) -> i64>(
-            code,
-        )(&mut io, Rc::as_ptr(h), a, b)
-    };
+    let r =
+        unsafe {
+            std::mem::transmute::<usize, extern "C" fn(*mut IoBlock, *const u8, i64, i64) -> i64>(
+                code,
+            )(&mut io, h.payload_addr() as *const u8, a, b)
+        };
     (r, io)
 }
 
@@ -1119,14 +1120,12 @@ fn a_value_published_before_a_flag_is_there_when_the_flag_is_seen() {
                     unsafe {
                         std::mem::transmute::<
                             usize,
-                            extern "C" fn(
-                                *mut IoBlock,
-                                *const SyncHandle,
-                                *const SyncHandle,
-                                i64,
-                            ) -> i64,
+                            extern "C" fn(*mut IoBlock, *const u8, *const u8, i64) -> i64,
                         >(publish)(
-                            &mut io, Rc::as_ptr(&d), Rc::as_ptr(&f), round + 1
+                            &mut io,
+                            d.payload_addr() as *const u8,
+                            f.payload_addr() as *const u8,
+                            round + 1,
                         );
                     }
                     assert_eq!(io.fault.code, FAULT_NONE);

@@ -531,6 +531,60 @@ impl ShimType for bool {
 impl ShimType for () {
     const TY: ShimTy = ShimTy::Unit;
 }
+impl ShimType for f32 {
+    const TY: ShimTy = ShimTy::F32;
+}
+impl ShimType for i8 {
+    const TY: ShimTy = ShimTy::I8;
+}
+impl ShimType for i16 {
+    const TY: ShimTy = ShimTy::I16;
+}
+impl ShimType for i32 {
+    const TY: ShimTy = ShimTy::I32;
+}
+impl ShimType for u8 {
+    const TY: ShimTy = ShimTy::U8;
+}
+impl ShimType for u16 {
+    const TY: ShimTy = ShimTy::U16;
+}
+impl ShimType for u32 {
+    const TY: ShimTy = ShimTy::U32;
+}
+impl ShimType for u64 {
+    const TY: ShimTy = ShimTy::U64;
+}
+impl ShimType for crate::RtAtomicBool {
+    const TY: ShimTy = ShimTy::AtomicBool;
+}
+impl ShimType for crate::RtAtomicInt {
+    const TY: ShimTy = ShimTy::AtomicInt;
+}
+impl ShimType for crate::RtAtomicFloat {
+    const TY: ShimTy = ShimTy::AtomicFloat;
+}
+impl ShimType for crate::RtParamValues {
+    const TY: ShimTy = ShimTy::ParamValues;
+}
+impl ShimType for crate::RtRing {
+    const TY: ShimTy = ShimTy::Ring;
+}
+impl ShimType for crate::RtSlot<f32> {
+    const TY: ShimTy = ShimTy::SlotF32;
+}
+impl ShimType for crate::RtSlot<f64> {
+    const TY: ShimTy = ShimTy::SlotF64;
+}
+impl ShimType for crate::RtSlot<i32> {
+    const TY: ShimTy = ShimTy::SlotI32;
+}
+impl ShimType for crate::RtSlot<i64> {
+    const TY: ShimTy = ShimTy::SlotI64;
+}
+impl ShimType for crate::RtSlot<u8> {
+    const TY: ShimTy = ShimTy::SlotU8;
+}
 
 /// Writes the shim of a realtime host function: a module `name` with `call`, the C-ABI function
 /// compiled code calls (`io` first, then the parameters), and `shim()`, its [`RtShim`]
@@ -1807,5 +1861,89 @@ mod tests {
             b.host(u32::MAX, "m.g", &ok, &[], ShimTy::Unit).unwrap_err(),
             TableError::Slot(u32::MAX)
         );
+    }
+
+    #[test]
+    fn rt_shim_supports_narrow_scalars_and_handles() {
+        use crate::{RtAtomicInt, RtParamValues, RtRing, RtSlot};
+        rt_shim! {
+            fn narrow(a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: u64, h: f32) -> i32 {
+                if a == -1 && b == 255 && c == -2 && d == 65535 && e == -3 && f == u32::MAX && g == u64::MAX {
+                    h as i32
+                } else {
+                    -99
+                }
+            }
+        }
+        rt_shim! {
+            fn pick_handle(
+                a: crate::RtAtomicInt,
+                _p: crate::RtParamValues,
+                _r: crate::RtRing,
+                _s: crate::RtSlot<f32>,
+                boom: bool
+            ) -> crate::RtAtomicInt {
+                if boom {
+                    panic!("handle boom");
+                }
+                a
+            }
+        }
+        assert_eq!(
+            narrow::shim().params,
+            &[
+                ShimTy::I8,
+                ShimTy::U8,
+                ShimTy::I16,
+                ShimTy::U16,
+                ShimTy::I32,
+                ShimTy::U32,
+                ShimTy::U64,
+                ShimTy::F32
+            ][..]
+        );
+        assert_eq!(narrow::shim().ret, ShimTy::I32);
+        let mut io = IoBlock::empty();
+        // SAFETY: `io` is live and exclusive.
+        let r = unsafe { narrow::call(&mut io, -1, 255, -2, 65535, -3, u32::MAX, u64::MAX, 42.5) };
+        assert_eq!((r, io.fault.code), (42, FAULT_NONE));
+
+        let sentinel = 0x1234usize as *const u8;
+        assert_eq!(
+            pick_handle::shim().params,
+            &[
+                ShimTy::AtomicInt,
+                ShimTy::ParamValues,
+                ShimTy::Ring,
+                ShimTy::SlotF32,
+                ShimTy::Bool
+            ][..]
+        );
+        assert_eq!(pick_handle::shim().ret, ShimTy::AtomicInt);
+        // SAFETY: `io` is live and exclusive; handles are not dereferenced.
+        let ok = unsafe {
+            pick_handle::call(
+                &mut io,
+                RtAtomicInt(sentinel),
+                RtParamValues(core::ptr::null()),
+                RtRing(core::ptr::null()),
+                RtSlot::new(core::ptr::null()),
+                false,
+            )
+        };
+        assert_eq!((ok.0, io.fault.code), (sentinel, FAULT_NONE));
+        // SAFETY: as above.
+        let bad = unsafe {
+            pick_handle::call(
+                &mut io,
+                RtAtomicInt(sentinel),
+                RtParamValues(core::ptr::null()),
+                RtRing(core::ptr::null()),
+                RtSlot::new(core::ptr::null()),
+                true,
+            )
+        };
+        assert!(bad.0.is_null());
+        assert_eq!(io.fault.code, FAULT_SHIM_PANIC);
     }
 }

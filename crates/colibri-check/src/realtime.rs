@@ -2370,7 +2370,9 @@ impl<'a> Walker<'a> {
             }
         }
         let r = &sig.ret;
-        let ok = scalar(r) || handle(r) || matches!(r, Ty::Adt(id, _) if is_slice_type(*id));
+        let ok = scalar(r)
+            || handle(r)
+            || matches!(r, Ty::Adt(id, _) if is_slice_type(*id) || is_sync_type(*id));
         (!ok).then(|| format!("returns a `{}`", self.render(r)))
     }
 

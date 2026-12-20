@@ -1045,6 +1045,44 @@ fn a_realtime_host_function_passes_only_scalars_views_and_handles() {
         None,
     );
     assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+    // Sync handles may be passed and returned (existing handles); Buffer[T] may not be returned.
+    let sync_env = host(
+        "@realtime fn get_atom(a: Atomic[int]) -> Atomic[int]\n\
+         @realtime fn get_params(p: ParamValues) -> ParamValues\n\
+         @realtime fn get_ring(r: Ring[int]) -> Ring[int]\n\
+         @realtime fn get_slot(s: BufferSlot[f32]) -> BufferSlot[f32]\n\
+         @realtime fn get_buf() -> Buffer[f32]\n",
+    );
+    let ok = check_with(
+        "@realtime\nfn f(a: Atomic[int], p: ParamValues, r: Ring[int], s: BufferSlot[f32]) -> int {\n\
+             let a2 = get_atom(a)\n\
+             let p2 = get_params(p)\n\
+             let r2 = get_ring(r)\n\
+             let s2 = get_slot(s)\n\
+             return a2.load() + p2.len() + r2.try_pop_or(0) + s2.current().len()\n\
+         }\nfn main() {}\n",
+        &sync_env,
+        Some(Since::M3),
+    );
+    assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+    let bad_buf = check_with(
+        "@realtime\nfn f() -> int => get_buf().len()\nfn main() {}\n",
+        &sync_env,
+        Some(Since::M3),
+    );
+    assert!(
+        bad_buf.kinds.contains(&Kind::CallHost),
+        "{:?}",
+        bad_buf.errors
+    );
+    assert!(
+        bad_buf
+            .errors
+            .iter()
+            .any(|(m, _)| m.contains("returns a `Buffer[f32]`")),
+        "{:?}",
+        bad_buf.errors
+    );
 }
 
 // ---- milestones ----

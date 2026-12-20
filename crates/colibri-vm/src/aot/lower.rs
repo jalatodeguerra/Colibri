@@ -24,13 +24,13 @@ use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{
     ELEM_F32, ELEM_F64, ELEM_I32, ELEM_I64, ELEM_U8, FAULT_ASSERT, FAULT_BOUNDS, FAULT_BUDGET,
     FAULT_CONVERT, FAULT_DISPATCH, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST,
-    FAULT_INTRINSIC, FAULT_OVERFLOW, FAULT_PANIC,
+    FAULT_INTRINSIC, FAULT_OVERFLOW, FAULT_PANIC, ShimTy,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
+use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, AliasRegionData, AtomicRmwOp, Block, FuncRef, GlobalValue, InstBuilder, MemFlagsData,
-    SigRef, Signature, Type, Value,
+    SigRef, Signature, StackSlotData, StackSlotKind, Type, Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
@@ -228,7 +228,7 @@ pub(super) struct Em<'a, 'b> {
     call_conv: CallConv,
     /// Where each shim's slot is: `HOST + index`.
     shims: &'a HashMap<HostFnId, u32>,
-    sigs: HashMap<(Vec<Type>, Option<Type>), SigRef>,
+    sigs: HashMap<(Vec<AbiParam>, Option<AbiParam>), SigRef>,
     /// The index of each message of a `panic` or an `assert` in the object's table of literals.
     literals: &'a HashMap<String, u32>,
     /// How each module value the call graph reads is read: folded, or from the const table.
@@ -962,6 +962,32 @@ impl<'a, 'b> Em<'a, 'b> {
         args: &[Value],
         pure: bool,
     ) -> Option<Value> {
+        // A `bool` is one byte; the C ABIs of the targets let the callee assume the caller widened
+        // it (to 32 bits on SysV and AAPCS64), so it is zero-extended.
+        let abi_params: Vec<AbiParam> = params
+            .iter()
+            .map(|t| {
+                if *t == I8 {
+                    AbiParam::new(*t).uext()
+                } else {
+                    AbiParam::new(*t)
+                }
+            })
+            .collect();
+        let abi_ret = ret.map(AbiParam::new);
+        self.call_table_abi(slot, &abi_params, abi_ret, args, pure)
+    }
+
+    /// Calls a slot in the `RtTable` using explicit `AbiParam` extensions (preserving the
+    /// distinction between signed `sext` and unsigned `uext` narrow C scalars in the cache key).
+    fn call_table_abi(
+        &mut self,
+        slot: u32,
+        params: &[AbiParam],
+        ret: Option<AbiParam>,
+        args: &[Value],
+        pure: bool,
+    ) -> Option<Value> {
         // Only a slot of a pure wrapper is ever tagged, whatever the caller says.
         debug_assert!(
             !pure || promote::is_pure_slot(slot),
@@ -990,16 +1016,8 @@ impl<'a, 'b> Em<'a, 'b> {
             Some(s) => *s,
             None => {
                 let mut sig = Signature::new(self.call_conv);
-                // A `bool` is one byte; the C ABIs of the targets let the callee assume the
-                // caller widened it (to 32 bits on SysV and AAPCS64), so it is zero-extended.
-                sig.params.extend(params.iter().map(|t| {
-                    if *t == I8 {
-                        AbiParam::new(*t).uext()
-                    } else {
-                        AbiParam::new(*t)
-                    }
-                }));
-                sig.returns.extend(ret.map(AbiParam::new));
+                sig.params.extend_from_slice(params);
+                sig.returns.extend(ret);
                 let r = self.b.import_signature(sig);
                 self.sigs.insert(key, r);
                 r
@@ -1007,6 +1025,171 @@ impl<'a, 'b> Em<'a, 'b> {
         };
         let inst = self.b.ins().call_indirect(sig, f, args);
         self.b.inst_results(inst).first().copied()
+    }
+
+    /// Lowers a `Lowering::Shim` call through the host slot table (`slot::HOST + index`),
+    /// supporting narrow scalars (`sext`/`uext`), `(ptr, len)` views (and `out: *mut RtView` for
+    /// view returns), and `Value::Sync` payload pointers.
+    fn call_shim(&mut self, st: &[Slot], call: &host::HostCall, d: Reg, base: Reg, pc: usize) {
+        let slot = self.ct.slots.host + self.shims[&call.id];
+        let mut abi_params = vec![AbiParam::new(I64)];
+        let mut all = vec![self.io];
+        let ret_view_slot = if call.shim_ret.is_view() {
+            let ss = self.b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                16,
+                3,
+            ));
+            let z = self.b.ins().iconst(I64, 0);
+            self.b.ins().stack_store(I64, z, ss, 0);
+            self.b.ins().stack_store(I64, z, ss, 8);
+            let out_ptr = self.b.ins().stack_addr(I64, ss, 0);
+            abi_params.push(AbiParam::new(I64));
+            all.push(out_ptr);
+            Some(ss)
+        } else {
+            None
+        };
+        let skip = usize::from(matches!(call.params.first(), Some(Kind::Io(_))));
+        for (idx, &sty) in call.shim_params.iter().enumerate() {
+            let r = base + (idx + skip) as u16;
+            match sty {
+                ShimTy::Int | ShimTy::U64 => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(I64));
+                    all.push(parts[0]);
+                }
+                ShimTy::Float => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(F64));
+                    all.push(parts[0]);
+                }
+                ShimTy::F32 => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(F32));
+                    all.push(parts[0]);
+                }
+                ShimTy::Bool => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(I8).uext());
+                    all.push(parts[0]);
+                }
+                ShimTy::I8 => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(I8).sext());
+                    all.push(self.b.ins().ireduce(I8, parts[0]));
+                }
+                ShimTy::I16 => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(I16).sext());
+                    all.push(self.b.ins().ireduce(I16, parts[0]));
+                }
+                ShimTy::I32 => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(I32).sext());
+                    all.push(self.b.ins().ireduce(I32, parts[0]));
+                }
+                ShimTy::U8 => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(I8).uext());
+                    all.push(self.b.ins().ireduce(I8, parts[0]));
+                }
+                ShimTy::U16 => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(I16).uext());
+                    all.push(self.b.ins().ireduce(I16, parts[0]));
+                }
+                ShimTy::U32 => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(I32).uext());
+                    all.push(self.b.ins().ireduce(I32, parts[0]));
+                }
+                ShimTy::SliceF32
+                | ShimTy::SliceF64
+                | ShimTy::SliceI32
+                | ShimTy::SliceI64
+                | ShimTy::SliceU8 => {
+                    let v = self.view(st, r);
+                    abi_params.push(AbiParam::new(I64));
+                    abi_params.push(AbiParam::new(I64));
+                    all.push(v.ptr);
+                    all.push(v.len);
+                }
+                ShimTy::SliceMutF32
+                | ShimTy::SliceMutF64
+                | ShimTy::SliceMutI32
+                | ShimTy::SliceMutI64
+                | ShimTy::SliceMutU8 => {
+                    let v = self.view(st, r);
+                    self.fault_if(v.frozen, FAULT_FROZEN_WRITE, pc, &[]);
+                    abi_params.push(AbiParam::new(I64));
+                    abi_params.push(AbiParam::new(I64));
+                    all.push(v.ptr);
+                    all.push(v.len);
+                }
+                ShimTy::AtomicBool
+                | ShimTy::AtomicInt
+                | ShimTy::AtomicFloat
+                | ShimTy::ParamValues
+                | ShimTy::Ring
+                | ShimTy::SlotF32
+                | ShimTy::SlotF64
+                | ShimTy::SlotI32
+                | ShimTy::SlotI64
+                | ShimTy::SlotU8 => {
+                    let parts = self.get_parts(st, r);
+                    abi_params.push(AbiParam::new(I64));
+                    all.push(parts[0]);
+                }
+                ShimTy::Unit => unreachable!("Unit is not a shim parameter"),
+            }
+        }
+        let abi_ret = match call.shim_ret {
+            ShimTy::Unit => None,
+            sty if sty.is_view() => None,
+            ShimTy::Int | ShimTy::U64 => Some(AbiParam::new(I64)),
+            ShimTy::Float => Some(AbiParam::new(F64)),
+            ShimTy::F32 => Some(AbiParam::new(F32)),
+            ShimTy::Bool => Some(AbiParam::new(I8).uext()),
+            ShimTy::I8 => Some(AbiParam::new(I8).sext()),
+            ShimTy::I16 => Some(AbiParam::new(I16).sext()),
+            ShimTy::I32 => Some(AbiParam::new(I32).sext()),
+            ShimTy::U8 => Some(AbiParam::new(I8).uext()),
+            ShimTy::U16 => Some(AbiParam::new(I16).uext()),
+            ShimTy::U32 => Some(AbiParam::new(I32).uext()),
+            sty if sty.is_handle() => Some(AbiParam::new(I64)),
+            _ => unreachable!("covered all ShimTy variants"),
+        };
+        let r = self.call_table_abi(slot, &abi_params, abi_ret, &all, false);
+        // Check for a shim fault (e.g. `FAULT_SHIM_PANIC` written by `rt::guard`) FIRST, before
+        // validating the returned view or handle pointer, so a panic fault is never masked by
+        // `FAULT_INTRINSIC`.
+        self.complete_fault_if_any(pc);
+        if let Some(ss) = ret_view_slot {
+            let ptr = self.b.ins().stack_load(I64, I64, ss, 0);
+            let len = self.b.ins().stack_load(I64, I64, ss, 8);
+            let ptr_null = self.b.ins().icmp_imm_u(IntCC::Equal, ptr, 0);
+            let len_nz = self.b.ins().icmp_imm_u(IntCC::NotEqual, len, 0);
+            let bad = self.b.ins().band(ptr_null, len_nz);
+            self.fault_if(bad, FAULT_INTRINSIC, pc, &[]);
+            let frozen = self
+                .b
+                .ins()
+                .iconst(I8, i64::from(!call.shim_ret.is_mut_view()));
+            self.set_parts(d, &call.ret, &[ptr, len, frozen]);
+        } else if let Some(v) = r {
+            let val = match call.shim_ret {
+                ShimTy::I8 | ShimTy::I16 | ShimTy::I32 => self.b.ins().sextend(I64, v),
+                ShimTy::U8 | ShimTy::U16 | ShimTy::U32 => self.b.ins().uextend(I64, v),
+                sty if sty.is_handle() => {
+                    let is_null = self.b.ins().icmp_imm_u(IntCC::Equal, v, 0);
+                    self.fault_if(is_null, FAULT_INTRINSIC, pc, &[]);
+                    v
+                }
+                _ => v,
+            };
+            self.set(d, &call.ret, val);
+        }
     }
 
     /// After a call of a run-time function that may fault: a fault code in the block (the function
@@ -1443,9 +1626,17 @@ impl<'a, 'b> Em<'a, 'b> {
             Kind::Int => self.ld(I64, wfl, base, off + ct.value_word),
             Kind::F32 => self.ld(F32, wfl, base, off + ct.value_narrow),
             Kind::Bool => self.ld(I8, wfl, base, off + ct.value_byte),
-            Kind::Obj(_) | Kind::List(_) | Kind::Sync(_) | Kind::Ring(_) | Kind::Slot(_) => {
+            Kind::Obj(_) | Kind::List(_) => {
                 let w = self.ld(I64, wfl, base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
+            }
+            // A `Value::Sync` handle (`Atomic`, `ParamValues`, `Ring`, `BufferSlot`): unwrap the
+            // `SyncHandle` once at load time so the register holds the payload pointer directly
+            // (matching what realtime host shims pass and return).
+            Kind::Sync(_) | Kind::Ring(_) | Kind::Slot(_) => {
+                let w = self.ld(I64, wfl, base, off + ct.value_word);
+                let h = self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data));
+                self.ld(I64, ro_flags(), h, ct.sync_payload)
             }
             // An `Option[C]`: `some(obj)` is the object itself with the tag `some_obj`, and a
             // `none` any other tag (the walk of `activate` left no other form, 7.4.6). The
@@ -1567,13 +1758,6 @@ impl<'a, 'b> Em<'a, 'b> {
 
     // ---- the `Atomic` and `ParamValues` handles ----
 
-    /// The address of the payload of the handle in register `h`: one load of the handle's
-    /// `payload` word. The word is fixed for the life of the handle (the layout contract), which
-    /// is longer than any borrow of it, so the load is `readonly`.
-    fn sync_payload(&mut self, handle: Value) -> Value {
-        self.ld(I64, ro_flags(), handle, self.ct.sync_payload)
-    }
-
     /// The address of cell `ix` of the array at `payload`, after the bounds compare: `ix >= len`
     /// (unsigned, so a negative id too) is the `BOUNDS` fault with the id and the length, as the
     /// interpreter's `parameter N out of bounds for ParamValues of length L`. `len` and `cells`
@@ -1678,8 +1862,7 @@ impl<'a, 'b> Em<'a, 'b> {
         let Kind::Sync(handle) = *kind(st, h) else {
             unreachable!("the analysis made r{h} a handle")
         };
-        let hv = self.get(st, h);
-        let payload = self.sync_payload(hv);
+        let payload = self.get(st, h);
         // The word of a cell (unused by the table's methods).
         let cell = self
             .b
@@ -1817,8 +2000,7 @@ impl<'a, 'b> Em<'a, 'b> {
             RingElem::Obj(t) => (Some(t), ring_fields(self.an.prog, t)?),
             e => (None, vec![e.value()]),
         };
-        let hv = self.get(st, h);
-        let payload = self.sync_payload(hv);
+        let payload = self.get(st, h);
         let tail_at = self.b.ins().iadd_imm_s(payload, i64::from(ct.ring_tail));
         let head_at = self.b.ins().iadd_imm_s(payload, i64::from(ct.ring_head));
         let push = sk == SyncKind::RingPush;
@@ -1950,8 +2132,7 @@ impl<'a, 'b> Em<'a, 'b> {
             unreachable!("the analysis made r{h} a buffer slot")
         };
         let ct = self.ct;
-        let hv = self.get(st, h);
-        let payload = self.sync_payload(hv);
+        let payload = self.get(st, h);
         match sk {
             SyncKind::SlotSwapped => {
                 let fl = self.sync_flags();
@@ -2990,29 +3171,24 @@ impl<'a, 'b> Em<'a, 'b> {
             }
             Op::CallHost { d, base, site } => {
                 let call = host::host_call(self.an.prog, &self.an.chunk, site)?;
-                // The machine values of the arguments: an io receiver has none (it is `io`).
-                let mut args = Vec::new();
-                for k in 0..call.params.len() {
-                    args.extend(self.get_parts(st, base + k as u16));
-                }
                 match call.lowering {
                     Lowering::Math(m) => {
+                        let mut args = Vec::new();
+                        for k in 0..call.params.len() {
+                            args.extend(self.get_parts(st, base + k as u16));
+                        }
                         let v = self.math_host(m, &args, pc);
                         self.set(d, &call.ret, v);
                     }
-                    Lowering::Io(acc) => self.io_accessor(acc, &args, d, &call.ret, pc),
-                    Lowering::Shim => {
-                        let slot = self.ct.slots.host + self.shims[&call.id];
-                        let mut params = vec![I64];
-                        params.extend(call.params.iter().filter_map(cl_type));
-                        let mut all = vec![self.io];
-                        all.extend(args);
-                        let r = self.call_table(slot, &params, cl_type(&call.ret), &all);
-                        if let Some(v) = r {
-                            self.set(d, &call.ret, v);
+                    Lowering::Io(acc) => {
+                        // An `@io` receiver has no machine value (it is `self.io`).
+                        let mut args = Vec::new();
+                        for k in 0..call.params.len() {
+                            args.extend(self.get_parts(st, base + k as u16));
                         }
-                        self.complete_fault_if_any(pc);
+                        self.io_accessor(acc, &args, d, &call.ret, pc);
                     }
+                    Lowering::Shim => self.call_shim(st, &call, d, base, pc),
                 }
             }
             Op::Intrinsic { d, base, site } => match host::intrinsic_call(&self.an.chunk, site)? {

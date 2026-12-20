@@ -62,6 +62,14 @@ fn run(name: &str, source: &str) -> Vec<(String, Option<String>)> {
     run_report(name, source).0
 }
 
+struct HostBox;
+impl colibri::HostType for HostBox {
+    const NAME: &'static str = "HostBox";
+    fn describe(d: &mut colibri::TypeBuilder<'_, Self>) {
+        d.method("read", [], |_: &HostBox| 1i64).realtime();
+    }
+}
+
 /// [`run`] with the lines the command ends with (`Auditor::report`).
 fn run_report(name: &str, source: &str) -> (Vec<(String, Option<String>)>, Vec<String>) {
     assert!(lang::rtaudit::installed(), "the test binary counts");
@@ -79,6 +87,8 @@ fn run_report(name: &str, source: &str) -> (Vec<(String, Option<String>)>, Vec<S
     let captured = SyncBuffer::new();
     let audit = Auditor::new();
     let mut vm: Vm = lang::testcmd::build_test_vm_with(&options, &captured, Some(audit.clone()));
+    vm.register_type::<HostBox>().unwrap();
+    vm.register_fn("make_box", || HostBox).unwrap().realtime();
     vm.register_fn("churn", churn).unwrap().realtime();
     vm.register_fn("stash", stash).unwrap();
     vm.register_fn("release", release).unwrap().realtime();
@@ -290,13 +300,13 @@ fn without_the_compiler_the_calls_are_counted_and_the_report_says_so() {
 
 const REFUSED: &str = "
 @realtime
-fn bad(a: Atomic[float]) {
-    set_level(a, 1.0)
+fn bad(b: HostBox) -> int {
+    return b.read()
 }
 
 test \"a call the compiler cannot lower\" {
-    let a = Atomic[float](0.5)
-    bad(a)
+    let b = make_box()
+    assert_eq(bad(b), 1)
 }
 ";
 
@@ -308,10 +318,17 @@ fn a_function_the_compiler_refuses_fails_the_test_in_the_words_of_build_rt() {
         .as_deref()
         .expect("the call fails the test");
     // The function, the line of the refused form, the pc, as `colibri build-rt` says it.
-    assert!(text.contains("not compilable: bad: line 4: pc "), "{text}");
-    assert!(text.contains("a shim cannot"), "{text}");
+    assert!(
+        text.contains("not compilable: bad: line 2: pc 0 (entry)"),
+        "{text}"
+    );
+    assert!(text.contains("a `Value::Host` is never"), "{text}");
     // And the call site is in the test.
-    let line = REFUSED.lines().position(|l| l.contains("bad(a)")).unwrap() + 1;
+    let line = REFUSED
+        .lines()
+        .position(|l| l.contains("assert_eq(bad(b), 1)"))
+        .unwrap()
+        + 1;
     assert!(text.contains(&format!("t.colibri:{line}:")), "{text}");
 }
 
@@ -320,4 +337,23 @@ fn a_function_the_compiler_refuses_fails_the_test_in_the_words_of_build_rt() {
 fn without_the_compiler_a_form_it_would_refuse_is_not_judged() {
     let r = run("refused", REFUSED);
     assert_eq!(find(&r, "a call the compiler cannot lower"), &None);
+}
+
+#[cfg(feature = "aot")]
+#[test]
+fn a_sync_handle_host_shim_passes_compiled_audit() {
+    let src = "
+@realtime
+fn touch(a: Atomic[float]) {
+    set_level(a, 1.0)
+}
+
+test \"sync handle host shim compiles\" {
+    let a = Atomic[float](0.5)
+    touch(a)
+    assert_eq(a.load(), 1.0)
+}
+";
+    let r = run("sync_shim", src);
+    assert_eq!(find(&r, "sync handle host shim compiles"), &None);
 }

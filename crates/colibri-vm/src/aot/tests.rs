@@ -1783,14 +1783,13 @@ fn a_host_function_the_compiler_cannot_call_is_refused_with_its_name_and_the_rea
         m.contains("a `Value::Host` is never") && m.contains("`@io`"),
         "{m}"
     );
-    let m = refuse(
-        "@realtime fn view(a: int) -> Slice[float]\n",
-        "@realtime\nfn f(a: int) -> int {\n    let v = view(a)\n    return v.len()\n}\n",
+    let empty = Harness::new("@realtime fn g() {}\n", &["g"]);
+    let buf_ret = colibri_check::types::Ty::Adt(
+        colibri_check::types::BUFFER_TYPE,
+        vec![colibri_check::types::Ty::Float],
     );
-    assert!(
-        m.contains("`host.view`") && m.contains("not yet built"),
-        "{m}"
-    );
+    let m = super::host::shim_ty_of(&empty.program, &buf_ret, true).unwrap_err();
+    assert!(m.contains("cannot return a `Buffer`"), "{m}");
 }
 
 /// Only the standard library's `math` (interface name `std.math`, which `Vm::module`, bindings and

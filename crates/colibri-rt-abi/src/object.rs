@@ -1567,8 +1567,8 @@ mod tests {
         let name = 8;
         let ret = name + "host.gain".len();
         for (at, with, why) in [
-            (ret, 9, "a shim's result kind is not one"),
-            (ret + 2, 4, "a shim's parameter kind is not one"),
+            (ret, 32, "a shim's result kind is not one"),
+            (ret + 2, 32, "a shim's parameter kind is not one"),
             (name, 0xff, "a shim's name is not UTF-8"),
         ] {
             let mut bad = good.clone();
@@ -1591,7 +1591,7 @@ mod tests {
         let (blob, _) = sample();
         let off = u32::from_le_bytes(blob[104..108].try_into().unwrap()) as usize;
         let mut bad = blob.clone();
-        bad[off + ret] = 9;
+        bad[off + ret] = 32;
         assert_eq!(
             ObjectView::parse(&bad).unwrap_err(),
             ObjectError::Malformed("a shim's result kind is not one")
@@ -1768,6 +1768,93 @@ mod tests {
                 .with_object_shims(&v, &|_| None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn extended_shim_types_round_trip_and_mismatch() {
+        extern "C" fn any() {}
+        let shims = encode_shim_table(&[
+            ShimSpec {
+                name: "host.narrow",
+                params: &[ShimTy::I8, ShimTy::F32],
+                ret: ShimTy::U8,
+            },
+            ShimSpec {
+                name: "host.view",
+                params: &[ShimTy::SliceF32],
+                ret: ShimTy::SliceMutF32,
+            },
+            ShimSpec {
+                name: "host.sync",
+                params: &[ShimTy::AtomicInt, ShimTy::SlotF32],
+                ret: ShimTy::ParamValues,
+            },
+        ])
+        .unwrap();
+        let fns = [BlobFn {
+            fn_id: 1,
+            name: "f".to_string(),
+            lines: vec![],
+            frame: 0,
+        }];
+        let (blob, _) = build_blob(&BlobParts {
+            layout_hash: 0,
+            layout: &[],
+            program_hash: &[0; PROGRAM_HASH_LEN],
+            entries: &[],
+            fns: &fns,
+            stack_bound: 0,
+            largest_frame: 0,
+            options: &OPTIONS,
+            literals: &[],
+            plan: &[],
+            shims: &shims,
+            slots: [0; SLOT_MASK_WORDS],
+        })
+        .unwrap();
+        let v = ObjectView::parse(&blob).unwrap();
+        let shim = |params: &'static [ShimTy], ret: ShimTy| RtShim {
+            ptr: any as *const (),
+            params,
+            ret,
+        };
+        let right = |name: &str| match name {
+            "host.narrow" => Some(shim(&[ShimTy::I8, ShimTy::F32], ShimTy::U8)),
+            "host.view" => Some(shim(&[ShimTy::SliceF32], ShimTy::SliceMutF32)),
+            "host.sync" => Some(shim(
+                &[ShimTy::AtomicInt, ShimTy::SlotF32],
+                ShimTy::ParamValues,
+            )),
+            _ => None,
+        };
+        assert_eq!(v.check_shims(&right), Ok(()));
+        for (bad_name, bad_shim) in [
+            ("host.narrow", shim(&[ShimTy::U8, ShimTy::F32], ShimTy::U8)),
+            (
+                "host.view",
+                shim(&[ShimTy::SliceMutF32], ShimTy::SliceMutF32),
+            ),
+            (
+                "host.sync",
+                shim(&[ShimTy::AtomicFloat, ShimTy::SlotF32], ShimTy::ParamValues),
+            ),
+            (
+                "host.sync",
+                shim(&[ShimTy::AtomicInt, ShimTy::SlotF64], ShimTy::ParamValues),
+            ),
+        ] {
+            let wrong = |name: &str| {
+                if name == bad_name {
+                    Some(bad_shim)
+                } else {
+                    right(name)
+                }
+            };
+            assert!(
+                matches!(v.check_shims(&wrong), Err(ShimMismatch::Signature { .. })),
+                "expected signature mismatch for {bad_name}: {bad_shim:?}"
+            );
+        }
     }
 
     #[test]

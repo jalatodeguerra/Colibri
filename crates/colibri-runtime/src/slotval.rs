@@ -98,6 +98,11 @@ impl<T: Sample> BufferSlot<T> {
         &self.slot
     }
 
+    /// Raw payload pointer (`*const SlotBuf` as `*const u8`) for realtime host shims.
+    pub fn payload_ptr(&self) -> *const u8 {
+        Arc::as_ptr(&self.slot).cast::<u8>()
+    }
+
     /// The main side: hands a copy of `data` over as the newest buffer. `Ok(true)` when it
     /// replaced a buffer that the audio side had not taken (freed here).
     ///
