@@ -18,11 +18,14 @@
 //!   registers `std.math` itself with `Vm::std_module` stands in for the standard library and must
 //!   keep the meaning of its functions, as it must for the `@op` ones.
 //! * **Any other realtime host function** is a *shim*: a C-ABI function `extern "C" fn(io: *mut
-//!   IoBlock, params..) -> ret` that the host provides ([`colibri_rt_abi::RtShim`]) and that
-//!   compiled code calls through a slot of the table the compiler numbers from `slot::HOST` (the
-//!   order of `HostFnId`, recorded in [`super::Compiled::shims`]). Its parameters and result are
-//!   `int`, `float` and `bool`; the `(ptr, len)` pairs of the views come with the bindings that
-//!   need them (the host package).
+//!   IoBlock, [out: *mut RtView,] params..) -> ret` that the host provides
+//!   ([`colibri_rt_abi::RtShim`]) and that compiled code calls through a slot of the table the
+//!   compiler numbers from `slot::HOST` (the order of `HostFnId`, recorded in
+//!   [`super::Compiled::shims`]). Its parameters may be any scalar (`int`, `float`, `bool`, `f32`,
+//!   `i8`..`u64`), a view (`Slice[T]`, `SliceMut[T]`, or `Buffer[T]`, passed as `(ptr, len)`), or a
+//!   `Value::Sync` handle (`Atomic[T]`, `ParamValues`, `Ring[T]`, `BufferSlot[T]`, passed as its
+//!   payload pointer); its result may be any scalar, `()`, a view (written to `out: *mut RtView`),
+//!   or an existing `Value::Sync` handle.
 //!   A receiver or parameter that needs a `Value::Host` is refused (design 8.3: no `Value::Host`
 //!   is ever an argument or a graph node).
 //!
@@ -34,14 +37,18 @@
 //!   ([`Lowering::Io`]): the argument-free ones are a plain load (a `u32` field is zero-extended
 //!   to `int`), the indexed ones compare the index with the count they are bounded by and fault
 //!   with `BOUNDS` otherwise, and the views are `(pointer, frames)`;
-//! * any other `@realtime` method is a shim with the receiver dropped: `extern "C" fn(io, args..)
-//!   -> ret` of `int`, `float` and `bool` ([`Lowering::Shim`]).
+//! * any other `@realtime` method is a shim with the receiver dropped: `extern "C" fn(io,
+//!   [out: *mut RtView,] args..) -> ret` ([`Lowering::Shim`]).
 
 use colibri_check::hir::{
     Builtin, HostFnDef, HostFnId, Intrinsic, IoAccessor, MathFn, Num, NumMethod, Program,
 };
 use colibri_check::host::STD_PREFIX;
-use colibri_check::types::{IntTy, SLICE_MUT_TYPE, SLICE_TYPE, Ty};
+use colibri_check::types::{
+    ATOMIC_TYPE, BUFFER_SLOT_TYPE, BUFFER_TYPE, IntTy, PARAM_VALUES_TYPE, RING_TYPE,
+    SLICE_MUT_TYPE, SLICE_TYPE, Ty, buffer_elem_code,
+};
+use colibri_core::buf::ElemKind;
 
 use colibri_rt_abi::ShimTy;
 
@@ -201,6 +208,86 @@ pub(super) struct HostCall {
     pub lowering: Lowering,
     pub params: Vec<Kind>,
     pub ret: Kind,
+    /// Shim parameter types (excluding any leading `@io` receiver); empty for `Math`/`Io`.
+    pub shim_params: Vec<ShimTy>,
+    /// Shim return type; `Unit` for `Math`/`Io`.
+    pub shim_ret: ShimTy,
+}
+
+/// Maps a Colibri type allowed at a realtime host shim boundary to its [`ShimTy`].
+pub(super) fn shim_ty_of(prog: &Program, ty: &Ty, is_return: bool) -> Result<ShimTy, String> {
+    let elem = |args: &[Ty]| -> Result<ElemKind, String> {
+        args.first()
+            .and_then(buffer_elem_code)
+            .and_then(ElemKind::from_u8)
+            .ok_or_else(|| {
+                format!(
+                    "`{}` has an element type a shim cannot carry",
+                    ty.render(&prog.types)
+                )
+            })
+    };
+    match ty {
+        Ty::Unit if is_return => Ok(ShimTy::Unit),
+        Ty::Bool => Ok(ShimTy::Bool),
+        Ty::Float => Ok(ShimTy::Float),
+        Ty::F32 => Ok(ShimTy::F32),
+        Ty::Int(IntTy::I64) => Ok(ShimTy::Int),
+        Ty::Int(IntTy::I8) => Ok(ShimTy::I8),
+        Ty::Int(IntTy::I16) => Ok(ShimTy::I16),
+        Ty::Int(IntTy::I32) => Ok(ShimTy::I32),
+        Ty::Int(IntTy::U8) => Ok(ShimTy::U8),
+        Ty::Int(IntTy::U16) => Ok(ShimTy::U16),
+        Ty::Int(IntTy::U32) => Ok(ShimTy::U32),
+        Ty::Int(IntTy::U64) => Ok(ShimTy::U64),
+        Ty::Adt(id, args) if *id == SLICE_TYPE => Ok(match elem(args)? {
+            ElemKind::F32 => ShimTy::SliceF32,
+            ElemKind::F64 => ShimTy::SliceF64,
+            ElemKind::I32 => ShimTy::SliceI32,
+            ElemKind::I64 => ShimTy::SliceI64,
+            ElemKind::U8 => ShimTy::SliceU8,
+        }),
+        Ty::Adt(id, args) if *id == SLICE_MUT_TYPE || (!is_return && *id == BUFFER_TYPE) => {
+            Ok(match elem(args)? {
+                ElemKind::F32 => ShimTy::SliceMutF32,
+                ElemKind::F64 => ShimTy::SliceMutF64,
+                ElemKind::I32 => ShimTy::SliceMutI32,
+                ElemKind::I64 => ShimTy::SliceMutI64,
+                ElemKind::U8 => ShimTy::SliceMutU8,
+            })
+        }
+        Ty::Adt(id, _) if is_return && *id == BUFFER_TYPE => {
+            Err("a shim cannot return a `Buffer` (return a `Slice` or `SliceMut`)".into())
+        }
+        Ty::Adt(id, args) if *id == ATOMIC_TYPE => match args.as_slice() {
+            [Ty::Bool] => Ok(ShimTy::AtomicBool),
+            [Ty::Int(IntTy::I64)] => Ok(ShimTy::AtomicInt),
+            [Ty::Float] => Ok(ShimTy::AtomicFloat),
+            _ => Err(format!(
+                "`{}` has no compiled shim form",
+                ty.render(&prog.types)
+            )),
+        },
+        Ty::Adt(id, _) if *id == PARAM_VALUES_TYPE => Ok(ShimTy::ParamValues),
+        Ty::Adt(id, _) if *id == RING_TYPE => {
+            let _ = kind_of(prog, ty)?;
+            Ok(ShimTy::Ring)
+        }
+        Ty::Adt(id, args) if *id == BUFFER_SLOT_TYPE => {
+            let _ = kind_of(prog, ty)?;
+            Ok(match elem(args)? {
+                ElemKind::F32 => ShimTy::SlotF32,
+                ElemKind::F64 => ShimTy::SlotF64,
+                ElemKind::I32 => ShimTy::SlotI32,
+                ElemKind::I64 => ShimTy::SlotI64,
+                ElemKind::U8 => ShimTy::SlotU8,
+            })
+        }
+        _ => Err(format!(
+            "`{}` cannot cross a realtime host shim",
+            ty.render(&prog.types)
+        )),
+    }
 }
 
 /// Whether parameter `i`, of kind `k`, is the `self` of a method of the io class that `k` names.
@@ -257,6 +344,8 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
     let math = (hf.module == format!("{STD_PREFIX}math"))
         .then(|| MathHost::from_name(&hf.name))
         .flatten();
+    let mut shim_params = Vec::new();
+    let mut shim_ret = ShimTy::Unit;
     let lowering = match (math, hf.io) {
         (_, Some(acc)) => {
             // The checker validated the signature against the accessor; the compiler lowers
@@ -293,28 +382,18 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
             Lowering::Math(m)
         }
         (None, None) => {
-            // A shim takes `int`, `float` and `bool` and returns those or `()`: the host's
-            // binding has no `f32`, and no integer type narrower than `int` (nothing there would
-            // check the range of what it is given or gives back). The receiver of a method of an
-            // io class is no parameter of the shim: the block is the first argument of every one.
-            let plain = |t: &Ty| matches!(t, Ty::Int(IntTy::I64) | Ty::Float | Ty::Bool);
-            let io_receiver = matches!(params.first(), Some(Kind::Io(_)));
-            let skip = usize::from(io_receiver);
-            if !def.sig.params.iter().skip(skip).all(plain)
-                || !(plain(&def.sig.ret) || def.sig.ret == Ty::Unit)
-                || params
-                    .iter()
-                    .skip(skip)
-                    .any(|k| !matches!(k, Kind::Int | Kind::Float | Kind::Bool))
-                || !matches!(ret, Kind::Unit | Kind::Int | Kind::Float | Kind::Bool)
-            {
-                return Err(format!(
-                    "`{name}` takes or returns a type a shim cannot: a shim has `int`, `float` \
-                     and `bool` parameters and an `int`, `float`, `bool` or `()` result (a buffer \
-                     or a view is three machine values, whose C signature comes with the \
-                     bindings of a plug-in host package, not yet built)"
-                ));
+            // The receiver of a method of an io class is no parameter of the shim: the block is
+            // the first argument of every one.
+            let has_io_receiver = matches!(params.first(), Some(Kind::Io(_)));
+            let skip = usize::from(has_io_receiver);
+            for (i, t) in def.sig.params.iter().enumerate().skip(skip) {
+                let sty = shim_ty_of(prog, t, false).map_err(|e| {
+                    format!("`{name}` parameter {i} cannot be passed to a shim: {e}")
+                })?;
+                shim_params.push(sty);
             }
+            shim_ret = shim_ty_of(prog, &def.sig.ret, true)
+                .map_err(|e| format!("`{name}` result cannot be returned by a shim: {e}"))?;
             Lowering::Shim
         }
     };
@@ -324,6 +403,8 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
         lowering,
         params,
         ret,
+        shim_params,
+        shim_ret,
     })
 }
 
@@ -543,12 +624,6 @@ pub(super) fn builtin_site(chunk: &Chunk, site: u16) -> Result<(Builtin, u16), S
 pub(super) fn shim_use(prog: &Program, id: HostFnId, slot: u32) -> super::ShimUse {
     let hf = &prog.host_fns[id.0 as usize];
     let def = &prog.fns[hf.f.0 as usize];
-    let ty = |t: &Ty| match kind_of(prog, t) {
-        Ok(Kind::Int) => ShimTy::Int,
-        Ok(Kind::Float) => ShimTy::Float,
-        Ok(Kind::Bool) => ShimTy::Bool,
-        _ => ShimTy::Unit,
-    };
     // The receiver of a method of an io class is the block, which every shim is given first.
     let io_receiver = def
         .sig
@@ -565,8 +640,8 @@ pub(super) fn shim_use(prog: &Program, id: HostFnId, slot: u32) -> super::ShimUs
             .params
             .iter()
             .skip(usize::from(io_receiver))
-            .map(ty)
+            .map(|t| shim_ty_of(prog, t, false).expect("host_call validated shim params"))
             .collect(),
-        ret: ty(&def.sig.ret),
+        ret: shim_ty_of(prog, &def.sig.ret, true).expect("host_call validated shim return"),
     }
 }

@@ -338,7 +338,15 @@ impl SigDesc {
         (!(number(r)
             || matches!(
                 r,
-                T::Unit | T::Never | T::Slice(_) | T::SliceMut(_) | T::Host(_)
+                T::Unit
+                    | T::Never
+                    | T::Slice(_)
+                    | T::SliceMut(_)
+                    | T::Host(_)
+                    | T::Atomic(_)
+                    | T::Ring(_)
+                    | T::BufferSlot(_)
+                    | T::ParamValues
             )))
         .then(|| format!("returns a `{r}`"))
     }

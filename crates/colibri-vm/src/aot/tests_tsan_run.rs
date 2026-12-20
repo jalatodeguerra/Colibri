@@ -683,7 +683,7 @@ fn pop(b: Ring[int]) -> int { return b.try_pop_or(-1) }
 
 const RING_N: i64 = 4_000;
 
-type RingCall = extern "C" fn(*mut IoBlock, *const colibri_core::sync::SyncHandle, i64) -> i64;
+type RingCall = extern "C" fn(*mut IoBlock, *const u8, i64) -> i64;
 
 /// One run of the ring case, in this process (the child's work). `mutation` is `None` for the
 /// clean run and `RingNoRelease` for the control, which is the same run with the annotations
@@ -738,18 +738,17 @@ fn ring_scenario(mutation: Mutation) {
                 let (push, pop) = unsafe {
                     (
                         std::mem::transmute::<usize, RingCall>(push),
-                        std::mem::transmute::<
-                            usize,
-                            extern "C" fn(*mut IoBlock, *const SyncHandle) -> i64,
-                        >(pop),
+                        std::mem::transmute::<usize, extern "C" fn(*mut IoBlock, *const u8) -> i64>(
+                            pop,
+                        ),
                     )
                 };
                 let (mut next, mut expect, mut bad, mut popped) = (0i64, 0i64, 0u64, 0u64);
                 while !stop.load(Ordering::Relaxed) {
-                    if push(&mut io, Rc::as_ptr(&ha), next) == 1 {
+                    if push(&mut io, ha.payload_addr() as *const u8, next) == 1 {
                         next += 1;
                     }
-                    let v = pop(&mut io, Rc::as_ptr(&hb));
+                    let v = pop(&mut io, hb.payload_addr() as *const u8);
                     if v >= 0 {
                         bad += u64::from(v != expect);
                         expect += 1;
@@ -870,7 +869,7 @@ fn whole(s: BufferSlot[int]) -> int {
 
 const SLOT_N: i64 = 3_000;
 
-type SlotCall = extern "C" fn(*mut IoBlock, *const colibri_core::sync::SyncHandle) -> i64;
+type SlotCall = extern "C" fn(*mut IoBlock, *const u8) -> i64;
 
 /// One run of the slot case, in this process (the child's work).
 fn slot_scenario() {
@@ -910,7 +909,7 @@ fn slot_scenario() {
                 let (mut seen, mut bad) = (0i64, 0u64);
                 while seen < SLOT_N && std::time::Instant::now() < until {
                     if slot.latch() == Ok(true) {
-                        let k = call(&mut io, Rc::as_ptr(&hs));
+                        let k = call(&mut io, hs.payload_addr() as *const u8);
                         if k <= seen {
                             bad += 1;
                         }

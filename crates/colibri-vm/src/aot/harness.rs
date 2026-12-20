@@ -515,8 +515,8 @@ impl Harness {
                     other => panic!("an interface value of {other:?}"),
                 },
                 Arg::Ref(CoValue::List(l)) => vec![Raw::I(Rc::as_ptr(l) as usize as u64)],
-                // The address of the `SyncHandle`, as a field's handle is read.
-                Arg::Ref(CoValue::Sync(h)) => vec![Raw::I(Rc::as_ptr(h) as usize as u64)],
+                // The payload pointer of the `SyncHandle`, as `load_payload` reads it.
+                Arg::Ref(CoValue::Sync(h)) => vec![Raw::I(h.payload_addr() as u64)],
                 Arg::Ref(other) => panic!("not a reference argument: {other:?}"),
                 Arg::Buf(b) => view_words(b).map(Raw::I).to_vec(),
                 Arg::View(p, n) => vec![Raw::I(*p as usize as u64), Raw::I(*n), Raw::I(0)],

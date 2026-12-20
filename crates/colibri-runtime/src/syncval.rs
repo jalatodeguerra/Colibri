@@ -148,6 +148,11 @@ impl<T: AtomicScalar> Atomic<T> {
         &self.cell
     }
 
+    /// Raw payload pointer (`*const AtomicCell` as `*const u8`) for realtime host shims.
+    pub fn payload_ptr(&self) -> *const u8 {
+        Arc::as_ptr(&self.cell).cast::<u8>()
+    }
+
     /// An acquire load.
     pub fn load(&self) -> T {
         T::from_bits(self.cell.bits.load(std::sync::atomic::Ordering::Acquire))
@@ -252,6 +257,11 @@ impl ParamValues {
     /// The shared table.
     pub fn array(&self) -> &Arc<AtomicArray> {
         &self.array
+    }
+
+    /// Raw payload pointer (`*const AtomicArray` as `*const u8`) for realtime host shims.
+    pub fn payload_ptr(&self) -> *const u8 {
+        Arc::as_ptr(&self.array).cast::<u8>()
     }
 
     pub fn len(&self) -> usize {

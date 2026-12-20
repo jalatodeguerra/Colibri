@@ -424,9 +424,9 @@ unsafe fn call(code: usize, s: &Rc<SyncHandle>) -> (i64, IoBlock) {
     io.budget = i64::MAX;
     // SAFETY: the caller's contract; `io` is live, `s` a live handle.
     let v = unsafe {
-        std::mem::transmute::<usize, extern "C" fn(*mut IoBlock, *const SyncHandle) -> i64>(code)(
+        std::mem::transmute::<usize, extern "C" fn(*mut IoBlock, *const u8) -> i64>(code)(
             &mut io,
-            Rc::as_ptr(s),
+            s.payload_addr() as *const u8,
         )
     };
     (v, io)

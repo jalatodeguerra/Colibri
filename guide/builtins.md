@@ -1138,8 +1138,9 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
 
 - `int`, `float` and `bool` values and their operators, and `f32` and the other integer types
   (`i8` to `u64`) as values, parameters, results, fields and list elements, with the same
-  arithmetic, shifts, conversions and faults as outside (a host function with a C-ABI shim takes
-  or returns only `int`, `float` and `bool`), `if`, `while`, `match` on integers and
+  arithmetic, shifts, conversions and faults as outside (a host function with a C-ABI shim can
+  take or return any of these scalars, `Slice`/`SliceMut` views, or existing `Atomic`,
+  `ParamValues`, `Ring` and `BufferSlot` handles), `if`, `while`, `match` on integers and
   bools, `for i in a..b`, `for x in list` over a list of numbers or bools (the list cannot be
   written while the loop runs: a write is a fault, as it is a panic elsewhere), `defer`, `return`,
   `break`, `continue`, `panic("text")` and `assert(cond, "text")` with a literal message (a fault,

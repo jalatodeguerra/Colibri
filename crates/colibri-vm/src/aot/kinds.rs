@@ -69,16 +69,17 @@ pub(super) enum Kind {
     /// class id of that object ([`FnInfo::dyn_targets`], design 7.3). The `Self` of the body of a
     /// default method is one too: a class object of any class that implements the interface.
     Dyn(TypeId),
-    /// A reference to a `Value::Sync` handle (`Atomic[T]` or `ParamValues`): the address of the
-    /// `SyncHandle`, read from a field or an element like the address of a class object. It is a
-    /// leaf of the graph: the only things compiled code does with it are the atomic accesses of
-    /// [`Handle`] (7.4.6 and 7.4.9).
+    /// A reference to a `Value::Sync` handle (`Atomic[T]` or `ParamValues`): the payload pointer
+    /// (`*const u8`: `AtomicCell` or `AtomicArray`), unwrapped from `SyncHandle` when loaded from a
+    /// field or element. It is a leaf of the graph: the only things compiled code does with it are
+    /// the atomic accesses of [`Handle`] (7.4.6 and 7.4.9) and passing/returning it to host shims.
     Sync(Handle),
-    /// A reference to a `Ring[T]` handle (a `Value::Sync` of kind `KIND_RING`): the address of the
-    /// `SyncHandle`, like [`Kind::Sync`]. The element says what a slot holds (7.4.6, 8.4).
+    /// A reference to a `Ring[T]` handle (a `Value::Sync` of kind `KIND_RING`): the payload pointer
+    /// (`*const u8`: `RingBuf`), like [`Kind::Sync`]. The element says what a slot holds (7.4.6, 8.4).
     Ring(RingElem),
     /// A reference to a `BufferSlot[T]` handle (a `Value::Sync` of kind `KIND_BUFFER_SLOT`): the
-    /// address of the `SyncHandle`, like [`Kind::Sync`]. The element type is the buffers' (8.4).
+    /// payload pointer (`*const u8`: `SlotBuf`), like [`Kind::Sync`]. The element type is the
+    /// buffers' (8.4).
     Slot(ElemKind),
     /// An object of an `@io` class (core row 21): the hidden `io` pointer every compiled function
     /// already takes first. It takes no slot of its own in any signature or register: a function

@@ -215,7 +215,9 @@
 //! result as the interpreter does. An `f32` is a single-precision machine value, at
 //! `value.narrow` in a field or an element. A root's parameter of a narrow type is an `i64` from
 //! the host and is checked at the entry (`CONVERT`), and so is a `bool` parameter that is not 0 or
-//! 1. Host shims take and return only `int`, `float` and `bool`.
+//! 1. Host shims take and return scalars (`int`, `float`, `bool`, `f32`, `i8`..`u64`), views
+//!    (`Slice`/`SliceMut`, passed as `(ptr, len)` and returned through `out: *mut RtView`), and
+//!    `Value::Sync` handles (passed and returned as their payload pointer).
 //!
 //! Strings (plan 3.1 b, design 6.2 and 7.4.6): a `str` is two machine values, the address of its
 //! first byte and its length. A literal is read-only data of the object itself, a `const` string
@@ -315,6 +317,9 @@ mod tests_round;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_round_bench;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_shim;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_slot;

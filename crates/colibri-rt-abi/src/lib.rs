@@ -571,9 +571,19 @@ pub mod slot {
     }
 }
 
-/// The scalar kinds a shim takes and returns (the `(ptr, len)` pairs of the views come with the
-/// bindings that need them, in a plug-in host package: compiled code has the views since row 8, a
-/// shim's C signature for them is not fixed yet).
+/// The parameter and result kinds of a realtime host function shim.
+///
+/// Portable C ABI of `extern "C" fn(io: *mut IoBlock, [out: *mut RtView,] params..) -> ret`:
+/// - Parameter 0 is always `io: *mut IoBlock`.
+/// - When `ret.is_view()`, parameter 1 is `out: *mut RtView` and the C return type is `()`.
+///   Returning a two-word view through an out-pointer avoids ABI divergence between Windows x64
+///   (`sret`) and SysV/AAPCS64 (two-register struct return).
+/// - Each `Slice*` parameter expands to two C parameters `(ptr: *const T, len: u64)`; each
+///   `SliceMut*` parameter expands to `(ptr: *mut T, len: u64)`.
+/// - Narrow integers and floats use their exact C scalar types (`f32`, `i8`, `i16`, `i32`, `u8`,
+///   `u16`, `u32`, `u64`).
+/// - Sync handles pass and return their payload pointer (`*const u8`: `AtomicCell`, `AtomicArray`,
+///   `RingBuf`, `SlotBuf`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShimTy {
     /// No value.
@@ -584,17 +594,102 @@ pub enum ShimTy {
     Float,
     /// `bool`: one byte, 0 or 1.
     Bool,
+    /// `f32`.
+    F32,
+    /// `i8`.
+    I8,
+    /// `i16`.
+    I16,
+    /// `i32`.
+    I32,
+    /// `u8`.
+    U8,
+    /// `u16`.
+    U16,
+    /// `u32`.
+    U32,
+    /// `u64`.
+    U64,
+    /// `Slice[f32]`: `(ptr: *const f32, len: u64)` (or `out: *mut RtView` when returned).
+    SliceF32,
+    /// `Slice[float]`.
+    SliceF64,
+    /// `Slice[i32]`.
+    SliceI32,
+    /// `Slice[int]`.
+    SliceI64,
+    /// `Slice[u8]`.
+    SliceU8,
+    /// `SliceMut[f32]` (or `Buffer[f32]` parameter): `(ptr: *mut f32, len: u64)`.
+    SliceMutF32,
+    /// `SliceMut[float]`.
+    SliceMutF64,
+    /// `SliceMut[i32]`.
+    SliceMutI32,
+    /// `SliceMut[int]`.
+    SliceMutI64,
+    /// `SliceMut[u8]`.
+    SliceMutU8,
+    /// `Atomic[bool]`: payload pointer (`*const u8` to `AtomicCell`).
+    AtomicBool,
+    /// `Atomic[int]`: payload pointer (`*const u8` to `AtomicCell`).
+    AtomicInt,
+    /// `Atomic[float]`: payload pointer (`*const u8` to `AtomicCell`).
+    AtomicFloat,
+    /// `ParamValues`: payload pointer (`*const u8` to `AtomicArray`).
+    ParamValues,
+    /// `Ring[T]`: payload pointer (`*const u8` to `RingBuf`).
+    Ring,
+    /// `BufferSlot[f32]`: payload pointer (`*const u8` to `SlotBuf`).
+    SlotF32,
+    /// `BufferSlot[float]`: payload pointer (`*const u8` to `SlotBuf`).
+    SlotF64,
+    /// `BufferSlot[i32]`: payload pointer (`*const u8` to `SlotBuf`).
+    SlotI32,
+    /// `BufferSlot[int]`: payload pointer (`*const u8` to `SlotBuf`).
+    SlotI64,
+    /// `BufferSlot[u8]`: payload pointer (`*const u8` to `SlotBuf`).
+    SlotU8,
 }
 
 impl ShimTy {
     /// The byte that stands for the kind in an object's shim table
-    /// ([`object`](crate::object)): `Unit` 0, `Int` 1, `Float` 2, `Bool` 3.
+    /// ([`object`](crate::object)): existing scalar codes `0..=3` are unchanged, new codes are
+    /// `4..=31`.
     pub const fn code(self) -> u8 {
         match self {
             ShimTy::Unit => 0,
             ShimTy::Int => 1,
             ShimTy::Float => 2,
             ShimTy::Bool => 3,
+            ShimTy::F32 => 4,
+            ShimTy::I8 => 5,
+            ShimTy::I16 => 6,
+            ShimTy::I32 => 7,
+            ShimTy::U8 => 8,
+            ShimTy::U16 => 9,
+            ShimTy::U32 => 10,
+            ShimTy::U64 => 11,
+            ShimTy::SliceF32 => 12,
+            ShimTy::SliceF64 => 13,
+            ShimTy::SliceI32 => 14,
+            ShimTy::SliceI64 => 15,
+            ShimTy::SliceU8 => 16,
+            ShimTy::SliceMutF32 => 17,
+            ShimTy::SliceMutF64 => 18,
+            ShimTy::SliceMutI32 => 19,
+            ShimTy::SliceMutI64 => 20,
+            ShimTy::SliceMutU8 => 21,
+            ShimTy::AtomicBool => 22,
+            ShimTy::AtomicInt => 23,
+            ShimTy::AtomicFloat => 24,
+            ShimTy::ParamValues => 25,
+            ShimTy::Ring => 26,
+            ShimTy::SlotF32 => 27,
+            ShimTy::SlotF64 => 28,
+            ShimTy::SlotI32 => 29,
+            ShimTy::SlotI64 => 30,
+            ShimTy::SlotU8 => 31,
         }
     }
 
@@ -605,14 +700,206 @@ impl ShimTy {
             1 => Some(ShimTy::Int),
             2 => Some(ShimTy::Float),
             3 => Some(ShimTy::Bool),
+            4 => Some(ShimTy::F32),
+            5 => Some(ShimTy::I8),
+            6 => Some(ShimTy::I16),
+            7 => Some(ShimTy::I32),
+            8 => Some(ShimTy::U8),
+            9 => Some(ShimTy::U16),
+            10 => Some(ShimTy::U32),
+            11 => Some(ShimTy::U64),
+            12 => Some(ShimTy::SliceF32),
+            13 => Some(ShimTy::SliceF64),
+            14 => Some(ShimTy::SliceI32),
+            15 => Some(ShimTy::SliceI64),
+            16 => Some(ShimTy::SliceU8),
+            17 => Some(ShimTy::SliceMutF32),
+            18 => Some(ShimTy::SliceMutF64),
+            19 => Some(ShimTy::SliceMutI32),
+            20 => Some(ShimTy::SliceMutI64),
+            21 => Some(ShimTy::SliceMutU8),
+            22 => Some(ShimTy::AtomicBool),
+            23 => Some(ShimTy::AtomicInt),
+            24 => Some(ShimTy::AtomicFloat),
+            25 => Some(ShimTy::ParamValues),
+            26 => Some(ShimTy::Ring),
+            27 => Some(ShimTy::SlotF32),
+            28 => Some(ShimTy::SlotF64),
+            29 => Some(ShimTy::SlotI32),
+            30 => Some(ShimTy::SlotI64),
+            31 => Some(ShimTy::SlotU8),
             _ => None,
+        }
+    }
+
+    /// Whether this kind is a `Slice` or `SliceMut` view.
+    pub const fn is_view(self) -> bool {
+        matches!(
+            self,
+            ShimTy::SliceF32
+                | ShimTy::SliceF64
+                | ShimTy::SliceI32
+                | ShimTy::SliceI64
+                | ShimTy::SliceU8
+                | ShimTy::SliceMutF32
+                | ShimTy::SliceMutF64
+                | ShimTy::SliceMutI32
+                | ShimTy::SliceMutI64
+                | ShimTy::SliceMutU8
+        )
+    }
+
+    /// Whether this kind is a mutable view (`SliceMut`).
+    pub const fn is_mut_view(self) -> bool {
+        matches!(
+            self,
+            ShimTy::SliceMutF32
+                | ShimTy::SliceMutF64
+                | ShimTy::SliceMutI32
+                | ShimTy::SliceMutI64
+                | ShimTy::SliceMutU8
+        )
+    }
+
+    /// Whether this kind is a `Value::Sync` handle passed/returned by payload pointer.
+    pub const fn is_handle(self) -> bool {
+        matches!(
+            self,
+            ShimTy::AtomicBool
+                | ShimTy::AtomicInt
+                | ShimTy::AtomicFloat
+                | ShimTy::ParamValues
+                | ShimTy::Ring
+                | ShimTy::SlotF32
+                | ShimTy::SlotF64
+                | ShimTy::SlotI32
+                | ShimTy::SlotI64
+                | ShimTy::SlotU8
+        )
+    }
+}
+
+/// Output view written by a shim whose return type is `Slice[T]` or `SliceMut[T]` (passed as
+/// parameter 1: `out: *mut RtView`, right after `io: *mut IoBlock`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RtView {
+    /// Address of the first element (may be null only when `len == 0`).
+    pub ptr: *mut u8,
+    /// Number of elements (not bytes).
+    pub len: u64,
+}
+
+impl RtView {
+    /// An empty view (null pointer, zero length).
+    pub const EMPTY: RtView = RtView {
+        ptr: core::ptr::null_mut(),
+        len: 0,
+    };
+
+    /// Creates a view descriptor from an immutable slice.
+    pub fn from_slice<T>(s: &[T]) -> RtView {
+        RtView {
+            ptr: s.as_ptr().cast_mut().cast::<u8>(),
+            len: s.len() as u64,
+        }
+    }
+
+    /// Creates a view descriptor from a mutable slice.
+    pub fn from_mut_slice<T>(s: &mut [T]) -> RtView {
+        RtView {
+            ptr: s.as_mut_ptr().cast::<u8>(),
+            len: s.len() as u64,
         }
     }
 }
 
+impl Default for RtView {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+const _: () = {
+    assert!(size_of::<RtView>() == 16);
+    assert!(offset_of!(RtView, ptr) == 0);
+    assert!(offset_of!(RtView, len) == 8);
+};
+
+/// Payload pointer wrapper for `Atomic[bool]` in realtime host shims (`AtomicCell`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct RtAtomicBool(pub *const u8);
+impl Default for RtAtomicBool {
+    fn default() -> Self {
+        Self(core::ptr::null())
+    }
+}
+
+/// Payload pointer wrapper for `Atomic[int]` in realtime host shims (`AtomicCell`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct RtAtomicInt(pub *const u8);
+impl Default for RtAtomicInt {
+    fn default() -> Self {
+        Self(core::ptr::null())
+    }
+}
+
+/// Payload pointer wrapper for `Atomic[float]` in realtime host shims (`AtomicCell`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct RtAtomicFloat(pub *const u8);
+impl Default for RtAtomicFloat {
+    fn default() -> Self {
+        Self(core::ptr::null())
+    }
+}
+
+/// Payload pointer wrapper for `ParamValues` in realtime host shims (`AtomicArray`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct RtParamValues(pub *const u8);
+impl Default for RtParamValues {
+    fn default() -> Self {
+        Self(core::ptr::null())
+    }
+}
+
+/// Payload pointer wrapper for `Ring[T]` in realtime host shims (`RingBuf`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct RtRing(pub *const u8);
+impl Default for RtRing {
+    fn default() -> Self {
+        Self(core::ptr::null())
+    }
+}
+
+/// Payload pointer wrapper for `BufferSlot[T]` in realtime host shims (`SlotBuf`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct RtSlot<T>(pub *const u8, core::marker::PhantomData<*const T>);
+
+impl<T> RtSlot<T> {
+    pub const fn new(ptr: *const u8) -> Self {
+        Self(ptr, core::marker::PhantomData)
+    }
+
+    pub const fn as_ptr(self) -> *const u8 {
+        self.0
+    }
+}
+
+impl<T> Default for RtSlot<T> {
+    fn default() -> Self {
+        Self::new(core::ptr::null())
+    }
+}
+
 /// What the host gives the builder for one realtime host function: the function pointer of its
-/// C-ABI shim, `extern "C" fn(io: *mut IoBlock, params..) -> ret`, and the signature the shim was
-/// written for, which the builder compares with the one the compiler used.
+/// C-ABI shim, `extern "C" fn(io: *mut IoBlock, [out: *mut RtView,] params..) -> ret`, and the
+/// signature the shim was written for, which the builder compares with the one the compiler used.
 #[derive(Clone, Copy, Debug)]
 pub struct RtShim {
     pub ptr: *const (),
@@ -842,5 +1129,27 @@ mod tests {
             assert_ne!(fault_name(c), "unknown", "{c}");
         }
         assert_eq!(fault_name(FAULT_CODES), "unknown");
+    }
+
+    #[test]
+    fn shim_ty_codes_round_trip_and_classify() {
+        for code in 0..=31u8 {
+            let ty = ShimTy::from_code(code).expect("valid ShimTy code");
+            assert_eq!(ty.code(), code);
+            assert_eq!(ty.is_view(), (12..=21).contains(&code));
+            assert_eq!(ty.is_mut_view(), (17..=21).contains(&code));
+            assert_eq!(ty.is_handle(), (22..=31).contains(&code));
+        }
+        for code in 32..=255u8 {
+            assert_eq!(ShimTy::from_code(code), None, "code {code}");
+        }
+        let data = [1.0f32, 2.0, 3.0];
+        let v = RtView::from_slice(&data);
+        assert_eq!((v.ptr as *const f32, v.len), (data.as_ptr(), 3));
+        let mut mut_data = [4i32, 5];
+        let mv = RtView::from_mut_slice(&mut mut_data);
+        assert_eq!((mv.ptr as *mut i32, mv.len), (mut_data.as_mut_ptr(), 2));
+        assert!(RtView::default().ptr.is_null());
+        assert_eq!(RtView::default().len, 0);
     }
 }
