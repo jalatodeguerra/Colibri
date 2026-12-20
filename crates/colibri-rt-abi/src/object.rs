@@ -16,7 +16,7 @@
 //!
 //! # The format (version [`OBJECT_ABI`], every integer little-endian)
 //!
-//! Header, [`HEADER_SIZE`] (112) bytes:
+//! Header, [`HEADER_SIZE`] (120) bytes:
 //!
 //! | offset | size | field |
 //! |---|---|---|
@@ -35,6 +35,7 @@
 //! | 88 | 4+4 | `plan`: offset and length of the activation plan (format 3) |
 //! | 96 | 4+4 | `options`: offset and length ([`OPTIONS_LEN`](crate::hash::OPTIONS_LEN), 48) of the build options the object was made with, as [`BuildOptions::encode`](crate::hash::BuildOptions::encode) writes them (format 4) |
 //! | 104 | 4+4 | `shims`: offset and length of the shim table (format 5, below) |
+//! | 112 | 4+4 | `slots`: offset and length ([`SLOT_MASK_LEN`], 32) of the fixed-slot mask (format 6, below) |
 //!
 //! An entry ([`ENTRY_SIZE`], 48 bytes): `key: u64` (what the embedder keys it by, the `TypeId` of a
 //! class for a processor interface the host package declares), `role: u32` (what the embedder calls
@@ -57,6 +58,13 @@
 //! ```
 //!
 //! The bytes are canonical (one table has one encoding) and the program hash covers them.
+//!
+//! The **slot mask** (format 6) says which of the fixed slots of the table (`0..slot::HOST`: the
+//! math, buffer, string and, in hook mode, TSan ranges) the code calls: four little-endian
+//! `u64`s, slot `n` being bit `n % 64` of word `n / 64`. A host that fills the table by the
+//! helpers of `RtTableBuilder` and misses one the code calls would leave a null function pointer
+//! on the audio thread; `RtTableBuilder::with_object_shims` fills the slots of its own ranges
+//! and refuses a used slot that is still null ([`ObjectView::uses_slot`]).
 //!
 //! The **program hash** at offset 40 is [`crate::hash::program_hash`] of the pack, the `colibri`
 //! version, the layout hash, and the options and shim table of this record:
@@ -116,11 +124,18 @@ pub const EXPORTED_SYMBOLS: [&str; 4] = [SYM_OBJECT, SYM_LAYOUT, SYM_LAYOUT_HASH
 ///
 /// 5: the shim table (header offset 104), which the program hash covers, and the cap of every
 /// entry's budget (`max`, the entry is 48 bytes).
-pub const OBJECT_ABI: u32 = 5;
+///
+/// 6: the mask of the fixed slots of the run-time table that the code calls (header offset 112).
+pub const OBJECT_ABI: u32 = 6;
 /// The first eight bytes of the blob.
 pub const MAGIC: [u8; 8] = *b"COLIBRIO";
 /// The size of the header.
-pub const HEADER_SIZE: usize = 112;
+pub const HEADER_SIZE: usize = 120;
+/// The size of the fixed-slot mask: `slot::HOST` bits.
+pub const SLOT_MASK_LEN: usize = 32;
+/// The words of a fixed-slot mask (see [`SLOT_MASK_LEN`]).
+pub const SLOT_MASK_WORDS: usize = SLOT_MASK_LEN / 8;
+const _: () = assert!(SLOT_MASK_LEN * 8 == crate::slot::HOST as usize);
 /// The size of an entry.
 pub const ENTRY_SIZE: usize = 48;
 /// The size of a function record.
@@ -396,6 +411,10 @@ impl<'a> ObjectView<'a> {
             return Err(ObjectError::Malformed("the build options are not 48 bytes"));
         }
         v.range(104, 1, "shim table")?;
+        let (_, mask_len) = v.range(112, 1, "slot mask")?;
+        if mask_len != SLOT_MASK_LEN {
+            return Err(ObjectError::Malformed("the slot mask is not 32 bytes"));
+        }
         check_shim_table(v.shim_table()).map_err(ObjectError::Malformed)?;
         let (lit_off, lit_n) = v.range(80, LITERAL_SIZE, "literals")?;
         for i in 0..lit_n {
@@ -561,6 +580,19 @@ impl<'a> ObjectView<'a> {
             u32_at(self.bytes, 108) as usize,
         );
         &self.bytes[off..off + n]
+    }
+
+    /// The mask of the fixed slots (`0..slot::HOST`) the code calls, as [`SLOT_MASK_WORDS`] words:
+    /// slot `n` is bit `n % 64` of word `n / 64`.
+    pub fn slot_mask(&self) -> [u64; SLOT_MASK_WORDS] {
+        let off = u32_at(self.bytes, 112) as usize;
+        core::array::from_fn(|i| u64_at(self.bytes, off + i * 8))
+    }
+
+    /// Whether the code calls the fixed slot `slot` (false for a host slot, which the shim table
+    /// covers).
+    pub fn uses_slot(&self, slot: u32) -> bool {
+        slot < crate::slot::HOST && (self.slot_mask()[slot as usize / 64] >> (slot % 64)) & 1 == 1
     }
 
     /// How many host shims the code calls.
@@ -756,7 +788,7 @@ mod build {
 
     use super::{
         ENTRY_SIZE, Entry, FN_SIZE, HEADER_SIZE, LITERAL_SIZE, MAGIC, OBJECT_ABI, OPTIONS_LEN,
-        PROGRAM_HASH_LEN, check_shim_table,
+        PROGRAM_HASH_LEN, SLOT_MASK_LEN, check_shim_table,
     };
     use crate::ShimTy;
 
@@ -820,6 +852,8 @@ mod build {
         pub plan: &'a [u8],
         /// The shim table ([`encode_shim_table`], format 5).
         pub shims: &'a [u8],
+        /// The fixed slots the code calls (format 6; the module documentation has the layout).
+        pub slots: [u64; super::SLOT_MASK_WORDS],
     }
 
     fn align(v: &mut Vec<u8>, to: usize) {
@@ -920,6 +954,10 @@ mod build {
         let shims_off = at(&b)?;
         b.extend_from_slice(parts.shims);
         align(&mut b, 8);
+        let slots_off = at(&b)?;
+        for w in parts.slots {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
         let total = b.len() as u64;
         b[..8].copy_from_slice(&MAGIC);
         put32(&mut b, 8, OBJECT_ABI);
@@ -944,6 +982,8 @@ mod build {
         put32(&mut b, 100, len32(parts.options.len())?);
         put32(&mut b, 104, shims_off);
         put32(&mut b, 108, len32(parts.shims.len())?);
+        put32(&mut b, 112, slots_off);
+        put32(&mut b, 116, len32(SLOT_MASK_LEN)?);
         Ok((b, slots))
     }
 }
@@ -980,6 +1020,49 @@ mod tests {
         o[1] = 3;
         o
     };
+
+    /// A mask of these fixed slots.
+    fn mask_of(slots: &[u32]) -> [u64; SLOT_MASK_WORDS] {
+        let mut m = [0u64; SLOT_MASK_WORDS];
+        for s in slots {
+            m[*s as usize / 64] |= 1 << (s % 64);
+        }
+        m
+    }
+
+    /// The slots `sample` says its code calls: `sin`, `buf_fill` and `str_eq`.
+    const SAMPLE_SLOTS: [u64; SLOT_MASK_WORDS] = [
+        1 << crate::slot::SIN,
+        1 << (crate::slot::BUF_FILL - 64),
+        0,
+        1 << (crate::slot::STR_EQ - 192),
+    ];
+
+    /// A record with no shims that calls `used` of the fixed slots.
+    fn blob_calling(used: &[u32]) -> Vec<u8> {
+        let fns = [BlobFn {
+            fn_id: 1,
+            name: "f".to_string(),
+            lines: vec![],
+            frame: 0,
+        }];
+        build_blob(&BlobParts {
+            layout_hash: 0,
+            layout: &[],
+            program_hash: &[0; PROGRAM_HASH_LEN],
+            entries: &[],
+            fns: &fns,
+            stack_bound: 0,
+            largest_frame: 0,
+            options: &OPTIONS,
+            literals: &[],
+            plan: &[],
+            shims: &[0; 4],
+            slots: mask_of(used),
+        })
+        .unwrap()
+        .0
+    }
 
     fn sample() -> (Vec<u8>, Vec<usize>) {
         let fns = vec![
@@ -1043,6 +1126,7 @@ mod tests {
             ],
             plan: b"plan-bytes",
             shims: &shims,
+            slots: SAMPLE_SLOTS,
         })
         .unwrap()
     }
@@ -1345,6 +1429,7 @@ mod tests {
                 literals: &[],
                 plan: &[],
                 shims: &shims,
+                slots: SAMPLE_SLOTS,
             })
             .unwrap()
             .0
@@ -1395,6 +1480,7 @@ mod tests {
             literals: &[],
             plan: &[],
             shims: &[0; 4],
+            slots: [0; SLOT_MASK_WORDS],
         });
         assert!(r.is_err());
         // An entry must name one of the functions.
@@ -1418,6 +1504,7 @@ mod tests {
                 literals: &[],
                 plan: &[],
                 shims: &[0; 4],
+                slots: [0; SLOT_MASK_WORDS],
             })
         };
         assert!(build(&[entry(9), entry(5)]).is_ok());
@@ -1528,11 +1615,88 @@ mod tests {
                 literals: &[],
                 plan: &[],
                 shims,
+                slots: [0; SLOT_MASK_WORDS],
             })
             .map(|_| ())
         };
         assert_eq!(parts(&[1, 0, 0]), Err("the shim table is cut short"));
         assert_eq!(parts(&good), Ok(()));
+    }
+
+    #[test]
+    fn the_slot_mask_reads_back_and_must_be_32_bytes() {
+        let (blob, _) = sample();
+        let v = ObjectView::parse(&blob).unwrap();
+        assert_eq!(v.slot_mask(), SAMPLE_SLOTS);
+        for s in 0..crate::slot::HOST {
+            let want = [crate::slot::SIN, crate::slot::BUF_FILL, crate::slot::STR_EQ].contains(&s);
+            assert_eq!(v.uses_slot(s), want, "slot {s}");
+        }
+        // A host slot is the shim table's business, never the mask's.
+        assert!(!v.uses_slot(crate::slot::HOST) && !v.uses_slot(u32::MAX));
+        let mut bad = blob.clone();
+        bad[116..120].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(
+            ObjectView::parse(&bad).unwrap_err(),
+            ObjectError::Malformed("the slot mask is not 32 bytes")
+        );
+    }
+
+    /// A host that fills only the math and buffer ranges still gets `str_eq` when the record
+    /// is what it fills the table from.
+    #[test]
+    fn a_table_from_a_record_gets_the_string_slot_without_with_strings() {
+        let blob = blob_calling(&[crate::slot::STR_EQ, crate::slot::SIN, crate::slot::BUF_FILL]);
+        let v = ObjectView::parse(&blob).unwrap();
+        let mut b = crate::rt::RtTableBuilder::new();
+        b.with_math().with_buffers();
+        b.with_object_shims(&v, &|_| None).unwrap();
+        let t = b.finish();
+        type StrEq = unsafe extern "C" fn(*const u8, u64, *const u8, u64) -> u64;
+        assert_eq!(
+            t.get(crate::slot::STR_EQ),
+            crate::rt::rt_str_eq as StrEq as *const ()
+        );
+        // A slot the host set itself is not replaced.
+        extern "C" fn mine() {}
+        let mut b = crate::rt::RtTableBuilder::new();
+        b.set(crate::slot::STR_EQ, mine as *const ()).unwrap();
+        b.with_object_shims(&v, &|_| None).unwrap();
+        assert_eq!(b.finish().get(crate::slot::STR_EQ), mine as *const ());
+    }
+
+    /// A used slot that nothing fills is refused, and is filled by what the host calls first.
+    #[test]
+    fn a_used_slot_that_stays_null_is_refused() {
+        use crate::rt::{RtTableBuilder, TableError};
+        // A TSan hook (hook mode, `with_tsan` not called) and a slot that no range has.
+        for slot in [crate::slot::TSAN_ACQUIRE, crate::slot::TSAN_FUNC_ENTRY, 100] {
+            let blob = blob_calling(&[crate::slot::STR_EQ, slot]);
+            let v = ObjectView::parse(&blob).unwrap();
+            assert_eq!(
+                RtTableBuilder::new()
+                    .with_math()
+                    .with_object_shims(&v, &|_| None)
+                    .map(|_| ())
+                    .unwrap_err(),
+                TableError::NullSlot(slot)
+            );
+        }
+        // A slot the host nulled in a range this crate fills is filled again, not refused.
+        let blob = blob_calling(&[crate::slot::STR_EQ]);
+        let v = ObjectView::parse(&blob).unwrap();
+        let mut b = RtTableBuilder::new();
+        b.set(crate::slot::STR_EQ, core::ptr::null()).unwrap();
+        assert!(b.with_object_shims(&v, &|_| None).is_ok());
+        assert!(!b.finish().get(crate::slot::STR_EQ).is_null());
+        // The slots of a record that calls none are not demanded.
+        let blob = blob_calling(&[]);
+        let v = ObjectView::parse(&blob).unwrap();
+        assert!(
+            RtTableBuilder::new()
+                .with_object_shims(&v, &|_| None)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1634,6 +1798,7 @@ mod tests {
                 literals: &[],
                 plan: &[],
                 shims: &[0; 4],
+                slots: [0; SLOT_MASK_WORDS],
             })
             .unwrap()
             .0

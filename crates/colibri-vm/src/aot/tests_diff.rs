@@ -18,7 +18,7 @@ use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
 use super::{
     tests, tests_activate, tests_buf, tests_const, tests_defer, tests_dyn, tests_forlist,
-    tests_narrow, tests_num, tests_option, tests_sync, tests_vec,
+    tests_narrow, tests_num, tests_option, tests_str, tests_sync, tests_vec,
 };
 
 /// A program of the corpus.
@@ -568,6 +568,17 @@ fn corpus() -> Vec<Prog> {
         .makers(&tests_option::MAKERS)
         .activated("mk_holder"),
         Prog::new(
+            "strings",
+            &[
+                "string_literal_and_const_compared",
+                "for_in_list_of_strings",
+            ],
+            tests_str::SRC,
+            &tests_str::ROOTS,
+        )
+        .makers(&tests_str::MAKERS)
+        .activated("mk_hold"),
+        Prog::new(
             "for over a list",
             &["for_in_list_of_scalars"],
             tests_forlist::SRC,
@@ -795,12 +806,7 @@ fn table_rows() -> Vec<(String, String)> {
 /// source with the state passed in), the function to compile, and the text of the refusal. The
 /// test fails when one compiles, and says to move it to a program of [`corpus`]: a waiting row
 /// and a covered row are never the same row.
-const WAITING: [(&str, &str, &str, &str); 1] = [(
-    "string_literal_and_const_compared",
-    "const NAME = \"abc\"\nfn is_abc(s: str) -> bool => s == \"abc\"\nfn f(i: int) -> int {\n let mut a = 0\n if NAME == \"abc\" { a += 1 }\n if is_abc(NAME) { a += 1 }\n return a + i\n}",
-    "f",
-    "no compiled form for the type str",
-)];
+const WAITING: [(&str, &str, &str, &str); 0] = [];
 
 /// The rows that run through `colibri-std`'s program, because their functions are `math` module
 /// functions that the compiler lowers by name, which only the runtime's program has: their
@@ -1276,98 +1282,121 @@ fn generated_programs_run_the_same_compiled() {
 /// [`generated_programs_run_the_same_compiled`]).
 #[test]
 fn the_generated_programs_cover_the_allow_list() {
-    let wanted = [
-        "for i",
-        ".xs {",
-        ".ns {",
-        "while w",
-        "{ break }",
-        "{ continue }",
-        "defer ",
-        "match ",
-        "{ return ",
-        "} else {",
-        "Buffer[float]",
-        "SliceMut[float]",
-        "Slice[float]",
-        "Buffer[f32]",
-        "SliceMut[f32]",
-        "Slice[f32]",
-        "Buffer[i32]",
-        "Buffer[u8]",
-        "Buffer[int]",
-        ".len()",
-        "[-1]",
-        ".fill(",
-        ".scale(",
-        ".copy_from(",
-        ".add_from(",
-        ".scale_from(",
-        ".v = ",
-        ".n = ",
-        ".on = ",
-        ".k = ",
-        ".c.v = ",
-        ".xs[",
-        ".ns[",
-        ".level.load()",
-        ".level.swap(",
-        ".level.store(",
-        ".hits.load()",
-        ".hits.fetch_add(",
-        ".hits.compare_exchange(",
-        ".hits.store(",
-        ".pv.get(",
-        ".pv.set(",
-        ".pv.len()",
-        ".area(",
-        "GAIN",
-        "STEPS",
-        "TABLE[",
-        "IDS[",
-        "SCALE",
-        "COUNT",
-        "int(",
-        "float(",
-        "f32(",
-        "i32(",
-        "u8(",
-        "u64(",
-        "u16(",
-        ".wrapping_add(",
-        " << (",
-        "f32(float(",
-        ".sqrt()",
-        ".sin()",
-        ".tanh()",
-        ".floor()",
-        ".ceil()",
-        ".max(-8.0) % 3.5",
-        ".pow(",
-        ".atan2(",
-        ".wrapping_",
-        ".saturating_",
-        ".clamp(",
-        ".min(",
-        ".is_nan()",
-        "assert(",
-        "panic(",
-        "= g0(",
+    let wanted: [(&str, usize); 91] = [
+        ("for i", 228),
+        (".xs {", 3),
+        (".ns {", 3),
+        ("while w", 136),
+        ("{ break }", 24),
+        ("{ continue }", 8),
+        ("defer ", 26),
+        ("match ", 300),
+        ("{ return ", 300),
+        ("} else {", 300),
+        ("Buffer[float]", 83),
+        ("SliceMut[float]", 80),
+        ("Slice[float]", 68),
+        ("Buffer[f32]", 77),
+        ("SliceMut[f32]", 79),
+        ("Slice[f32]", 75),
+        ("Buffer[i32]", 77),
+        ("Buffer[u8]", 81),
+        ("Buffer[int]", 84),
+        (".len()", 207),
+        ("[-1]", 45),
+        (".fill(", 19),
+        (".scale(", 17),
+        (".copy_from(", 15),
+        (".add_from(", 18),
+        (".scale_from(", 20),
+        (".v = ", 71),
+        (".n = ", 53),
+        (".on = ", 36),
+        (".k = ", 300),
+        (".c.v = ", 24),
+        (".xs[", 11),
+        (".ns[", 18),
+        (".level.load()", 2),
+        (".level.swap(", 5),
+        (".level.store(", 4),
+        (".hits.load()", 4),
+        (".hits.fetch_add(", 7),
+        (".hits.compare_exchange(", 16),
+        (".hits.store(", 2),
+        (".pv.get(", 5),
+        (".pv.set(", 2),
+        (".pv.len()", 4),
+        (".area(", 12),
+        ("GAIN", 300),
+        ("STEPS", 300),
+        ("TABLE[", 45),
+        ("IDS[", 45),
+        ("SCALE", 300),
+        ("COUNT", 300),
+        ("int(", 263),
+        ("float(", 300),
+        ("f32(", 264),
+        ("i32(", 107),
+        ("u8(", 107),
+        ("u64(", 73),
+        ("u16(", 97),
+        (".wrapping_add(", 76),
+        (" << (", 22),
+        ("f32(float(", 118),
+        (".sqrt()", 37),
+        (".sin()", 11),
+        (".tanh()", 10),
+        (".floor()", 33),
+        (".ceil()", 34),
+        (".max(-8.0) % 3.5", 6),
+        (".pow(", 149),
+        (".atan2(", 37),
+        (".wrapping_", 132),
+        (".saturating_", 132),
+        (".clamp(", 193),
+        (".min(", 186),
+        (".is_nan()", 54),
+        ("assert(", 142),
+        ("panic(", 153),
+        ("= g0(", 48),
         // `Option[Cell]`: the forms of a generated option (design 6.2).
-        ": Option[Cell] = ",
-        "if let some(",
-        "none => {",
-        "} else { none })",
-        "first_of(",
-        ".link",
-        ".alt",
+        (": Option[Cell] = ", 300),
+        ("if let some(", 35),
+        ("none => {", 300),
+        ("} else { none })", 46),
+        ("first_of(", 300),
+        (".link", 12),
+        (".alt", 8),
+        // Strings: a local, a call that takes two, the fields and the `const`s.
+        (": str = ", 110),
+        ("if same_str(", 69),
+        (".names", 13),
+        (" == KEY", 17),
+        ("KEY ==", 6),
+        ("KEYS[", 26),
+        ("for w", 12),
+        (".name ==", 2),
     ];
-    let mut missing: Vec<&str> = wanted.to_vec();
-    for seed in 0..300 {
+    // How many of the programs have each form. The seeds are fixed and so is the generator, so the
+    // counts are the same every run: a minimum is a floor under the measured count (half of it, and
+    // never under 2), and a generator that drifted so that a form got rarer fails here, where
+    // "seen once" would have passed. The rarest are the writes of the rack's sync handles
+    // (`pv.set` is one of the 98 outcomes of a write statement).
+    const SEEDS: u64 = 600;
+    let mut seen = vec![0usize; wanted.len()];
+    for seed in 0..SEEDS {
         let (g, _) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
-        missing.retain(|w| !g.src.contains(w));
+        for (n, (form, _)) in seen.iter_mut().zip(&wanted) {
+            *n += usize::from(g.src.contains(form));
+        }
     }
-    assert!(missing.is_empty(), "no program of 300 has {missing:?}");
+    let short: Vec<String> = wanted
+        .iter()
+        .zip(&seen)
+        .filter(|((_, min), n)| n < &min)
+        .map(|((form, min), n)| format!("{form:?}: {n} of {SEEDS} programs, wanted {min}"))
+        .collect();
+    assert!(short.is_empty(), "too few programs have {short:#?}");
 }
 
 /// The `Rack` that `mk_shape` and `mk_rack` make has `some` and `none` in each of `link` and
@@ -1407,9 +1436,14 @@ fn the_generated_rack_has_both_arms_in_each_option_field() {
 /// the pass promotes their fields across those calls: with the calls tagged as barriers
 /// ([`Mutation::MathNotPure`], the same machine results) fewer fields are promoted, over the
 /// programs of a test run.
+///
+/// The default is 300 programs, not the 120 of the other controls: the statements of strings
+/// took a share of the draws (3 of 39), so a field loop with a math call is rarer per program, and
+/// the gap the control measures grew with the number of programs (4 fields at 120, 13 at 200, 14 at
+/// 240, 25 at 300 with the generator of this file). The threshold below is the same 10 as before.
 #[test]
 fn generated_field_loops_with_math_calls_are_promoted_across_them() {
-    let n = env_u64("COLIBRI_AOT_FUZZ_CONTROLS", 120);
+    let n = env_u64("COLIBRI_AOT_FUZZ_CONTROLS", 300);
     let fields = |mutation: Mutation| {
         let mut total = 0;
         for seed in 0..n {
@@ -1451,6 +1485,11 @@ fn generated_programs_report_a_defect_of_the_lowering() {
         // `none`.
         (Mutation::OptionNeverSome, Miss::Result),
         (Mutation::OptionAlwaysNone, Miss::Result),
+        // String statements: a comparison that answers the other way, one that ignores the second
+        // length, and a field or element read one byte long.
+        (Mutation::StrEqInverted, Miss::Result),
+        (Mutation::StrIgnoresLength, Miss::Result),
+        (Mutation::StrReadShort, Miss::Result),
     ] {
         let mut seen = Vec::new();
         for seed in 0..n {

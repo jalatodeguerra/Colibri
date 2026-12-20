@@ -1220,3 +1220,23 @@ fn a_slot_without_hook_mode_never_calls_a_hook() {
     assert_eq!(out, Outcome::Int(3));
     assert!(log.is_empty(), "production code calls no hook: {log:?}");
 }
+
+#[test]
+fn a_hook_mode_table_with_no_hooks_is_refused_not_called_through_null() {
+    // The table of a hook-mode compilation with no hooks has null TSan slots that the code
+    // calls: building it is refused by the slot mask of the compilation.
+    let h = hooked_with(SRC, &["small_x"], Options::default());
+    let none = |_: &str| None;
+    match super::build_table_with(&h.compiled, &none, None) {
+        Err(colibri_rt_abi::rt::TableError::NullSlot(s)) => {
+            assert!(
+                (colibri_rt_abi::slot::TSAN..colibri_rt_abi::slot::HOST).contains(&s),
+                "slot {s}"
+            )
+        }
+        Err(e) => panic!("another refusal: {e}"),
+        Ok(_) => panic!("a hook-mode table with no hooks was accepted"),
+    }
+    // with the hooks it is a table
+    assert!(super::build_table_with(&h.compiled, &none, Some(&RECORDER)).is_ok());
+}

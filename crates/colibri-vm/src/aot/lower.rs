@@ -29,8 +29,8 @@ use colibri_rt_abi::{
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, AliasRegionData, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, SigRef,
-    Signature, Type, Value,
+    AbiParam, AliasRegionData, AtomicRmwOp, Block, FuncRef, GlobalValue, InstBuilder, MemFlagsData,
+    SigRef, Signature, Type, Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
@@ -55,10 +55,11 @@ use crate::bytecode::{BufKind, Op, SyncKind};
 use colibri_check::hir::IoAccessor;
 
 /// The Cranelift types of the machine values of a value of `k`: none for `()`, three for a
-/// buffer (address, length, frozen byte), one for every other kind.
+/// buffer (address, length, frozen byte), two for a `str` (address, length), one for every other
+/// kind.
 pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
     match k {
-        Kind::Unit | Kind::Lit(_) | Kind::Io(_) => vec![],
+        Kind::Unit | Kind::Io(_) => vec![],
         Kind::Int
         | Kind::Obj(_)
         | Kind::Opt(_)
@@ -72,6 +73,7 @@ pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
         Kind::F32 => vec![F32],
         Kind::Bool => vec![I8],
         Kind::Buf(_) => vec![I64, I64, I8],
+        Kind::Str(_) => vec![I64, I64],
     }
 }
 
@@ -231,6 +233,9 @@ pub(super) struct Em<'a, 'b> {
     literals: &'a HashMap<String, u32>,
     /// How each module value the call graph reads is read: folded, or from the const table.
     consts: &'a HashMap<GlobalId, ConstSite>,
+    /// The read-only bytes of each string literal that the function loads as a `str`, as a global
+    /// value of this function (the object defines the data; see `compile_with`).
+    strs: &'a HashMap<String, GlobalValue>,
     /// Whether the loops charge `io.budget` (see [`Em::charge`]).
     pub budget: bool,
     /// Hook mode (design 7.6, `Options::tsan`): the sanitizer's hooks before every access of heap
@@ -249,6 +254,9 @@ pub(super) struct Em<'a, 'b> {
     /// Whether any call through the table was emitted (the stack bound counts the run-time
     /// functions below a frame that made one).
     pub table_used: bool,
+    /// The fixed slots (`0..slot::HOST`) a call through the table named, one bit each (the
+    /// layout of the object record's slot mask).
+    pub slots_used: [u64; colibri_rt_abi::object::SLOT_MASK_WORDS],
     /// Whether the idiom vectorizer is on (see [`vector`]).
     pub vectorize: bool,
     /// The line of the guard of every loop that was vectorized.
@@ -303,6 +311,12 @@ pub enum Mutation {
     OptionNeverSome,
     /// A field or an element of type `Option[C]` is always read as `none`.
     OptionAlwaysNone,
+    /// `==` of two `str`s answers `!=`, and the other way round.
+    StrEqInverted,
+    /// Both `str`s of a comparison are read as long as the shorter: a prefix equals the whole.
+    StrIgnoresLength,
+    /// A `str` that a field or a list element holds is read one byte long.
+    StrReadShort,
     /// The payload of a `some` is not marked for the promotion pass (see `Op::Unpack`): a loop
     /// that tests an `Option` that it did not make gets fields promoted through a base that may
     /// be 0.
@@ -338,6 +352,7 @@ impl<'a, 'b> Em<'a, 'b> {
         shims: &'a HashMap<HostFnId, u32>,
         literals: &'a HashMap<String, u32>,
         consts: &'a HashMap<GlobalId, ConstSite>,
+        strs: &'a HashMap<String, GlobalValue>,
     ) -> Self {
         Em {
             b,
@@ -355,12 +370,14 @@ impl<'a, 'b> Em<'a, 'b> {
             sigs: HashMap::new(),
             literals,
             consts,
+            strs,
             budget: true,
             tsan: false,
             promote: false,
             round: round::RoundLowering::Table,
             select_flushes: false,
             table_used: false,
+            slots_used: [0; colibri_rt_abi::object::SLOT_MASK_WORDS],
             vectorize: true,
             vectorized: Vec::new(),
             #[cfg(test)]
@@ -785,6 +802,18 @@ impl<'a, 'b> Em<'a, 'b> {
             .and_then(|e| e.defs.first())
             .map(|(_, k)| k.clone())
             .ok_or("a module read without its kind (compiler defect)")?;
+        // A `str`: the entry's payload is the address of the instance's `Value::Str`, read as a
+        // field is. (It is never folded: `fold` has no string.)
+        if let (Kind::Str(_), ConstSite::Table(i)) = (&kind, site) {
+            let ct = self.ct;
+            let ro = ro_flags();
+            let table = self.b.ins().load(I64, ro, self.io, ct.io_consts);
+            let off = i64::from(i) * i64::from(ct.const_size) + i64::from(ct.const_payload);
+            let off = i32::try_from(off).map_err(|_| "the const table is too long".to_string())?;
+            let at = self.b.ins().load(I64, ro, table, off);
+            self.load_payload(d, &kind, at, 0, flags());
+            return Ok(());
+        }
         let v = match site {
             ConstSite::Fold(Folded::Int(i)) => self.b.ins().iconst(I64, i),
             ConstSite::Fold(Folded::Float(f)) => self.b.ins().f64const(f),
@@ -942,6 +971,9 @@ impl<'a, 'b> Em<'a, 'b> {
         #[cfg(test)]
         let pure = pure && self.mutation != Mutation::MathNotPure;
         self.table_used = true;
+        if slot < colibri_rt_abi::slot::HOST {
+            self.slots_used[slot as usize / 64] |= 1 << (slot % 64);
+        }
         let ro = ro_flags();
         let ct = self.ct;
         let rt = self.b.ins().load(I64, ro, self.io, ct.io_rt);
@@ -998,6 +1030,46 @@ impl<'a, 'b> Em<'a, 'b> {
         let cont = self.b.create_block();
         self.b.ins().brif(code, late, &[], cont, &[]);
         self.b.switch_to_block(cont);
+    }
+
+    /// `a == b` (or `a != b`) of two `str`s, each `[address, length]`: two strings of different
+    /// lengths are different, which is one inline compare; only a pair of equal lengths calls the
+    /// `str_eq` slot, which compares the bytes. The slot reads memory the Vm does not write
+    /// while the graph is live and cannot fault, but it is not a pure wrapper: the promotion pass
+    /// treats it as any other call of the table.
+    fn str_eq(&mut self, eq: bool, a: &[Value], b: &[Value]) -> Value {
+        let slot = self.ct.slots.str_eq;
+        let (a_len, b_len) = (a[1], b[1]);
+        #[cfg(test)]
+        let (a_len, b_len) = if self.mutation == Mutation::StrIgnoresLength {
+            // Both are read as long as the shorter: a prefix is "equal", and no byte past the
+            // shorter string is read.
+            let m = self.b.ins().umin(a_len, b_len);
+            (m, m)
+        } else {
+            (a_len, b_len)
+        };
+        let same = self.b.ins().icmp(IntCC::Equal, a_len, b_len);
+        let (call, join) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(join, I64);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().brif(same, call, &[], join, &[zero.into()]);
+        self.b.switch_to_block(call);
+        let r = self
+            .call_table(
+                slot,
+                &[I64, I64, I64, I64],
+                Some(I64),
+                &[a[0], a_len, b[0], b_len],
+            )
+            .expect("a result");
+        self.b.ins().jump(join, &[r.into()]);
+        self.b.switch_to_block(join);
+        let r = self.b.block_params(join)[0];
+        #[cfg(test)]
+        let eq = eq != (self.mutation == Mutation::StrEqInverted);
+        let cc = if eq { IntCC::NotEqual } else { IntCC::Equal };
+        self.b.ins().icmp_imm_s(cc, r, 0)
     }
 
     /// A pure one-argument run-time function (`f64 -> f64`): a math wrapper, which reads and
@@ -1415,7 +1487,23 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.set_parts(d, k, &[ptr, len, frozen]);
                 return;
             }
-            Kind::Unit | Kind::Lit(_) | Kind::Io(_) => return,
+            // A `str`: the `Rc<str>` pointer the `Value` holds plus `str.data` is the first byte
+            // (the same word as `value.word`), and the length is a word of its own. The walk (or
+            // the const table) checked that the `Value` is a `Str`; its bytes never change.
+            Kind::Str(_) => {
+                let w = self.ld(I64, wfl, base, off + ct.str_ptr);
+                let data = self.b.ins().iadd_imm_s(w, i64::from(ct.str_data));
+                let len = self.ld(I64, flags(), base, off + ct.str_len);
+                #[cfg(test)]
+                let len = if self.mutation == Mutation::StrReadShort {
+                    self.b.ins().iconst(I64, 1)
+                } else {
+                    len
+                };
+                self.set_parts(d, &Kind::Str(None), &[data, len]);
+                return;
+            }
+            Kind::Unit | Kind::Io(_) => return,
         };
         self.set(d, k, v);
     }
@@ -2250,9 +2338,18 @@ impl<'a, 'b> Em<'a, 'b> {
                     let v = self.b.ins().iconst(I8, i64::from(*x));
                     self.set(d, &Kind::Bool, v);
                 }
-                // A message of a `panic` or an `assert`: no machine value (the fault block
-                // carries its index).
-                CoValue::Str(_) => {}
+                // A string: the object's own bytes of the literal and its length. (A message of a
+                // `panic` or an `assert` reads the register's constant, never these values, and
+                // the optimiser drops them.)
+                CoValue::Str(text) => {
+                    let gv = *self
+                        .strs
+                        .get(&**text)
+                        .ok_or("a string literal without data (compiler defect)")?;
+                    let ptr = self.b.ins().symbol_value(I64, gv);
+                    let len = self.b.ins().iconst(I64, text.len() as i64);
+                    self.set_parts(d, &Kind::Str(Some(k)), &[ptr, len]);
+                }
                 other => return Err(format!("a constant {other:?}")),
             },
             Op::GetGlobal { d, g } | Op::GetGlobalChecked { d, g } => self.get_global(pc, d, g)?,
@@ -2343,6 +2440,17 @@ impl<'a, 'b> Em<'a, 'b> {
             // of two `bool`s (0 or 1: `false < true`), of two `f32`s or two `u64`s, the arithmetic
             // of every type but `int` and `float` (and a `float`'s `%`), and the bit operations.
             Op::Binary { d, a, b } => {
+                // Two `str`s: equal bytes, through the `str_eq` slot. The shim answers 1 or 0;
+                // the lengths are compared first, inline, so that two strings of different
+                // lengths never leave the function.
+                if let BinOp::Cmp(c @ (CmpOp::Eq | CmpOp::Ne), Operand::Str) =
+                    self.an.binary_op(pc)?
+                {
+                    let (x, y) = (self.get_parts(st, a), self.get_parts(st, b));
+                    let v = self.str_eq(c == CmpOp::Eq, &x, &y);
+                    self.set(d, &Kind::Bool, v);
+                    return Ok(false);
+                }
                 let (x, y) = (self.get(st, a), self.get(st, b));
                 match self.an.binary_op(pc)? {
                     BinOp::Cmp(c, Operand::Bool) => {

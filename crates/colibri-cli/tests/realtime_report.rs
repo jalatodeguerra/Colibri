@@ -60,7 +60,7 @@ fn a_clean_program_lists_what_each_function_uses_and_calls() {
     assert_eq!(
         text(&out.stdout),
         "\
-@realtime report: 2 functions, 0 refusals (forms admitted: milestone M2 and earlier)
+@realtime report: 2 functions, 0 refusals (forms admitted: milestone M3 and earlier)
 
 gain  (clean.colibri:3)
   forms:
@@ -109,7 +109,7 @@ fn main() {}
     assert_eq!(
         text(&out.stdout),
         "\
-@realtime report: 1 function, 1 refusal (forms admitted: milestone M2 and earlier)
+@realtime report: 1 function, 1 refusal (forms admitted: milestone M3 and earlier)
 
 run  (refused.colibri:1)
   forms:

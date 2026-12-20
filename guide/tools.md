@@ -156,7 +156,7 @@ a list literal is refused in the `@realtime` function `run`
 the report is
 
 ```text
-@realtime report: 2 functions, 1 refusal (forms admitted: milestone M2 and earlier)
+@realtime report: 2 functions, 1 refusal (forms admitted: milestone M3 and earlier)
 
 Filter.tick  (filter.colibri:7)
   forms:

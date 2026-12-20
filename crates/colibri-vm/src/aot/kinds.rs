@@ -15,7 +15,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use colibri_check::hir::{
-    BinOp, Builtin, FnId, GlobalId, HostFnId, Lit, Num, Operand, Program, TypeDefKind, UnOp,
+    BinOp, Builtin, CmpOp, FnId, GlobalId, HostFnId, Lit, Num, Operand, Program, TypeDefKind, UnOp,
 };
 use colibri_check::types::{IntTy, Ty, TypeId};
 use colibri_core::buf::ElemKind;
@@ -86,10 +86,15 @@ pub(super) enum Kind {
     /// block or a shim that is given the block. It is never stored (a field, a list, a module
     /// value, a result): [`Kind::Io`] is refused there with [`IO_NOT_STORED`].
     Io(TypeId),
-    /// A string literal, by its index in the constants of the function: no machine value. It is
-    /// the message of a `panic` or an `assert` (the only place a string has a compiled form,
-    /// design 6.2), which the compiler turns into the index of the object's table of literals.
-    Lit(u32),
+    /// A `str` (design 6.2, 7.4.6): two machine values, the address of the first byte and the
+    /// length in bytes. Strings are immutable and shared: compiled code only passes one along,
+    /// compares it with `==` and `!=` through the `str_eq` slot, or reads a literal as the message of
+    /// a `panic` or an `assert`. A `str` is the bytes of a literal of the object's own read-only
+    /// data, or of a `Value::Str` that the graph or the const table holds (never a count).
+    /// `Some(k)` says the value is the constant `k` of the function (a literal that was loaded and
+    /// copied, and nothing else): what a message must be, since the object's table of literals
+    /// holds the messages of the faults. `None` is any other `str`.
+    Str(Option<u32>),
 }
 
 /// Which handle a [`Kind::Sync`] is: the `T` of an `Atomic[T]`, or a `ParamValues`. The numbers
@@ -180,6 +185,7 @@ impl Kind {
     pub(super) fn fits(&self, want: &Kind) -> bool {
         match (self, want) {
             (a, b) if a == b => true,
+            (Kind::Str(_), Kind::Str(None)) => true,
             (Kind::Opt(None), Kind::Opt(Some(_))) => true,
             (Kind::OptSome(a), Kind::Opt(Some(b))) => a == b,
             _ => false,
@@ -220,7 +226,8 @@ impl fmt::Display for Kind {
             Kind::OptSome(t) => write!(f, "a `some` of the class of type {}", t.0),
             Kind::List(e) => write!(f, "a list of {e}"),
             Kind::Dyn(t) => write!(f, "an interface value (type {})", t.0),
-            Kind::Lit(_) => f.write_str("a string literal"),
+            Kind::Str(Some(_)) => f.write_str("a string literal"),
+            Kind::Str(None) => f.write_str("a `str`"),
             Kind::Io(t) => write!(f, "an `@io` value (type {})", t.0),
             Kind::Sync(Handle::Bool) => f.write_str("an `Atomic[bool]`"),
             Kind::Sync(Handle::Int) => f.write_str("an `Atomic[int]`"),
@@ -242,6 +249,11 @@ impl fmt::Display for Kind {
 pub(super) fn ret_kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
     match kind_of(p, ty)? {
         Kind::Io(_) => Err(format!("`{ty}` as a result: {IO_NOT_STORED}")),
+        Kind::Str(_) => Err(format!(
+            "`{ty}` as a result is not compiled (a `str` is two machine values, and a result of \
+             two has no portable convention; pass a `str` down as an argument, or return an `int` \
+             or a `bool`)"
+        )),
         Kind::Buf(_) => Err(format!(
             "`{ty}` as a result is not compiled yet (a buffer or a view is three machine values; \
              a result of three needs a struct return)"
@@ -293,6 +305,7 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
         Ty::F32 => Kind::F32,
         Ty::Bool => Kind::Bool,
         Ty::Unit => Kind::Unit,
+        Ty::Str => Kind::Str(None),
         Ty::Adt(id, args) if colibri_check::types::is_buffer_family(*id) => {
             // The element type is one of the five the checker allows.
             let elem = args
@@ -574,6 +587,8 @@ impl Slot {
             (Slot::Is(a), Slot::Is(b)) if a.join_opt(b).is_some() => {
                 Slot::Is(a.join_opt(b).expect("checked"))
             }
+            // Two `str`s that are not the same literal: a `str` (and no message).
+            (Slot::Is(Kind::Str(_)), Slot::Is(Kind::Str(_))) => Slot::Is(Kind::Str(None)),
             // Two booleans that are not the same known value: a boolean.
             (Slot::Known(_) | Slot::Is(Kind::Bool), Slot::Known(_) | Slot::Is(Kind::Bool)) => {
                 Slot::Is(Kind::Bool)
@@ -762,26 +777,28 @@ impl<'a> FnInfo<'a> {
         })
     }
 
-    /// What only a root must satisfy: it is called from outside, and an `Option[C]` has no
-    /// convention there (no host hands an object's address or 0 over; a root takes the object
-    /// that holds the `Option` as a field, or the numbers it needs).
+    /// What only a root must satisfy: it is called from outside, and an `Option[C]` or a `str` has
+    /// no convention there (no host hands an object's address or 0, or a string's data and length,
+    /// over: a root takes the object that holds it as a field, or the numbers it needs).
     pub fn check_root(&self) -> Result<(), Refusal> {
-        let what = self
+        let what = |k: &Kind| k.is_opt() || matches!(k, Kind::Str(_));
+        let name = |k: &Kind| if k.is_opt() { "an `Option`" } else { "a `str`" };
+        let found = self
             .params
             .iter()
-            .position(|k| k.is_opt())
-            .map(|i| format!("parameter {i}"))
-            .or_else(|| self.ret.is_opt().then(|| "its result".to_string()));
-        match what {
-            Some(w) => Err(Refusal {
+            .position(what)
+            .map(|i| (format!("parameter {i}"), name(&self.params[i])))
+            .or_else(|| what(&self.ret).then(|| ("its result".to_string(), name(&self.ret))));
+        match found {
+            Some((w, n)) => Err(Refusal {
                 function: self.name.clone(),
                 fn_id: self.id,
                 line: self.decl_line,
                 pc: 0,
                 op: "entry".to_string(),
                 reason: format!(
-                    "{w} of a root is an `Option`: a root is called from outside, which has no \
-                     way to hand one over (pass the object that holds it)"
+                    "{w} of a root is {n}: a root is called from outside, which has no way to \
+                     hand one over (pass the object that holds it)"
                 ),
             }),
             None => Ok(()),
@@ -831,7 +848,8 @@ impl<'a> FnInfo<'a> {
     /// The kind of module value `g`, or why it has no compiled form: a `let mut` is refused, an
     /// immutable `let` is read only as a scalar (an immutable `let` does not freeze its
     /// contents), and a `const` has the kind of its type if that is a scalar, a class object or a
-    /// list of those (a buffer, a handle, a string, an `Option` have no form as a const).
+    /// list of those (a buffer, a handle, an `Option` have no form as a const; a string has one only
+    /// as a `const`).
     fn global_kind(&self, g: u32) -> Result<Kind, String> {
         let def = self
             .prog
@@ -853,7 +871,10 @@ impl<'a> FnInfo<'a> {
         let scalar = matches!(k, Kind::Int | Kind::Float | Kind::F32 | Kind::Bool);
         let ok = match &k {
             _ if scalar => true,
-            Kind::Obj(_) => def.constant,
+            // A `const` string is read through the const table (its entry is the address of the
+            // `Value::Str` the instance keeps); an immutable `let` of one is not frozen
+            // data, and has no form.
+            Kind::Obj(_) | Kind::Str(_) => def.constant,
             Kind::List(inner) => {
                 def.constant
                     && matches!(
@@ -863,6 +884,7 @@ impl<'a> FnInfo<'a> {
                             | Kind::F32
                             | Kind::Bool
                             | Kind::Obj(_)
+                            | Kind::Str(_)
                             | Kind::List(_)
                     )
             }
@@ -873,8 +895,8 @@ impl<'a> FnInfo<'a> {
         } else {
             Err(format!(
                 "the module value `{}` of type `{}` has no compiled form (a `const` may be a number, \
-                 a `bool`, a class object or a list of those; an immutable `let` only a number or \
-                 a `bool`)",
+                 a `bool`, a string, a class object or a list of those; an immutable `let` only a \
+                 number or a `bool`)",
                 def.name,
                 def.ty.render(&self.prog.types)
             ))
@@ -965,6 +987,18 @@ impl<'a> FnInfo<'a> {
         (i == a && end == b && (to == h as i64 + 1 || to == h as i64 + 2)).then_some(inclusive)
     }
 
+    /// The distinct texts of the string literals this function loads on a reachable path: the
+    /// bytes the object holds in its own read-only data, for a literal that is used as a `str`.
+    pub fn str_texts(&self) -> BTreeSet<&str> {
+        (0..self.code.len())
+            .filter(|&pc| self.states[pc].is_some())
+            .filter_map(|pc| match self.code[pc] {
+                Op::LoadK { k, .. } => self.literal_text(k),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The text of the string constant `k`.
     pub fn literal_text(&self, k: u32) -> Option<&str> {
         match self.chunk.consts.get(k as usize) {
@@ -984,7 +1018,7 @@ impl<'a> FnInfo<'a> {
             _ => return None,
         };
         match self.states[pc].as_ref()?.get(usize::from(at))? {
-            Slot::Is(Kind::Lit(k)) => self.literal_text(*k),
+            Slot::Is(Kind::Str(Some(k))) => self.literal_text(*k),
             _ => None,
         }
     }
@@ -1262,7 +1296,7 @@ impl<'a> FnInfo<'a> {
                 Some(CoValue::Float(_)) => defs.push((d, Float)),
                 Some(CoValue::F32(_)) => defs.push((d, Kind::F32)),
                 Some(CoValue::Bool(_)) => defs.push((d, Bool)),
-                Some(CoValue::Str(_)) => defs.push((d, Kind::Lit(k))),
+                Some(CoValue::Str(_)) => defs.push((d, Kind::Str(Some(k)))),
                 Some(other) => {
                     return Err(format!(
                         "a constant of a kind with no compiled form: {other:?}"
@@ -1328,6 +1362,11 @@ impl<'a> FnInfo<'a> {
                     BinOp::Cmp(_, Operand::Bool) => (Bool, Bool, Bool),
                     BinOp::Cmp(_, Operand::F32) => (Kind::F32, Kind::F32, Bool),
                     BinOp::Cmp(_, Operand::Int(_)) => (Int, Int, Bool),
+                    // `==` and `!=` of two `str`s: the bytes, through `str_eq`. (An order of
+                    // strings is not one of the forms of the allow-list.)
+                    BinOp::Cmp(CmpOp::Eq | CmpOp::Ne, Operand::Str) => {
+                        (Kind::Str(None), Kind::Str(None), Bool)
+                    }
                     BinOp::Arith(_, Num::Int(_)) => (Int, Int, Int),
                     BinOp::Arith(_, Num::F32) => (Kind::F32, Kind::F32, Kind::F32),
                     BinOp::Arith(_, Num::Float) => (Float, Float, Float),
@@ -1617,11 +1656,18 @@ impl<'a> FnInfo<'a> {
                 let call = super::host::intrinsic_call(&self.chunk, site)?;
                 let (params, ret) = call.signature();
                 for (k, want) in params.iter().enumerate() {
-                    // A message is a string literal, whichever one.
-                    if matches!(want, Kind::Lit(_))
-                        && matches!(rd(st, base + k as u16)?, Kind::Lit(_))
-                    {
-                        continue;
+                    // A message is a string literal, whichever one: the object's table of literals
+                    // holds it, so a `str` that is not known to be one literal has no message.
+                    if matches!(want, Kind::Str(Some(_))) {
+                        if matches!(rd(st, base + k as u16)?, Kind::Str(Some(_))) {
+                            continue;
+                        }
+                        return Err(format!(
+                            "r{} is {}, a string literal is needed (a message is a literal, not \
+                             a `str` that is computed or passed in)",
+                            base + k as u16,
+                            rd(st, base + k as u16)?
+                        ));
                     }
                     need(st, base + k as u16, want)?;
                 }
@@ -1850,58 +1896,6 @@ impl<'a> FnInfo<'a> {
             self.effs[pc] = Some(eff);
         }
         self.pair_holds()?;
-        // A string literal has a compiled form only as the message of a `panic` or an `assert`
-        // (a string is a value of M3): every load of one must be read there, from the register
-        // it was loaded into.
-        let mut messages: BTreeSet<(Reg, u32)> = BTreeSet::new();
-        for pc in 0..self.code.len() {
-            let (Some(st), Op::Intrinsic { base, site, .. }) = (&self.states[pc], self.code[pc])
-            else {
-                continue;
-            };
-            let at = match super::host::intrinsic_call(&self.chunk, site) {
-                Ok(super::host::IntrinsicCall::Panic) => base,
-                Ok(super::host::IntrinsicCall::Assert) => base + 1,
-                _ => continue,
-            };
-            if let Some(Slot::Is(Kind::Lit(k))) = st.get(usize::from(at)) {
-                messages.insert((at, *k));
-            }
-        }
-        // A condition that needs temporaries (an element read, say) makes the bytecode load the
-        // text into a register of its own and move or copy it into the window of the call: the
-        // register it was loaded into is read as the message through the move.
-        loop {
-            let known = messages.len();
-            for pc in 0..self.code.len() {
-                let (Some(st), Op::Move { d, s } | Op::Copy { d, s }) =
-                    (&self.states[pc], self.code[pc])
-                else {
-                    continue;
-                };
-                if let Some(Slot::Is(Kind::Lit(k))) = st.get(usize::from(s))
-                    && messages.contains(&(d, *k))
-                {
-                    messages.insert((s, *k));
-                }
-            }
-            if messages.len() == known {
-                break;
-            }
-        }
-        for pc in 0..self.code.len() {
-            if let (Some(_), Op::LoadK { d, k }) = (&self.states[pc], self.code[pc])
-                && matches!(self.chunk.consts.get(k as usize), Some(CoValue::Str(_)))
-                && !messages.contains(&(d, k))
-            {
-                return Err(self.refusal(
-                    pc,
-                    "a string literal that is not the message of a `panic` or an `assert` (strings \
-                     as values have no compiled form yet, M3)"
-                        .into(),
-                ));
-            }
-        }
         for pc in 0..self.code.len() {
             if self.states[pc].is_none() {
                 continue;

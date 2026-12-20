@@ -267,8 +267,8 @@ fn panic_and_assert_take_a_literal_message() {
     );
     refused(
         "@realtime\nfn f(a: int, m: str) {\n    panic(m)\n}\nfn main() {}\n",
-        // `m: str` is a string local (M3): "not yet" at the default milestone.
-        &[Kind::Message, Kind::NotYet],
+        // (`m: str` is a string parameter: a value since M3, only not a literal message.)
+        &[Kind::Message],
     );
 }
 
@@ -1053,8 +1053,8 @@ fn a_realtime_host_function_passes_only_scalars_views_and_handles() {
 fn a_form_is_admitted_from_its_milestone_on() {
     assert_eq!(
         COMPILED_SINCE,
-        Since::M2,
-        "the tests below assume the compiler of M2 (strings are the M3 form that waits)"
+        Since::M3,
+        "the tests below assume the compiler of M3: every row of the allow-list is lowered"
     );
     // `for x in list` of scalars is lowered at M1 (it was M2 until the compiler held the guard).
     let list = "@realtime\nfn f(xs: List[float]) -> float {\n    let mut a = 0.0\n    for x in xs { a += x }\n    return a\n}\nfn main() {}\n";
@@ -1075,7 +1075,7 @@ fn a_form_is_admitted_from_its_milestone_on() {
         "{:?}",
         f.errors
     );
-    // Strings are M3.
+    // Strings are M3: admitted by default now, "not yet" for a compiler of M2.
     let s = "@realtime\nfn f(a: str) -> bool => a == \"x\"\nfn main() {}\n";
     assert_eq!(
         check_with(s, &HostEnv::new(), Some(Since::M2)).kinds,
@@ -1085,6 +1085,81 @@ fn a_form_is_admitted_from_its_milestone_on() {
         check_with(s, &HostEnv::new(), Some(Since::M3))
             .errors
             .is_empty()
+    );
+    let f = check(s);
+    assert!(f.errors.is_empty(), "{:?}", f.errors);
+    assert!(f.forms.contains(&Form::Strings));
+}
+
+#[test]
+fn strings_are_passed_along_and_compared_and_nothing_more() {
+    // Literals, `const` strings (and lists of them), fields and list elements of strings, locals,
+    // arguments, `==` and `!=`.
+    accepted(
+        "const NAME = \"abc\"\nconst WORDS = [\"a\", \"b\"]\nclass T { name: str, names: List[str] }\n\
+         @realtime\nfn same(a: str, b: str) -> bool => a == b\n\
+         @realtime\nfn f(t: T, i: int) -> int {\n    let s = if i > 0 { \"x\" } else { t.name }\n    let mut n = 0\n    if s == NAME { n += 1 }\n    if s != \"\" { n += 2 }\n    if same(t.names[0], WORDS[1]) { n += 4 }\n    for k in 0..2 { if t.names[k] == s { n += 8 } }\n    return n\n}\nfn main() {}\n",
+    );
+    // An order of strings, a string as a result, building and methods are refused, each with its
+    // own message (the compiler has no form for the first two; the rest allocate).
+    let ordered = "@realtime\nfn f(a: str, b: str) -> bool => a < b\nfn main() {}\n";
+    refused(ordered, &[Kind::Unlisted]);
+    assert!(
+        message(ordered).contains("an order of strings"),
+        "{}",
+        message(ordered)
+    );
+    let result = "@realtime\nfn f(i: int) -> str {\n    return \"abc\"\n}\nfn main() {}\n";
+    refused(result, &[Kind::Unlisted]);
+    assert!(
+        message(result).contains("a result of type `str` is refused"),
+        "{}",
+        message(result)
+    );
+    refused(
+        "@realtime\nfn f(a: str, b: str) -> int {\n    let c = a + b\n    return 0\n}\nfn main() {}\n",
+        &[Kind::StringBuilding],
+    );
+    refused(
+        "@realtime\nfn f(a: str) -> int => a.len()\nfn main() {}\n",
+        &[Kind::StringBuilding],
+    );
+    // A pattern on a literal string is not a form.
+    refused(
+        "@realtime\nfn f(a: str) -> int {\n    match a {\n        \"x\" => { return 1 }\n        _ => { return 0 }\n    }\n}\nfn main() {}\n",
+        &[Kind::Pattern],
+    );
+    // A module `let` of a string is not frozen data: only a `const` is read.
+    refused(
+        "let NAME = \"abc\"\n@realtime\nfn f(a: str) -> bool => a == NAME\nfn main() {}\n",
+        &[Kind::ModuleState],
+    );
+}
+
+#[test]
+fn a_for_over_a_list_of_strings_is_admitted_as_strings_and_a_list_loop() {
+    // The compiler builds `for w in List[str]`: a field's list, a parameter's, a `const` list.
+    let src = "const WORDS = [\"a\", \"b\"]\nclass T { names: List[str] }\n\
+         @realtime\nfn f(t: T, xs: List[str], s: str) -> int {\n    let mut n = 0\n    for w in t.names { if w == s { n += 1 } }\n    for w in xs { if w != \"\" { n += 2 } }\n    for w in WORDS { if w == s { n += 4 } }\n    return n\n}\nfn main() {}\n";
+    let f = accepted(src);
+    assert!(f.forms.contains(&Form::ForList), "{:?}", f.forms);
+    assert!(f.forms.contains(&Form::Strings), "{:?}", f.forms);
+    // The elements being strings is a form of M3: a compiler of M2 has none of it.
+    let f = check_with(src, &HostEnv::new(), Some(Since::M2));
+    assert_eq!(f.kinds, vec![Kind::NotYet], "{:?}", f.errors);
+    // The loop of a list of anything else that is not a scalar is still refused, and so is a
+    // hold on each string's place.
+    refused(
+        "class T { n: int }\n@realtime\nfn f(xs: List[T]) -> int {\n    let mut n = 0\n    for t in xs { n += t.n }\n    return n\n}\nfn main() {}\n",
+        &[Kind::Collection],
+    );
+    refused(
+        "@realtime\nfn f(xs: List[List[int]]) -> int {\n    let mut n = 0\n    for t in xs { n += 1 }\n    return n\n}\nfn main() {}\n",
+        &[Kind::Collection],
+    );
+    refused(
+        "@realtime\nfn f(xs: List[str]) -> int {\n    let mut n = 0\n    for mut w in xs { n += 1 }\n    return n\n}\nfn main() {}\n",
+        &[Kind::ForMut],
     );
 }
 

@@ -1153,6 +1153,12 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
   before the block);
 - the elements of a `List` of numbers (`xs[i]`, `xs[i] = 1.0`, `xs.len()`), and the fields of a
   class: read any, write numbers and bools;
+- strings as values that are passed along and compared: a string literal, a `const` string (or a
+  list of them), a `str` field of a class or element of a list, a `str` local or parameter of a
+  `@realtime` function, and `==` and `!=` of two of them (which compare the bytes). A string is
+  never made, changed or measured: `+`, interpolation, the string methods, `<` and the other
+  orders, a `match` on a string, and a function that returns a `str` are refused (return an `int`
+  or a `bool`, and pass the string down as an argument);
 - `let` bindings of any of these, including references that already exist (`let l = self.xs`);
 - calls of `@realtime` functions, methods and interface methods (an impl of a `@realtime`
   interface method is written `@realtime` on a class: implementing it counts as opting in), and

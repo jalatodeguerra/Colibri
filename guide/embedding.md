@@ -1097,7 +1097,7 @@ runner has the **object record** that the build linked into the plugin (the byte
 `colibri_object`) and no compiled program; `Vm::activate_object(root, record)` takes what to
 expect from the record's activation plan (each field's declared type, the implementations, the
 `const` table) instead of from the loaded program, and first compares the layout numbers and the
-`IoBlock` abi and size the code was built with against the running binary's (`IoBlock` abi 7):
+`IoBlock` abi and size the code was built with against the running binary's (`IoBlock` abi 8):
 a record from a build of another layout is refused with
 `ActivateReason::Layout`, a damaged or truncated one with
 `ActivateReason::Object`, before anything is walked.
@@ -1111,6 +1111,17 @@ refuses a record whose hash differs: `ActivateReason::Program` says whether the 
 are unreadable, whether it is a hook-mode object, or that the hash differs (another pack, version,
 layout or set of options: the hash cannot say which). A record built in ThreadSanitizer hook mode is
 refused unless the host says it runs such code.
+
+The run-time table has fixed ranges that a host fills with the helpers of `RtTableBuilder`:
+`with_math` (the math wrappers), `with_buffers` (the buffer kernels) and `with_strings` (`str_eq`,
+slot 224, which compiled code calls to compare two strings: it reads the bytes of both and nothing
+else). A table built by hand from these helpers is not checked: a plugin that runs code that compares
+strings and calls only `with_math().with_buffers()` would leave `str_eq` null, a null call on the
+audio thread. A host that fills its table from the object record with `with_object_shims` (below)
+does not have the problem: it fills a null slot of these three ranges with the crate's own
+function, and then refuses (`TableError::NullSlot`) a slot the record says the code calls (the
+record's fixed-slot mask, object format 6) that is still null, such as a TSan hook of a hook-mode
+object when `with_tsan` was not called first.
 
 Code that calls realtime host functions reaches them through **host shims**, the slots of the
 run-time table from 256 on. The record names each (its number, `module.name` and the signature the
@@ -1137,8 +1148,9 @@ because compiled code may assume what the type says. Keep such state out of the 
 values; a host that compiled the loaded program in its own process (no record) calls
 `Vm::activate_with_consts(root, ids)` with the module values its code reads, in the compiler's
 order, and gets the same table (`activate` alone checks the graph and fills none). The `const`s
-and immutable `let`s of numbers and `bool`s are there by value, and the `const` lists and objects
-as the address of the private frozen copy `activate` made. Point `IoBlock.consts` at it while the
+and immutable `let`s of numbers and `bool`s are there by value, the `const` lists and objects
+as the address of the private frozen copy `activate` made, and a `const` string as the address of
+the string's value in the activation's table (compiled code reads its bytes from there). Point `IoBlock.consts` at it while the
 activation is live; a write by compiled code to one of those
 lists is the `FROZEN_WRITE` fault. A `const` made of literals (`const RATE = 48000.0`,
 `const TWICE = N * 2`) is a constant of the compiled code and has no entry. A script-level `let`

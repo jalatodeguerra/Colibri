@@ -631,7 +631,8 @@ pub(super) fn refusal(src: &str, root: &str) -> super::Refusal {
 
 #[test]
 fn what_cannot_be_typed_is_refused_with_function_and_line() {
-    // A string value: no compiled kind.
+    // A `str` parameter of a root: the host of an entry hands over no string (inside the graph a
+    // string is a value, see `tests_str`).
     let r = refusal("fn f(s: str) -> int { return 1 }\n", "f");
     assert_eq!((r.function.as_str(), r.line), ("f", 1), "{r}");
     assert!(r.reason.contains("parameter 0"), "{r}");
@@ -646,8 +647,9 @@ fn what_cannot_be_typed_is_refused_with_function_and_line() {
     let r = refusal(src, "top");
     assert_eq!(r.function, "deep", "{r}");
     assert_eq!(r.line, 2, "{r}");
-    // A value of a type with no compiled kind is refused where it is read, not later.
-    let src = "fn h(a: int) -> int {\n    let s = \"abc\"\n    return a\n}\n";
+    // A value of a type with no compiled kind is refused where it is read, not later. (A string
+    // has one since M3, `tests_str`; a `char` has none.)
+    let src = "fn h(a: int) -> int {\n    let s = 'a'\n    return a\n}\n";
     let r = refusal(src, "h");
     assert_eq!((r.function.as_str(), r.line), ("h", 2), "{r}");
 }
@@ -855,6 +857,15 @@ pub(super) fn contents(v: &CoValue) -> Vec<u64> {
         CoValue::Int(i) => out.push(*i as u64),
         CoValue::Float(f) => out.push(f.to_bits()),
         CoValue::Bool(b) => out.push(u64::from(*b)),
+        // A string: its length, then its bytes as words (the last padded with zeros).
+        CoValue::Str(s) => {
+            out.push(s.len() as u64);
+            out.extend(s.as_bytes().chunks(8).map(|c| {
+                let mut w = [0u8; 8];
+                w[..c.len()].copy_from_slice(c);
+                u64::from_le_bytes(w)
+            }));
+        }
         CoValue::Obj(_) | CoValue::List(_) => out.extend(contents(x)),
         // An `Option[C]` is `none` (0), or 1 and the object of a `some`; a `some` is either a
         // `SomeObj` or, before the walk of `activate` has rewritten it, a boxed `Option` enum.
@@ -1618,6 +1629,7 @@ fn unmarked(a: int) -> int
             ],
             options: Options::default(),
             tsan_hooks: None,
+            slot_overrides: Vec::new(),
         }
     }
 }

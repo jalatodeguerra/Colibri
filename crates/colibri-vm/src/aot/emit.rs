@@ -321,6 +321,7 @@ pub fn emit_object(
         literals: &compiled.literals,
         plan: &plan,
         shims: &shims,
+        slots: compiled.used_slots,
     })
     .map_err(|m| Error::Backend(format!("object record: {m}")))?;
     let code_slots: Vec<(usize, cranelift_module::FuncId)> = slots

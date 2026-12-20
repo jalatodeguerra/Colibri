@@ -144,6 +144,33 @@ pub unsafe extern "C" fn rt_gcd(io: *mut IoBlock, a: i64, b: i64) -> i64 {
     }
 }
 
+/// `a == b` of two `str`s of compiled code, as byte strings: 1 when equal, else 0 (the `str_eq`
+/// slot, design 7.4.6). It reads the two byte ranges and nothing else: no allocation, no fault, and
+/// nothing that can panic (a length mismatch answers before a byte is read, and an empty string reads
+/// none).
+///
+/// # Safety
+/// `a` must be valid for reads of `a_len` bytes and `b` for `b_len` bytes (a `str`'s data and
+/// length: both are, for a `str` of the graph or a literal of the object).
+pub unsafe extern "C" fn rt_str_eq(a: *const u8, a_len: u64, b: *const u8, b_len: u64) -> u64 {
+    if a_len != b_len {
+        return 0;
+    }
+    if a_len == 0 || core::ptr::eq(a, b) {
+        return 1;
+    }
+    // SAFETY: the caller guarantees both ranges are readable for their length, and they are the
+    // same length here. A length that does not fit `usize` is not a length of a real `str`.
+    let (x, y) = unsafe {
+        let n = a_len as usize;
+        (
+            core::slice::from_raw_parts(a, n),
+            core::slice::from_raw_parts(b, n),
+        )
+    };
+    u64::from(x == y)
+}
+
 // ---- the buffer kernels ----
 //
 // Raw pointers throughout: the host may hand the same memory as input and output (a plug-in
@@ -573,6 +600,11 @@ pub enum TableError {
     Missing(String),
     /// The host gave a shim whose function pointer is null.
     Null(String),
+    /// The object calls a fixed slot of the table (`0..slot::HOST`) that is still null after
+    /// the crate's own ranges were filled: a slot of another range, such as the TSan hooks of
+    /// an object made in hook mode (call [`RtTableBuilder::with_tsan`] first), or one this
+    /// crate has no function for.
+    NullSlot(u32),
 }
 
 impl fmt::Display for TableError {
@@ -597,6 +629,12 @@ impl fmt::Display for TableError {
             TableError::Null(name) => {
                 write!(f, "the shim of `{name}` is a null function pointer")
             }
+            TableError::NullSlot(slot) => write!(
+                f,
+                "the object calls slot {slot} of the run-time table and the table has no \
+                 function there (a TSan hook of a hook-mode object is filled by `with_tsan`, \
+                 before `with_object_shims`)"
+            ),
         }
     }
 }
@@ -658,8 +696,11 @@ impl RtTableBuf {
     }
 }
 
-/// Fills the slots of a table. Slots nobody sets stay null: the object records which slots it
-/// uses, and `activate` refuses a table that has a null one (row 12).
+/// Fills the slots of a table. Slots nobody sets stay null. A host that builds its table by hand
+/// (`set`, `with_math`, ...) is not checked: a null slot the code calls is a null call on the
+/// audio thread. The way that is checked is [`RtTableBuilder::with_object_shims`]: it fills the
+/// ranges of this crate that are still null and refuses a slot the object record says it calls
+/// that is null after that ([`TableError::NullSlot`]).
 #[derive(Debug)]
 pub struct RtTableBuilder {
     fns: Vec<*const ()>,
@@ -729,6 +770,14 @@ impl RtTableBuilder {
         }
         self.fns[slot::GCD as usize] =
             rt_gcd as unsafe extern "C" fn(*mut IoBlock, i64, i64) -> i64 as *const ();
+        self
+    }
+
+    /// Sets every slot of the string range (`str_eq`, [`rt_str_eq`]). A host that fills its table
+    /// from a record gets this from `with_object_shims` whether it calls it or not.
+    pub fn with_strings(&mut self) -> &mut Self {
+        type StrEq = unsafe extern "C" fn(*const u8, u64, *const u8, u64) -> u64;
+        self.fns[slot::STR_EQ as usize] = rt_str_eq as StrEq as *const ();
         self
     }
 
@@ -807,17 +856,61 @@ impl RtTableBuilder {
     /// with the signature the code was compiled against. This is how a host that is not
     /// `colibri` fills the host slots, which it cannot number itself; `activate` checks the same
     /// table ([`ObjectView::check_shims`](crate::object::ObjectView::check_shims)).
+    ///
+    /// Every host that goes through a record also gets the fixed ranges this crate owns: a null
+    /// slot of the math, buffer and string ranges is filled with this crate's own function
+    /// (`with_math`, `with_buffers`, `with_strings`; one the host set is kept), so a host that
+    /// called only `with_math().with_buffers()` does not leave `str_eq` null for code that
+    /// compares strings. Then every fixed slot the record says the code calls (format 6,
+    /// [`ObjectView::uses_slot`](crate::object::ObjectView::uses_slot)) must hold a function:
+    /// one that is still null (the TSan hooks of a hook-mode object, when `with_tsan` was not
+    /// called before this) is [`TableError::NullSlot`].
     pub fn with_object_shims(
         &mut self,
         object: &crate::object::ObjectView<'_>,
         shim_of: &dyn Fn(&str) -> Option<RtShim>,
     ) -> Result<&mut Self, TableError> {
+        let mut own = RtTableBuilder::new();
+        own.with_math().with_buffers().with_strings();
+        for (lo, hi) in [
+            (0, slot::MATH_END),
+            (slot::BUFFER, slot::BUFFER_END),
+            (slot::STR, slot::STR_END),
+        ] {
+            for at in lo as usize..hi as usize {
+                if self.fns[at].is_null() {
+                    self.fns[at] = own.fns[at];
+                }
+            }
+        }
         for s in object.shims() {
             let shim = shim_of(s.name).ok_or_else(|| TableError::Missing(s.name.into()))?;
             let params: Vec<ShimTy> = s.params().collect();
             self.host(s.index, s.name, &shim, &params, s.ret)?;
         }
+        for at in 0..slot::HOST {
+            if object.uses_slot(at) && self.fns[at as usize].is_null() {
+                return Err(TableError::NullSlot(at));
+            }
+        }
         Ok(self)
+    }
+
+    /// Refuses a fixed slot that `mask` (the slot mask of a compilation or an object record:
+    /// bit `s % 64` of word `s / 64` for slot `s`) marks as called and that is null in this
+    /// table ([`TableError::NullSlot`]). [`with_object_shims`](Self::with_object_shims) does
+    /// this for a record; a host that compiles in process checks its own compilation with it.
+    pub fn check_slots(
+        &self,
+        mask: &[u64; crate::object::SLOT_MASK_WORDS],
+    ) -> Result<(), TableError> {
+        for at in 0..slot::HOST {
+            let used = mask[at as usize / 64] >> (at % 64) & 1 == 1;
+            if used && self.fns[at as usize].is_null() {
+                return Err(TableError::NullSlot(at));
+            }
+        }
+        Ok(())
     }
 
     /// The table, with a stable address.
@@ -1011,6 +1104,54 @@ mod tests {
         assert_eq!(io.fault.code, FAULT_SHIM_PANIC);
     }
 
+    /// The `str_eq` slot: equal bytes, a different byte at each position, a different length (a
+    /// prefix in both directions), the empty string, one string read twice, multi-byte text, and
+    /// the table builder's `with_strings` fills the string range and nothing else.
+    #[test]
+    fn str_eq_compares_bytes_and_nothing_else() {
+        let eq = |a: &[u8], b: &[u8]| {
+            // SAFETY: both slices are live for the call.
+            unsafe { rt_str_eq(a.as_ptr(), a.len() as u64, b.as_ptr(), b.len() as u64) }
+        };
+        assert_eq!(eq(b"abc", b"abc"), 1);
+        assert_eq!(
+            eq(b"abc", b"abc".to_vec().as_slice()),
+            1,
+            "another address, the same bytes"
+        );
+        for at in 0..3 {
+            let mut other = *b"abc";
+            other[at] ^= 1;
+            assert_eq!(eq(b"abc", &other), 0, "byte {at}");
+        }
+        assert_eq!(eq(b"abc", b"ab"), 0);
+        assert_eq!(eq(b"ab", b"abc"), 0);
+        assert_eq!(eq(b"", b""), 1);
+        assert_eq!(eq(b"", b"a"), 0);
+        assert_eq!(eq(b"a", b""), 0);
+        let long = [b'x'; 1000];
+        let mut longer = long;
+        assert_eq!(eq(&long, &longer), 1);
+        longer[999] = b'y';
+        assert_eq!(eq(&long, &longer), 0, "the last byte of a long string");
+        assert_eq!(eq("héllo".as_bytes(), "héllo".as_bytes()), 1);
+        assert_eq!(eq("héllo".as_bytes(), "héllp".as_bytes()), 0);
+        // An empty string reads no byte: a dangling pointer is fine for it.
+        // SAFETY: a length of 0 is never dereferenced.
+        let empty = unsafe { rt_str_eq(core::ptr::dangling(), 0, core::ptr::null(), 0) };
+        assert_eq!(empty, 1);
+        // Different lengths answer before a byte is read: pointers that are not readable are fine.
+        // SAFETY: nothing is read when the lengths differ.
+        let apart = unsafe { rt_str_eq(core::ptr::dangling(), 1, core::ptr::dangling(), 2) };
+        assert_eq!(apart, 0);
+        let mut b = RtTableBuilder::new();
+        b.with_strings();
+        let t = b.finish();
+        for n in 0..slot::HOST {
+            assert_eq!(!t.get(n).is_null(), n == slot::STR_EQ, "slot {n}");
+        }
+    }
+
     #[test]
     fn the_builder_fills_the_math_range_and_numbers_the_shims_from_host() {
         extern "C" fn shim(_io: *mut IoBlock, x: f64) -> f64 {
@@ -1031,7 +1172,7 @@ mod tests {
         }
         // The ranges of later rows are empty (the buffer kernels are `with_buffers`), and so is
         // the shim that was not set.
-        for n in [slot::BUFFER, slot::SYNC, slot::TSAN, slot::HOST] {
+        for n in [slot::BUFFER, slot::SYNC, slot::TSAN, slot::STR, slot::HOST] {
             assert!(t.get(n).is_null(), "{n}");
         }
         assert_eq!(t.get(slot::HOST + 1), s.ptr);

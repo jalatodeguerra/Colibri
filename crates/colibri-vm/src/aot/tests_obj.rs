@@ -2102,6 +2102,137 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         act.deactivate(&mut h.machine);
     }
 
+    /// A program of strings for the object path: literals, a `const` string and a `const` list of
+    /// strings (read through the const table), a loop over the list.
+    const STR_OBJECT: &str = r#"
+class P { n: int }
+fn make() -> P { return P { n: 0 } }
+const NAME = "abc"
+const WORDS = ["abc", "", "abcd", "héllo", "ab"]
+fn lits(i: int) -> int {
+    let mut a = 0
+    if "abc" == "abc" { a += 1 }
+    if "abc" == "abd" { a += 2 }
+    if "abc" != "ab" { a += 4 }
+    if "" == "" { a += 8 }
+    if "héllo" == "héllo" { a += 16 }
+    return a + i
+}
+fn name_is(i: int) -> int {
+    if NAME == "abc" { return i + 1 }
+    return i
+}
+fn word_is_name(i: int) -> int {
+    if WORDS[i] == NAME { return 1 }
+    return 0
+}
+fn same_words(i: int, j: int) -> bool { return WORDS[i] == WORDS[j] }
+fn count(i: int) -> int {
+    let mut c = 0
+    for w in WORDS {
+        if w == "abc" { c += 1 }
+        if w != "" { c += 10 }
+    }
+    return c + i
+}
+"#;
+    const STR_OBJECT_ROOTS: [&str; 5] = ["lits", "name_is", "word_is_name", "same_words", "count"];
+
+    /// Strings in an object (design 6.2, 7.4.6): every target emits it and passes the gate, its
+    /// record says it calls `str_eq` (and a program without strings says it calls nothing), and
+    /// the linked library, activated from its record alone and run on a table the host made from
+    /// the record without `with_strings`, answers as the interpreter does.
+    #[test]
+    fn a_linked_object_with_strings_runs_on_the_table_made_from_its_record() {
+        use crate::activate::{ActivateOptions, activate_record};
+        use colibri_rt_abi::rt::RtTableBuilder;
+        use colibri_rt_abi::slot;
+        let mut h = Harness::new(STR_OBJECT, &STR_OBJECT_ROOTS);
+        // The harness emitted and gated an object for every target; so does this, for the record.
+        assert_eq!(h.gated, Target::ALL.len());
+        for target in Target::ALL {
+            let e = emit(&h, target, &STR_OBJECT_ROOTS, Exports::Hidden);
+            let blob = blob_of(&object::File::parse(&*e.bytes).unwrap());
+            let view = ObjectView::parse(&blob).unwrap();
+            assert!(view.uses_slot(slot::STR_EQ), "{}", target.triple());
+            assert!(!view.uses_slot(slot::BUF_FILL), "{}", target.triple());
+            assert_eq!(view.slot_mask(), e.compiled.used_slots);
+        }
+        // A program that compares no string does not name the slot.
+        let plain = Harness::new("fn f(i: int) -> int { return i + 1 }\n", &["f"]);
+        let e = emit(&plain, HOST, &["f"], Exports::Hidden);
+        let blob = blob_of(&object::File::parse(&*e.bytes).unwrap());
+        assert_eq!(
+            ObjectView::parse(&blob).unwrap().slot_mask(),
+            [0; colibri_rt_abi::object::SLOT_MASK_WORDS]
+        );
+        let e = emit_for_pack(&h, HOST, &STR_OBJECT_ROOTS, Exports::Dynamic);
+        let dir = Dir::new();
+        let Some(so) = link(&e.bytes, &dir) else {
+            return;
+        };
+        let lib = Lib::open(&so);
+        let p = lib.sym(SYM_OBJECT).expect("colibri_object is exported");
+        // SAFETY: `p` is the record of the library, which stays loaded until the test ends.
+        let view = unsafe { ObjectView::from_ptr(p) }.expect("the record parses");
+        // SAFETY: the record is `total_len` bytes at `p` (`from_ptr` validated the field); the
+        // library stays loaded.
+        let blob = unsafe {
+            let total =
+                u64::from_le_bytes(std::slice::from_raw_parts(p.add(16), 8).try_into().unwrap());
+            std::slice::from_raw_parts(p, total as usize)
+        };
+        // The host's table: the math and buffer ranges only. The record fills the rest.
+        let mut b = RtTableBuilder::new();
+        b.with_math().with_buffers();
+        b.with_object_shims(&view, &|_| None)
+            .expect("the record's own slots are filled");
+        let table = b.finish();
+        assert!(!table.get(slot::STR_EQ).is_null());
+        let id = h.fn_id("make");
+        let root = h
+            .machine
+            .call(&mut h.fiber, id, Vec::new())
+            .expect("make runs");
+        let act = activate_record(
+            &mut h.machine,
+            &mut h.fiber,
+            blob,
+            &crate::activate::program_id(PACK).expect("a 64-bit target"),
+            root,
+            ActivateOptions::default(),
+        )
+        .expect("the record is all the runner needs");
+        assert_eq!(act.const_entries().len(), h.compiled.consts.len());
+        h.consts = act.const_entries().as_ptr();
+        let code = |h: &Harness, n: &str| view.function(h.fn_id(n).0).unwrap().code as *const u8;
+        let mut cases: Vec<(&str, Vec<Arg>)> = vec![("lits", vec![Arg::Int(100)])];
+        cases.push(("name_is", vec![Arg::Int(5)]));
+        cases.push(("count", vec![Arg::Int(7)]));
+        // Every index of the list (and two past it: the bounds fault), against the `const`.
+        for i in -1..=5 {
+            cases.push(("word_is_name", vec![Arg::Int(i)]));
+            for j in 0..5 {
+                cases.push(("same_words", vec![Arg::Int(i), Arg::Int(j)]));
+            }
+        }
+        for (n, args) in cases {
+            let want = h.interpret(n, &args);
+            let (got, io) = h.run_compiled_on(n, &args, Some(code(&h, n)), Some(table.as_ptr()));
+            assert_eq!(got, want, "{n}({args:?}): the linked object");
+            if let Outcome::Fault(f) = &got {
+                assert_eq!(io.fault.code, f.code);
+            }
+        }
+        // The answers are not all one value: "abc" is found, "abd" is not, a prefix differs.
+        assert_eq!(
+            h.interpret("lits", &[Arg::Int(0)]),
+            Outcome::Int(1 + 4 + 8 + 16)
+        );
+        h.consts = std::ptr::null();
+        act.deactivate(&mut h.machine);
+    }
+
     #[test]
     fn a_plugin_object_with_hidden_exports_has_an_empty_dynamic_symbol_table() {
         let h = Harness::new(E2E, &ROOTS);
@@ -2355,7 +2486,7 @@ fn the_record_names_the_host_shims_and_the_hash_covers_them() {
         assert_eq!(v.shim_count(), 7, "{named:?}");
         // The table from the record holds what the compiler's own table holds, slot for slot.
         let mut b = RtTableBuilder::new();
-        b.with_math().with_buffers();
+        b.with_math().with_buffers().with_strings();
         b.with_object_shims(&v, &shim_of).unwrap();
         let from_record = b.finish();
         let own = super::build_table(&e.compiled, &shim_of).unwrap();

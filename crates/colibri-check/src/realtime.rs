@@ -61,9 +61,10 @@ impl Since {
 /// first. A form that the compiler lowers before the rest of its milestone is moved to the
 /// earlier one in [`Form::since`] (`Ring`, `BufferSlot`, `Dyn`, `Defer`, `NarrowNum`), so that the
 /// checker accepts exactly what compiles (design 7.3); this constant moves when every form of M2
-/// compiles. It is M2 since `none`, `some(object)` and `match` on an `Option` of a class compile,
-/// the last form of M2 (plan 3.1 a); the strings of M3 do not.
-pub const COMPILED_SINCE: Since = Since::M2;
+/// compiles. It was M2 once `none`, `some(object)` and `match` on an `Option` of a class compiled
+/// (plan 3.1 a), and is M3 since string literals and `const` strings compile as values that are
+/// passed along or compared (plan 3.1 b): every row of the allow-list is lowered.
+pub const COMPILED_SINCE: Since = Since::M3;
 
 /// A form of the allow-list: one row of the "Allowed" table of design 6.2. Each has at least one
 /// row in `alloc_rows.toml` that exercises it.
@@ -1245,6 +1246,14 @@ impl<'a> Walker<'a> {
             self.refuse_io_store(span, "returned");
         }
         self.value_type(&def.sig.ret.clone(), span, "the result");
+        if matches!(def.sig.ret, Ty::Str) {
+            self.refuse_hint(
+                Kind::Unlisted,
+                span,
+                "a result of type `str` is refused".to_string(),
+                "a string is two machine values (address and length), which a result cannot be: pass it down as an argument, or return an `int` or a `bool`".to_string(),
+            );
+        }
         let body = def.body.clone();
         self.block(&body.block);
     }
@@ -1747,7 +1756,7 @@ impl<'a> Walker<'a> {
                         span,
                         "string concatenation (`+` on strings) is refused".to_string(),
                     ),
-                    BinOp::Cmp(_, operand) => self.compare(*operand, span),
+                    BinOp::Cmp(c, operand) => self.compare(*c, *operand, span),
                     BinOp::User(_) => self.refuse(
                         Kind::Unlisted,
                         span,
@@ -1961,12 +1970,22 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn compare(&mut self, operand: Operand, span: Span) {
+    fn compare(&mut self, op: CmpOp, operand: Operand, span: Span) {
         match operand {
             Operand::Int(t) => self.num_form(Num::Int(t), span),
             Operand::Float | Operand::Bool | Operand::Unit => self.allow(Form::Scalars, span),
             Operand::F32 => self.allow(Form::NarrowNum, span),
-            Operand::Str => self.allow(Form::Strings, span),
+            // `==` and `!=` compare the bytes (the `str_eq` slot of design 7.4.6); an order of
+            // strings is not one of the forms of the allow-list, and the compiler has none.
+            Operand::Str if matches!(op, CmpOp::Eq | CmpOp::Ne) => {
+                self.allow(Form::Strings, span);
+            }
+            Operand::Str => self.refuse_hint(
+                Kind::Unlisted,
+                span,
+                "an order of strings (`<`, `<=`, `>`, `>=`) is refused".to_string(),
+                "compare strings with `==` and `!=` only; keep the order as numbers (an `int` code per string)".to_string(),
+            ),
             Operand::Char => self.refuse(
                 Kind::Unlisted,
                 span,
@@ -2089,15 +2108,22 @@ impl<'a> Walker<'a> {
                 self.expr(end);
             }
             ForSource::List { list, .. } => {
+                // The elements are scalars or strings (a `str` is two machine values, read from
+                // the list's own element; the compiler builds `for w in List[str]`).
                 let scalar = matches!(&list.ty, Ty::List(t) if is_scalar(t));
-                if !scalar && !f.places {
+                let strings = matches!(&list.ty, Ty::List(t) if matches!(**t, Ty::Str));
+                if !scalar && !strings && !f.places {
                     self.refuse(
                         Kind::Collection,
                         span,
-                        "a `for` over a list whose elements are not scalars is refused".to_string(),
+                        "a `for` over a list whose elements are not scalars or strings is refused"
+                            .to_string(),
                     );
                 } else if !f.places {
                     self.allow(Form::ForList, span);
+                    if strings {
+                        self.allow(Form::Strings, span);
+                    }
                 }
                 self.expr(list);
             }

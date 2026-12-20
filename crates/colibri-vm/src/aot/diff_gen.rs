@@ -9,7 +9,9 @@
 //! element type, and has: scalar locals and control flow (`if`, `match`, counted `for` loops over a
 //! literal or over a length, `for x in` a rack's list, `while` loops with a counter, `break`,
 //! `continue`, early `return`, `defer`), `Option[Cell]` locals and fields (`none`, `some`, `match`
-//! and `if let` on them, in loops and with a call that takes and gives them), integer and float arithmetic with the edges (division by a
+//! and `if let` on them, in loops and with a call that takes and gives them), strings (literals,
+//! a `const` string and a `const` list of them, a rack's `str` field and list of `str`s, locals that
+//! hold one, `==` and `!=` of two of them, in loops, and through a call that takes two), integer and float arithmetic with the edges (division by a
 //! value that may be zero, `+` that may overflow, `int(float)` that may be out of range, narrowing
 //! conversions), the numeric methods and the math functions, element reads and writes with indices
 //! that may be out of bounds, field and list writes, the bulk operations of buffers (lengths that
@@ -206,7 +208,9 @@ class Rack {
     xs: List[float], ns: List[int], c: Cell, k: float,
     level: Atomic[float], hits: Atomic[int], pv: ParamValues,
     link: Option[Cell], alt: Option[Cell],
+    name: str, names: List[str],
 }
+fn same_str(a: str, b: str) -> bool => a == b
 fn first_of(a: Option[Cell], b: Option[Cell]) -> Option[Cell] {
     match a {
         some(x) => { return some(x) }
@@ -229,6 +233,8 @@ fn mk_shape(seed: int) -> Shape {
     if seed % 3 == 1 { return mk_rack(seed) }
     return Dot { }
 }
+const KEY = "ab"
+const KEYS = ["ab", "", "abc"]
 const GAIN = 0.5
 const STEPS = 3
 fn seven() -> int { return 7 }
@@ -243,6 +249,8 @@ fn mk_rack(seed: int) -> Rack {
         xs: [1.0, 2.0, 3.0], ns: [4, 5, 6], c: Cell { v: 0.5, n: 2, on: false }, k: 0.25,
         level: Atomic[float](0.5), hits: Atomic[int](1), pv: ParamValues(4),
         link: link, alt: alt,
+        name: if seed % 3 == 0 { "ab" } else if seed % 3 == 1 { "" } else { "héllo" },
+        names: ["ab", "abc", "ab ", if seed % 2 == 0 { "héllo" } else { "" }],
     }
 }
 "#;
@@ -282,6 +290,10 @@ const FLOAT_LITS: [&str; 16] = [
     "(1e300 * 1e300)",
     "(0.0 / 0.0)",
 ];
+
+/// The literals of a generated string: each the prefix of the next or its extension, the empty
+/// string, one with a multi-byte character, one that differs in the case or by a trailing space.
+const STR_LITS: [&str; 8] = ["ab", "", "abc", "héllo", "ab ", "AB", "a", "héllp"];
 
 const MATH1: [&str; 14] = [
     "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "ln", "log2",
@@ -842,7 +854,7 @@ impl Gen {
     }
 
     fn stmt(&mut self, d: u32) {
-        match self.rng.below(36) {
+        match self.rng.below(39) {
             0..=3 => {
                 let ty = *self
                     .rng
@@ -978,8 +990,11 @@ impl Gen {
                 }
             }
             24 => self.defer_stmt(),
+            27..=29 => self.str_stmt(d),
             30..=32 => self.field_loop(d),
             33..=35 => self.option_stmt(d),
+            // The writes (17..=20, 25..=26 and 36..=38 of the 39 draws): their share is the nine
+            // of 36 they had before the statements of strings, options and field loops.
             _ => self.write_stmt(),
         }
     }
@@ -1151,6 +1166,147 @@ impl Gen {
                 self.block(d - 1, n)
             }
             _ => {}
+        }
+    }
+
+    /// A `str` expression: a literal (the prefixes and extensions of each other, the empty string,
+    /// a multi-byte one), the `const` string `KEY`, a `const` list's element (`KEYS` has three, the
+    /// index may be out of bounds), a field and an element of a rack's list, or one of two.
+    fn str_expr(&mut self, rack: Option<&str>, d: u32) -> String {
+        match self.rng.below(10) {
+            0..=2 => format!("\"{}\"", self.rng.pick(&STR_LITS)),
+            3 if self.consts => {
+                self.read_table = true;
+                "KEY".to_string()
+            }
+            4 if self.consts => {
+                self.read_table = true;
+                format!("KEYS[{}]", self.const_index())
+            }
+            5 | 6 if rack.is_some() => format!("{}.name", rack.unwrap_or_default()),
+            7 if rack.is_some() => {
+                format!("{}.names[{}]", rack.unwrap_or_default(), self.index(1))
+            }
+            8 if d > 0 => format!(
+                "(if {} {{ {} }} else {{ {} }})",
+                self.boolean(2),
+                self.str_expr(rack, d - 1),
+                self.str_expr(rack, d - 1)
+            ),
+            _ => format!("\"{}\"", self.rng.pick(&STR_LITS)),
+        }
+    }
+
+    /// What a branch on a string does: a scalar update, now and then a `panic` or an `assert`.
+    fn str_effect(&mut self) {
+        match self.rng.below(6) {
+            0 => {
+                let m = self.name("");
+                line!(self, "panic(\"P: {}{m}\")", self.me);
+            }
+            1 => {
+                let m = self.name("");
+                line!(self, "assert({}, \"A: {}{m}\")", self.boolean(2), self.me);
+            }
+            2 | 3 => {
+                if let Some(v) = self.pick_mut(T::Float) {
+                    line!(self, "{v} += {}", self.float_leaf())
+                }
+            }
+            _ => {
+                if let Some(v) = self.pick_mut(T::Int) {
+                    line!(self, "{v} = {v}.wrapping_add({})", 1 + self.rng.below(7))
+                }
+            }
+        }
+    }
+
+    /// String statements (design 6.2: string literals and `const` strings as values passed along
+    /// or compared): `==` and `!=` of two expressions, a call that takes two, a local that holds
+    /// one (and is reassigned in a loop), a loop over a rack's list of strings or over `KEYS`.
+    fn str_stmt(&mut self, d: u32) {
+        let rack = self.refs_of(|r| r == R::Rack).first().cloned();
+        let rack = rack.as_deref();
+        match self.rng.below(8) {
+            0..=2 => {
+                let (a, b) = (self.str_expr(rack, 2), self.str_expr(rack, 2));
+                let op = if self.rng.chance(30) { "!=" } else { "==" };
+                line!(self, "if {a} {op} {b} {{");
+                self.str_effect();
+                self.line("}");
+            }
+            3 => {
+                let (a, b) = (self.str_expr(rack, 1), self.str_expr(rack, 1));
+                line!(self, "if same_str({a}, {b}) {{");
+                self.str_effect();
+                self.line("}");
+            }
+            4 => {
+                let s = self.name("s");
+                let (a, b) = (self.str_expr(rack, 2), self.str_expr(rack, 1));
+                line!(self, "let {s}: str = {a}");
+                line!(self, "if {s} == {b} {{");
+                self.str_effect();
+                self.line("}");
+                line!(self, "if {s} != \"ab\" {{");
+                self.str_effect();
+                self.line("}");
+            }
+            5 if self.loops < 2 => {
+                // A loop over a list of strings, compared with something the loop does not make.
+                let w = self.name("w");
+                let b = self.str_expr(rack, 1);
+                let list = match (rack, self.consts && self.rng.chance(50)) {
+                    (_, true) => {
+                        self.read_table = true;
+                        Some("KEYS".to_string())
+                    }
+                    (Some(r), false) => Some(format!("{r}.names")),
+                    (None, false) => None,
+                };
+                if let Some(list) = list {
+                    line!(self, "for {w} in {list} {{");
+                    self.loops += 1;
+                    self.scopes.push(Vec::new());
+                    line!(self, "if {w} == {b} {{");
+                    self.str_effect();
+                    self.line("}");
+                    self.scopes.pop();
+                    self.loops -= 1;
+                    self.line("}");
+                }
+            }
+            6 if self.loops < 2 => {
+                // A string that changes in the loop and is compared in it.
+                let cur = self.name("cur");
+                let (a, b, c) = (
+                    self.str_expr(rack, 1),
+                    self.str_expr(rack, 1),
+                    self.str_expr(rack, 1),
+                );
+                let i = self.name("i");
+                line!(self, "let mut {cur}: str = {a}");
+                line!(self, "for {i} in 0..{} {{", 1 + self.rng.below(5));
+                self.loops += 1;
+                self.scopes.push(vec![Var {
+                    name: i,
+                    ty: T::Int,
+                    mutable: false,
+                }]);
+                line!(self, "if {cur} == {b} {{");
+                self.str_effect();
+                self.line("}");
+                line!(self, "{cur} = {c}");
+                self.scopes.pop();
+                self.loops -= 1;
+                self.line("}");
+            }
+            _ => {
+                let a = self.str_expr(rack, d.min(1));
+                line!(self, "if {a} == \"ab\" {{");
+                self.str_effect();
+                self.line("}");
+            }
         }
     }
 

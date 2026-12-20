@@ -52,7 +52,8 @@
 # "refused" row (it must allocate) cannot state: a closure call or a non-`@realtime` method call
 # (unknown callee), recursion, the blocking primitives, and a function value of a plain function
 # (`let f = twice` measured 0 allocations and 0 frees: it is refused because its call is a
-# `Callee::Value`). Reference-typed writes that may free the last reference have no row: the free
+# `Callee::Value`), a `str` result and an order of strings (`<`, `<=`, `>`, `>=`: refused because
+# compiled code has no such form, not because it allocates). Reference-typed writes that may free the last reference have no row: the free
 # happens only on the call that drops it, not on every call. The tests of the pass itself
 # (`crates/colibri-check/tests/realtime.rs`) cover them.
 #
@@ -116,6 +117,7 @@ impl Holder {
 }
 
 const NAME = "abc"
+const WORDS = ["abc", "", "abcd"]
 const LIMIT = 100
 let mut G = 0
 let mut F: f32 = 1.5
@@ -810,6 +812,24 @@ fn row() {
     for i in 0..100 {
         if NAME == "abc" { a += 1 }
         if is_abc("abc") && is_abc(NAME) { a += 1 }
+    }
+    G = a
+}
+'''
+
+[[row]]
+id = "for_in_list_of_strings"
+form = "for w in list over a const List of str, compared"
+status = "ok"
+since = "M3"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        for w in WORDS {
+            if w == NAME { a += 1 }
+            if w != "" { a += 2 }
+        }
     }
     G = a
 }

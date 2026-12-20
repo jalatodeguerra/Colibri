@@ -224,6 +224,9 @@ pub(super) struct Setup {
     /// `None`. With `options.tsan` off the slots hold these hooks too if given (the code never
     /// calls them: a test of that).
     pub tsan_hooks: Option<colibri_rt_abi::rt::TsanHooks>,
+    /// Fixed slots of the table that hold another function than the crate's own (a counting
+    /// `str_eq`, say).
+    pub slot_overrides: Vec<(u32, *const ())>,
 }
 
 /// The interface of a host that has `body` (the text of a `.cbi` file without its header).
@@ -316,8 +319,12 @@ impl Harness {
             .tsan_hooks
             .as_ref()
             .or(setup.options.tsan.then_some(&NOOP_HOOKS));
-        let table = super::build_table_with(&compiled, &shim_of, hooks)
+        let mut builder = super::table_builder(&compiled, &shim_of, hooks)
             .unwrap_or_else(|e| panic!("the table of the test: {e}"));
+        for (slot, f) in &setup.slot_overrides {
+            builder.set(*slot, *f).expect("a fixed slot");
+        }
+        let table = builder.finish();
         Ok(Harness {
             program,
             sources,
@@ -441,8 +448,23 @@ impl Harness {
         args: &[Arg],
         code: Option<*const u8>,
     ) -> (Outcome, IoBlock) {
+        self.run_compiled_on(name, args, code, None)
+    }
+
+    /// [`Harness::run_compiled_at`] on another run-time table than the harness's own (the one a
+    /// host makes from the object's record), when `rt` is given.
+    pub(super) fn run_compiled_on(
+        &self,
+        name: &str,
+        args: &[Arg],
+        code: Option<*const u8>,
+        rt: Option<*const colibri_rt_abi::RtTable>,
+    ) -> (Outcome, IoBlock) {
         let call = self.prepare_at(name, args, code);
         let mut io = self.new_io();
+        if let Some(rt) = rt {
+            io.rt = rt;
+        }
         let out = self.run_prepared(&call, &mut io);
         let out = if io.fault.code != FAULT_NONE {
             let f: Fault = io.fault;

@@ -51,7 +51,14 @@ use core::mem::{offset_of, size_of};
 /// 7: one more math slot (`slot::FMOD`, row 9 part 3): `x % y` of two `float`s and of two `f32`s
 /// (widened), the `libm` crate's `fmod`. The integer types other than `int` and `f32` as values of
 /// compiled code add no field and no other slot.
-pub const IOBLOCK_ABI: u32 = 7;
+///
+/// 8: one more slot (`slot::STR_EQ`, row 3.1 b), the first of the string range `224..256`:
+/// `colibri_rt_str_eq(a_ptr, a_len, b_ptr, b_len)`, the byte comparison of two `str` values of
+/// compiled code. A `str` is a `(ptr, len)` pair there (design 7.4.6); the layout numbers it is read
+/// with (`str.ptr`, `str.len`, `str.data`) were already in the contract. The const table has a new
+/// kind, [`CONST_STR`](crate::CONST_STR), whose payload is the address of the `Value::Str` that
+/// the instance's table holds.
+pub const IOBLOCK_ABI: u32 = 8;
 
 /// The loop budget of one call, as the compiler derives it for an entry (design 7.4.4):
 /// `base + per_frame * frames + per_event * events`, at most `max`. The object record holds one
@@ -242,12 +249,12 @@ pub struct TransportBlock {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConstEntry {
-    /// [`CONST_INT`], [`CONST_FLOAT`], [`CONST_BOOL`], [`CONST_OBJ`], [`CONST_F32`] or
-    /// [`CONST_U64`].
+    /// [`CONST_INT`], [`CONST_FLOAT`], [`CONST_BOOL`], [`CONST_OBJ`], [`CONST_F32`],
+    /// [`CONST_U64`] or [`CONST_STR`].
     pub kind: u32,
     /// The value's bits (`int`: the `i64`; `float`: `f64::to_bits`; `bool`: 0 or 1), or the
     /// address of an object or list of the instance's private frozen copies (which the instance
-    /// owns: the entry holds no reference).
+    /// owns: the entry holds no reference), or of the `Value::Str` of a string.
     pub payload: u64,
 }
 
@@ -263,12 +270,17 @@ pub const CONST_OBJ: u32 = 3;
 pub const CONST_F32: u32 = 4;
 /// [`ConstEntry::kind`] of a `u64`: its 64 bits (the other integer types are [`CONST_INT`]).
 pub const CONST_U64: u32 = 5;
+/// [`ConstEntry::kind`] of a `str`: the payload is the address of the `Value::Str` (24 bytes, read
+/// at the layout's `str.ptr` and `str.len`) in the instance's const table, which the instance
+/// owns; the entry holds no reference.
+pub const CONST_STR: u32 = 6;
 
 /// The function-pointer table of the runtime functions compiled code may call (7.4.5): `fns[slot]`
 /// for the slot numbers of [`slot`], which [`IOBLOCK_ABI`] fixes, and `n` entries in all. Compiled
-/// code does not test `n` or the entry: the Rust layer fills every slot the object uses before the
-/// first call (`activate` checks that, row 12), so a slot of the object that is null is a
-/// refused activation, never a call through null.
+/// code does not test `n` or the entry: the Rust layer must fill every slot the object uses before
+/// the first call. A hand-built table is not checked, and a null slot the code calls is a null
+/// call on the audio thread; [`rt::RtTableBuilder::with_object_shims`] (and
+/// [`rt::RtTableBuilder::check_slots`]) refuse a table with such a slot.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct RtTable {
@@ -370,7 +382,7 @@ impl IoBlock {
 /// | `64..128` | the buffer kernels (`fill`, `copy_from`, `scale`, `add_from`, `scale_from`), `64..69` | 8 |
 /// | `128..192` | the `Sync` helpers (atomics, `ParamValues`, `Ring`, `BufferSlot`) | 7c, 10 |
 /// | `192..224` | the TSan hooks (`__tsan_func_entry/exit`, `read1..8`, `unaligned_read16`, the writes, `acquire` and `release`: `192..206`), null in production | 14 |
-/// | `224..256` | spare | |
+/// | `224..256` | `str` values: `224` is [`STR_EQ`](slot::STR_EQ) (the rest is spare) | 3.1 b |
 /// | `256..` | the realtime host shims of one program, numbered from [`HOST`] in the order the compiler first meets them | 7b |
 ///
 /// The signatures: a unary or binary math slot is `extern "C" fn(f64[, f64]) -> f64` and cannot
@@ -483,12 +495,20 @@ pub mod slot {
     pub const TSAN_RELEASE: u32 = TSAN + 13;
     /// One past the last slot the TSan range uses.
     pub const TSAN_END: u32 = TSAN + 14;
+    /// The first slot of the `str` range (`224..256`).
+    pub const STR: u32 = 224;
+    /// `str_eq`: `extern "C" fn(a: *const u8, a_len: u64, b: *const u8, b_len: u64) -> u64`, 1 when
+    /// the two byte strings are equal (a `==` of two `str`s), else 0. It reads the bytes and nothing
+    /// else, allocates nothing, cannot fault and cannot panic (design 7.4.7).
+    pub const STR_EQ: u32 = STR;
+    /// One past the last slot the `str` range uses.
+    pub const STR_END: u32 = STR + 1;
     /// The first slot of the host shims of a program.
     pub const HOST: u32 = 256;
 
     /// Every named slot, `(layout name without the `io.` prefix, number)`, in slot order; the
     /// range starts follow. The names are what the layout contract records.
-    pub const NAMED: [(&str, u32); 49] = [
+    pub const NAMED: [(&str, u32); 50] = [
         ("rt.slot.sin", SIN),
         ("rt.slot.cos", COS),
         ("rt.slot.tan", TAN),
@@ -537,6 +557,7 @@ pub mod slot {
         ("rt.slot.tsan_unaligned_write16", TSAN_UNALIGNED_WRITE16),
         ("rt.slot.tsan_acquire", TSAN_ACQUIRE),
         ("rt.slot.tsan_release", TSAN_RELEASE),
+        ("rt.slot.str_eq", STR_EQ),
         ("rt.slot.host", HOST),
     ];
 
@@ -743,9 +764,12 @@ mod tests {
         // The reserved ranges are ordered, aligned and leave the math range room.
         const { assert!(slot::MATH_END < slot::BUFFER) };
         assert_eq!(
-            [slot::BUFFER, slot::SYNC, slot::TSAN, slot::HOST],
-            [64, 128, 192, 256]
+            [slot::BUFFER, slot::SYNC, slot::TSAN, slot::STR, slot::HOST],
+            [64, 128, 192, 224, 256]
         );
+        // The string range holds `str_eq` at its start, and ends before the host shims.
+        assert_eq!([slot::STR_EQ, slot::STR_END], [224, 225]);
+        const { assert!(slot::STR_END <= slot::HOST) };
         // The numbers of this version, written out: a change here is a change of `abi`.
         assert_eq!(
             [
@@ -790,8 +814,8 @@ mod tests {
             ],
             [192, 193, 194, 197, 198, 199, 202, 203, 204, 205, 206]
         );
-        const { assert!(slot::TSAN_END <= 224) };
-        assert_eq!(IOBLOCK_ABI, 7);
+        const { assert!(slot::TSAN_END <= slot::STR) };
+        assert_eq!(IOBLOCK_ABI, 8);
         assert_eq!(slot::name(slot::POW), Some("pow"));
         assert_eq!(slot::name(slot::HOST), None);
     }
